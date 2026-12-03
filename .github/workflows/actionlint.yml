@@ -14,7 +14,7 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ACTIONLINT_VERSION: 1.7.12
@@ -26,6 +26,7 @@ jobs:
   zizmor:
     name: Zizmor
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -45,6 +46,7 @@ jobs:
   actionlint:
     name: Lint Actions
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -60,3 +62,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
       - name: Run actionlint
         run: '"$RUNNER_TEMP/actionlint" -color'
+
+  ci-gate:
+    name: Action Lint Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [zizmor, actionlint]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Check Action Lint results
+        if: |
+          needs.zizmor.result == 'failure' ||
+          needs.zizmor.result == 'cancelled' ||
+          needs.actionlint.result == 'failure' ||
+          needs.actionlint.result == 'cancelled'
+        run: exit 1

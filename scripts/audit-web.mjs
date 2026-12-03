@@ -19,6 +19,7 @@ export const ACCEPTED = new Set([
   'GHSA-68fv-2mgg-jv7q', // source-map-js, build tooling
   'GHSA-ph9p-34f9-6g65', // tmp, build tooling
   'GHSA-96hv-2xvq-fx4p', // ws, dev server and signalr client in Node
+  'GHSA-37g9-w4hg-h9qr', // ws, dev server and signalr client in Node
 ])
 
 /** High or critical advisories in an `npm audit --json` report that are not accepted. */

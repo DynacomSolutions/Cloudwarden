@@ -29,6 +29,7 @@ import { discovery } from './routes/discovery'
 import { emergencyAccess } from './routes/emergency-access'
 import { events } from './routes/events'
 import { folders } from './routes/folders'
+import { githubActionsSync } from './routes/github-actions-sync'
 import { groupsRouter } from './routes/groups'
 import { icons } from './routes/icons'
 import { notificationCenter } from './routes/notification-center'
@@ -142,6 +143,7 @@ app.route('/', pamAdmin)
 app.route('/', pamRules)
 app.route('/', pamLeases)
 app.route('/', orgIntegrations)
+app.route('/', githubActionsSync)
 // Billing, licence and sponsorship answers for a self-hosted server, and the absent Provider
 // Portal (TASKS #231). Literal paths only, so the order relative to the organisation routers is free.
 app.route('/', selfHostBilling)

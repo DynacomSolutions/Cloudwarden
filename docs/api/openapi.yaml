@@ -11978,6 +11978,305 @@ paths:
           $ref: '#/components/responses/NotFound'
       x-source-version: cloudwarden
       x-source-file: src/routes/org-integrations.ts
+  /api/organizations/{orgId}/github-actions-sync:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listGithubActionsSyncTargets
+      summary: List GitHub Actions sync targets
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncTargetList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+    post:
+      tags:
+      - x-cloudwarden
+      operationId: createGithubActionsSyncTarget
+      summary: Create a GitHub Actions sync target
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GithubActionsSyncTargetRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncTarget'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+  /api/organizations/{orgId}/github-actions-sync/runs:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listGithubActionsSyncRuns
+      summary: List recent GitHub Actions sync and audit runs for an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncRunList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+  /api/organizations/{orgId}/github-actions-sync/{id}:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: getGithubActionsSyncTarget
+      summary: Get a GitHub Actions sync target
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncTarget'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+    put:
+      tags:
+      - x-cloudwarden
+      operationId: updateGithubActionsSyncTarget
+      summary: Update a GitHub Actions sync target (blank credentials are kept unless apiBaseUrl changes)
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GithubActionsSyncTargetUpdateRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncTarget'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+    delete:
+      tags:
+      - x-cloudwarden
+      operationId: deleteGithubActionsSyncTarget
+      summary: Delete a GitHub Actions sync target
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+  /api/organizations/{orgId}/github-actions-sync/{id}/sync:
+    post:
+      tags:
+      - x-cloudwarden
+      operationId: triggerGithubActionsSync
+      summary: Trigger an immediate sync for a GitHub Actions target
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Sync run completed (check status field for succeeded, partial or failed).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A sync is already running for this target.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
+  /api/organizations/{orgId}/github-actions-sync/{id}/runs:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listGithubActionsSyncTargetRuns
+      summary: List recent sync and audit runs for a single GitHub Actions sync target
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GithubActionsSyncRunList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/github-actions-sync.ts
   /api/accounts/key-management/user-key-id:
     post:
       tags:
@@ -30305,3 +30604,446 @@ components:
       - type
       - name
       - lastKnownRevisionDate
+    GithubActionsSyncMapping:
+      type: object
+      description: Maps one Secrets Manager secret (by secretId or sourceKey) to a GitHub Actions secret or variable.
+      properties:
+        secretId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        sourceKey:
+          type:
+          - string
+          - 'null'
+        projectId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        targetName:
+          type: string
+        kind:
+          type: string
+          enum:
+          - secret
+          - variable
+        visibility:
+          type:
+          - string
+          - 'null'
+          enum:
+          - all
+          - private
+          - selected
+          - null
+        selectedRepositoryIds:
+          type:
+          - array
+          - 'null'
+          items:
+            type: integer
+      required:
+      - targetName
+      - kind
+    GithubActionsSyncCredentials:
+      type: object
+      description: Sealed at rest and never returned in responses.
+      properties:
+        githubToken:
+          type: string
+        smAccessToken:
+          type: string
+      required:
+      - githubToken
+      - smAccessToken
+    GithubActionsSyncCredentialsUpdate:
+      type: object
+      description: Blank or omitted fields keep stored credentials, except changing apiBaseUrl clears githubToken.
+      properties:
+        githubToken:
+          type:
+          - string
+          - 'null'
+        smAccessToken:
+          type:
+          - string
+          - 'null'
+    GithubActionsSyncTargetRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        enabled:
+          type:
+          - boolean
+          - 'null'
+        scope:
+          type: string
+          enum:
+          - repository
+          - organization
+        owner:
+          type: string
+        repo:
+          type:
+          - string
+          - 'null'
+        apiBaseUrl:
+          type:
+          - string
+          - 'null'
+          format: uri
+        defaultVisibility:
+          type:
+          - string
+          - 'null'
+          enum:
+          - all
+          - private
+          - selected
+          - null
+        defaultSelectedRepositoryIds:
+          type:
+          - array
+          - 'null'
+          items:
+            type: integer
+        mappings:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncMapping'
+        credentials:
+          $ref: '#/components/schemas/GithubActionsSyncCredentials'
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+        syncOnChange:
+          type:
+          - boolean
+          - 'null'
+      required:
+      - name
+      - scope
+      - owner
+      - mappings
+      - credentials
+    GithubActionsSyncTargetUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        enabled:
+          type:
+          - boolean
+          - 'null'
+        scope:
+          type: string
+          enum:
+          - repository
+          - organization
+        owner:
+          type: string
+        repo:
+          type:
+          - string
+          - 'null'
+        apiBaseUrl:
+          type:
+          - string
+          - 'null'
+          format: uri
+        defaultVisibility:
+          type:
+          - string
+          - 'null'
+          enum:
+          - all
+          - private
+          - selected
+          - null
+        defaultSelectedRepositoryIds:
+          type:
+          - array
+          - 'null'
+          items:
+            type: integer
+        mappings:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncMapping'
+        credentials:
+          oneOf:
+          - $ref: '#/components/schemas/GithubActionsSyncCredentialsUpdate'
+          - type: 'null'
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+        syncOnChange:
+          type:
+          - boolean
+          - 'null'
+      required:
+      - name
+      - scope
+      - owner
+      - mappings
+    GithubActionsSyncStatus:
+      type: object
+      properties:
+        lastRunDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lastSuccessDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lastStatus:
+          type:
+          - string
+          - 'null'
+          enum:
+          - succeeded
+          - partial
+          - failed
+          - null
+        lastError:
+          type:
+          - string
+          - 'null'
+        failureCount:
+          type: integer
+        nextRunDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - lastRunDate
+      - lastSuccessDate
+      - lastStatus
+      - lastError
+      - failureCount
+      - nextRunDate
+    GithubActionsSyncTarget:
+      type: object
+      description: GitHub Actions sync target configuration and status. Credentials are never returned.
+      properties:
+        object:
+          type: string
+          enum:
+          - githubActionsSyncTarget
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        enabled:
+          type: boolean
+        scope:
+          type: string
+          enum:
+          - repository
+          - organization
+        owner:
+          type: string
+        repo:
+          type:
+          - string
+          - 'null'
+        apiBaseUrl:
+          type: string
+          format: uri
+        defaultVisibility:
+          type:
+          - string
+          - 'null'
+          enum:
+          - all
+          - private
+          - selected
+          - null
+        defaultSelectedRepositoryIds:
+          type:
+          - array
+          - 'null'
+          items:
+            type: integer
+        mappings:
+          type: array
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncMapping'
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+        syncOnChange:
+          type: boolean
+        hasGithubToken:
+          type: boolean
+        hasSmAccessToken:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/GithubActionsSyncStatus'
+        creationDate:
+          type: string
+          format: date-time
+        revisionDate:
+          type: string
+          format: date-time
+      required:
+      - object
+      - id
+      - organizationId
+      - name
+      - enabled
+      - scope
+      - owner
+      - repo
+      - apiBaseUrl
+      - defaultVisibility
+      - defaultSelectedRepositoryIds
+      - mappings
+      - scheduleCron
+      - syncOnChange
+      - hasGithubToken
+      - hasSmAccessToken
+      - status
+      - creationDate
+      - revisionDate
+    GithubActionsSyncTargetList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncTarget'
+        continuationToken:
+          type: 'null'
+      required:
+      - object
+      - data
+    GithubActionsSyncItemOutcome:
+      type: object
+      properties:
+        targetName:
+          type: string
+        kind:
+          type: string
+          enum:
+          - secret
+          - variable
+        action:
+          type: string
+          enum:
+          - synced
+          - failed
+        error:
+          type: string
+      required:
+      - targetName
+      - kind
+      - action
+    GithubActionsSyncRun:
+      type: object
+      description: Audit record for a sync execution or configuration change.
+      properties:
+        object:
+          type: string
+          enum:
+          - githubActionsSyncRun
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        targetId:
+          type: string
+          format: uuid
+        trigger:
+          type: string
+          enum:
+          - manual
+          - scheduled
+          - change
+          - config_created
+          - config_updated
+          - config_deleted
+        actorId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        status:
+          type: string
+          enum:
+          - succeeded
+          - partial
+          - failed
+        secretsSynced:
+          type: integer
+        variablesSynced:
+          type: integer
+        failedCount:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncItemOutcome'
+        error:
+          type:
+          - string
+          - 'null'
+        startedDate:
+          type: string
+          format: date-time
+        finishedDate:
+          type: string
+          format: date-time
+      required:
+      - object
+      - id
+      - organizationId
+      - targetId
+      - trigger
+      - actorId
+      - status
+      - secretsSynced
+      - variablesSynced
+      - failedCount
+      - items
+      - error
+      - startedDate
+      - finishedDate
+    GithubActionsSyncRunList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GithubActionsSyncRun'
+        continuationToken:
+          type: 'null'
+      required:
+      - object
+      - data

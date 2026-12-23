@@ -1,6 +1,7 @@
 import { BACKUP_CRON, runBackup } from './backup'
 import { notifyElapsedRecoveries } from './emergency-sweep'
 import type { Bindings } from './env'
+import { sweepGithubActionsSync } from './github-sync/engine'
 import { DELIVERY_CRON, deliverIntegrations } from './integrations/deliver'
 import { errorKind, log } from './log'
 import { verifyPendingDomains } from './orgs/domains'
@@ -80,6 +81,12 @@ export const scheduled = async (
       await sweepAccess(env)
     } catch (err) {
       log('error', 'pam_access_sweep.failed', { errorKind: errorKind(err) }, env)
+    }
+    // Outbound GitHub Actions secret and variable sync (mo-5pc8yw).
+    try {
+      await sweepGithubActionsSync(env)
+    } catch (err) {
+      log('error', 'gh_actions_sync.failed', { errorKind: errorKind(err) }, env)
     }
   }
   if (backupFailed) throw backupError

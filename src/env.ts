@@ -27,6 +27,11 @@ export interface Bindings {
   D1_SESSIONS?: string
   /** Minimum log level: debug, info (default), warn or error (TASKS #164). */
   LOG_LEVEL?: string
+  /**
+   * Audit event retention in days (default `365`). Set to `0` to disable daily pruning.
+   * Invalid values log a warning and fall back to `365`.
+   */
+  EVENT_RETENTION_DAYS?: string
   /** Build commit hash reported by /api/config. Optional. */
   GIT_HASH?: string
   /** Sender address for outgoing mail, for example `Cloudwarden <noreply@example.com>`. */

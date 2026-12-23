@@ -10,8 +10,15 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>/<table>.<NNNN>.jsonl   one JSON object 
 backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered parts, row counts, SHA-256; written last
 ```
 
-- Tables are read in pages of 500 rows ordered by `rowid` and flushed to R2 as part files of about 5 MB, so memory
+- Tables are read in pages of 2,000 rows ordered by `rowid` and flushed to R2 as part files of about 5 MB, so memory
   use does not grow with table size. BLOB columns are written as `{"$blob":"<base64>"}`.
+- Scheduled runs track D1 query usage and checkpoint progress to `backups/.in-progress.json` when approaching the
+  per-invocation query budget (700 queries, leaving headroom below Cloudflare's 1,000 D1 queries/invocation paid cap).
+  The hourly cron resumes any pending checkpoint until all tables finish, then writes `manifest.json`, deletes the
+  checkpoint and prunes expired backups. Checkpoints older than 24 hours are discarded and their incomplete parts are
+  removed so a stalled run never blocks future backups.
+- Before starting the daily export, the daily trigger prunes audit events older than `EVENT_RETENTION_DAYS` (default
+  `365`; set `0` to disable, see `docs/events.md`) in bounded batches so unbounded event growth does not bloat backups.
 - Every run has its own directory. The manifest is written last (an older manifest at the same path is deleted first),
   so a run directory without `manifest.json` is incomplete; do not restore from it. A failed run deletes the parts it
   wrote.

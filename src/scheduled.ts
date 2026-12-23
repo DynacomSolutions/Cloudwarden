@@ -1,10 +1,11 @@
-import { BACKUP_CRON, runBackup } from './backup'
+import { BACKUP_CRON, resumeBackupIfPending, runBackup } from './backup'
 import { notifyElapsedRecoveries } from './emergency-sweep'
 import type { Bindings } from './env'
 import { pruneExpiredGithubActionsSyncRuns, sweepGithubActionsSync } from './github-sync/engine'
 import { DELIVERY_CRON, deliverIntegrations } from './integrations/deliver'
 import { errorKind, log } from './log'
 import { verifyPendingDomains } from './orgs/domains'
+import { pruneExpiredEvents } from './orgs/events'
 import { sweepAccess } from './pam/leases'
 import { sweepRotation } from './pam/rotation'
 import { sweepDopplerSyncs } from './sm/doppler'
@@ -96,6 +97,11 @@ export const scheduled = async (
   let backupFailed = false
   if (doBackup) {
     try {
+      await pruneExpiredEvents(env, controller.scheduledTime)
+    } catch (err) {
+      log('error', 'events.prune_failed', { errorKind: errorKind(err) }, env)
+    }
+    try {
       await runBackup(env, new Date(controller.scheduledTime))
     } catch (err) {
       backupFailed = true
@@ -134,6 +140,14 @@ export const scheduled = async (
       await pruneExpiredGithubActionsSyncRuns(env)
     } catch (err) {
       log('error', 'gh_actions_sync.prune_failed', { errorKind: errorKind(err) }, env)
+    }
+    // Continue any multi-invocation backup checkpointed on an earlier trigger.
+    if (!doBackup) {
+      try {
+        await resumeBackupIfPending(env, new Date(controller.scheduledTime))
+      } catch (err) {
+        log('error', 'backup.resume_failed', { errorKind: errorKind(err) }, env)
+      }
     }
   }
   if (doDeliver) {

@@ -93,7 +93,7 @@ it('requires device information and a known grant type', async () => {
   expect(((await unknown.json()) as any).error).toBe('unsupported_grant_type')
 })
 
-it('refresh grant rotates the refresh token and rejects replays', async () => {
+it('refresh grant rotates the refresh token, allows one grace retry, and rejects replays', async () => {
   const s = await createSession('refresh@example.com')
   const res = await form('/identity/connect/token', {
     grant_type: 'refresh_token',
@@ -106,12 +106,27 @@ it('refresh grant rotates the refresh token and rejects replays', async () => {
   expect(next.Key).toBe('2.encryptedSymmetricKey')
   expect((await authed('/api/accounts/profile', next.access_token)).status).toBe(200)
 
+  // One retry of the previous token within the grace window recovers from a dropped response.
+  const grace = await form('/identity/connect/token', {
+    grant_type: 'refresh_token',
+    refresh_token: s.refresh_token,
+  })
+  expect(grace.status).toBe(200)
+  const afterGrace = (await grace.json()) as any
+  expect(afterGrace.refresh_token).not.toBe(next.refresh_token)
+
+  // Any further replay of the old token (or the superseded one) is rejected.
   const replay = await form('/identity/connect/token', {
     grant_type: 'refresh_token',
     refresh_token: s.refresh_token,
   })
   expect(replay.status).toBe(400)
   expect(((await replay.json()) as any).error).toBe('invalid_grant')
+  const stale = await form('/identity/connect/token', {
+    grant_type: 'refresh_token',
+    refresh_token: next.refresh_token,
+  })
+  expect(stale.status).toBe(400)
   const garbage = await form('/identity/connect/token', {
     grant_type: 'refresh_token',
     refresh_token: 'nonsense',

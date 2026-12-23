@@ -8,7 +8,7 @@ import type { Bindings, Env } from '../env'
 import { ApiError, errorBody } from '../errors'
 import { createNotification, notificationJson } from '../notifications/center'
 import { relayStatus, relayTestConnection } from '../notifications/relay'
-import { parseBody } from '../validation'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES, parseBody } from '../validation'
 import { HealthUpstreamError, instanceHealth, parseRange } from './health'
 import {
   deletePushSettings,
@@ -164,6 +164,10 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
       void work
     }
   }
+  const readJson = async (c: Context<Env>) => {
+    await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
+    return c.req.json().catch(() => null)
+  }
   api.get(`${PREFIX}/push-settings`, async (c) => c.json(await pushSettingsView(c.env)))
   api.put(`${PREFIX}/push-settings`, async (c) => {
     if (!(await rateLimit(c.env.DB, `pushsave:${c.var.user.uuid}`, 5, 60_000, Date.now()))) {
@@ -171,9 +175,7 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
         'Retry-After': '60',
       })
     }
-    return c.json(
-      await savePushSettings(c.env, await c.req.json().catch(() => null), auditOf(c), later(c)),
-    )
+    return c.json(await savePushSettings(c.env, await readJson(c), auditOf(c), later(c)))
   })
   api.delete(`${PREFIX}/push-settings`, async (c) =>
     c.json(await deletePushSettings(c.env, auditOf(c))),
@@ -181,12 +183,12 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
   // Browser web push switch (TASKS #342).
   api.get(`${PREFIX}/web-push`, async (c) => c.json(await webPushView(c.env)))
   api.put(`${PREFIX}/web-push`, async (c) =>
-    c.json(await saveWebPush(c.env, await c.req.json().catch(() => null), auditOf(c))),
+    c.json(await saveWebPush(c.env, await readJson(c), auditOf(c))),
   )
   // SSO login rate limit (TASKS #424).
   api.get(`${PREFIX}/sso-rate-limit`, async (c) => c.json(await ssoRateLimitView(c.env)))
   api.put(`${PREFIX}/sso-rate-limit`, async (c) =>
-    c.json(await saveSsoRateLimit(c.env, await c.req.json().catch(() => null), auditOf(c))),
+    c.json(await saveSsoRateLimit(c.env, await readJson(c), auditOf(c))),
   )
   api.delete(`${PREFIX}/sso-rate-limit`, async (c) =>
     c.json(await deleteSsoRateLimit(c.env, auditOf(c))),
@@ -287,7 +289,7 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
 
   // Invitations ---------------------------------------------------------
   api.post(`${PREFIX}/invitations`, async (c) => {
-    const body = await c.req.json().catch(() => null)
+    const body = await readJson(c)
     const email = normaliseEmail(
       body && typeof body === 'object' ? (body as { email?: unknown }).email : '',
     )
@@ -349,7 +351,7 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
   })
 
   api.delete(`${PREFIX}/organizations/:id`, async (c) => {
-    if (!(await deleteOrganization(c.env, c.req.param('id') ?? '', auditOf(c)))) {
+    if (!(await deleteOrganization(c, c.req.param('id') ?? '', auditOf(c)))) {
       throw notFound('Organization')
     }
     return c.body(null, 204)

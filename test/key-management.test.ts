@@ -372,6 +372,7 @@ it('regenerates the key pair of an account', async () => {
   const same = await user.call(path, 'POST', {
     userPublicKey: 'public-key',
     userKeyEncryptedUserPrivateKey: '2.repaired',
+    masterPasswordHash: 'client-derived-hash',
   })
   expect(same.status).toBe(200)
   expect((await user.json('/api/accounts/profile')).privateKey).toBe('2.repaired')
@@ -381,6 +382,7 @@ it('regenerates the key pair of an account', async () => {
       await user.call(path, 'POST', {
         userPublicKey: 'other-key',
         userKeyEncryptedUserPrivateKey: '2.x',
+        masterPasswordHash: 'client-derived-hash',
       })
     ).status,
   ).toBe(200)
@@ -393,6 +395,7 @@ it('regenerates the key pair of an account', async () => {
   const fresh = await user.call(path, 'POST', {
     userPublicKey: 'brand-new-key',
     userKeyEncryptedUserPrivateKey: '2.brandNew',
+    masterPasswordHash: 'client-derived-hash',
   })
   expect(fresh.status).toBe(200)
   const profile = await user.json('/api/accounts/profile')
@@ -637,6 +640,7 @@ it('regenerates keys with a new pair and resets what the old public key opened',
   const res = await member.call('/api/accounts/key-management/regenerate-keys', 'POST', {
     userPublicKey: 'another-public-key',
     userKeyEncryptedUserPrivateKey: '2.another',
+    masterPasswordHash: 'client-derived-hash',
   })
   expect(res.status).toBe(200)
   const row = await env.DB.prepare(

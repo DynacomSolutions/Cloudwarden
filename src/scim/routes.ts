@@ -6,7 +6,7 @@
 // Users map to organisation members: creating one invites the address, `active: false` revokes
 // the member and `active: true` restores them, deleting removes them. Groups map to organisation
 // groups and their `members` to group membership.
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, asc, count, eq, inArray, ne, or, type SQL, sql } from 'drizzle-orm'
 import type { Context, MiddlewareHandler } from 'hono'
 import { Hono } from 'hono'
 import { normalizeEmail } from '../auth/users'
@@ -37,8 +37,9 @@ import {
 import { clientKey, overLimit } from '../ratelimit'
 import { sendInvite } from '../routes/org-users'
 import { isUuid } from '../sm/auth'
+import { assertBodyWithin, DEFAULT_MAX_JSON_BYTES } from '../validation'
 import { chunk } from '../vault/ciphers'
-import { matches, parseFilter, ScimError } from './filter'
+import { type Filter, matches, parseFilter, ScimError } from './filter'
 import { applyPatch, PATCH_SCHEMA, type PatchOp, scimBool } from './patch'
 
 type Ctx = Context<Env>
@@ -155,6 +156,22 @@ function groupResource(c: Ctx, g: GroupRow, members: UserRow[]): Json {
   }
 }
 
+async function loadUsersByIds(db: Db, orgUuid: string, ids: string[]): Promise<UserRow[]> {
+  if (ids.length === 0) return []
+  const uo = schema.usersOrganizations
+  const out: UserRow[] = []
+  for (const part of chunk(ids)) {
+    out.push(
+      ...(await db
+        .select({ m: uo, u: { name: schema.users.name, email: schema.users.email } })
+        .from(uo)
+        .leftJoin(schema.users, eq(schema.users.uuid, uo.userUuid))
+        .where(and(eq(uo.organizationUuid, orgUuid), inArray(uo.uuid, part)))),
+    )
+  }
+  return out
+}
+
 async function loadUsers(db: Db, orgUuid: string, id?: string): Promise<UserRow[]> {
   const uo = schema.usersOrganizations
   return db
@@ -166,12 +183,40 @@ async function loadUsers(db: Db, orgUuid: string, id?: string): Promise<UserRow[
         ? and(eq(uo.organizationUuid, orgUuid), eq(uo.uuid, id))
         : eq(uo.organizationUuid, orgUuid),
     )
+    .orderBy(asc(uo.uuid))
 }
 
 async function loadUser(db: Db, orgUuid: string, id: string): Promise<UserRow> {
   const [r] = await loadUsers(db, orgUuid, id)
   if (!r) throw new ScimError(404, 'User not found.')
   return r
+}
+
+async function loadGroupsWithMembers(
+  db: Db,
+  orgUuid: string,
+  groups: (typeof schema.groups.$inferSelect)[],
+) {
+  if (groups.length === 0) return []
+  const links: (typeof schema.groupsUsers.$inferSelect)[] = []
+  for (const part of chunk(groups.map((x) => x.uuid))) {
+    links.push(
+      ...(await db
+        .select()
+        .from(schema.groupsUsers)
+        .where(inArray(schema.groupsUsers.groupUuid, part))),
+    )
+  }
+  const memberIds = [...new Set(links.map((l) => l.organizationUserUuid))]
+  const users = await loadUsersByIds(db, orgUuid, memberIds)
+  const byId = new Map(users.map((u) => [u.m.uuid, u]))
+  return groups.map((group) => ({
+    group,
+    members: links
+      .filter((l) => l.groupUuid === group.uuid)
+      .map((l) => byId.get(l.organizationUserUuid))
+      .filter((u): u is UserRow => !!u),
+  }))
 }
 
 async function loadGroups(db: Db, orgUuid: string, id?: string) {
@@ -182,24 +227,8 @@ async function loadGroups(db: Db, orgUuid: string, id?: string) {
     .where(
       id ? and(eq(g.organizationUuid, orgUuid), eq(g.uuid, id)) : eq(g.organizationUuid, orgUuid),
     )
-  const users = await loadUsers(db, orgUuid)
-  const byId = new Map(users.map((u) => [u.m.uuid, u]))
-  const links: (typeof schema.groupsUsers.$inferSelect)[] = []
-  for (const part of chunk(groups.map((x) => x.uuid))) {
-    links.push(
-      ...(await db
-        .select()
-        .from(schema.groupsUsers)
-        .where(inArray(schema.groupsUsers.groupUuid, part))),
-    )
-  }
-  return groups.map((group) => ({
-    group,
-    members: links
-      .filter((l) => l.groupUuid === group.uuid)
-      .map((l) => byId.get(l.organizationUserUuid))
-      .filter((u): u is UserRow => !!u),
-  }))
+    .orderBy(asc(g.uuid))
+  return loadGroupsWithMembers(db, orgUuid, groups)
 }
 
 async function loadGroup(db: Db, orgUuid: string, id: string) {
@@ -230,27 +259,104 @@ function project(c: Ctx, r: Json): Json {
   )
 }
 
-function listResponse(c: Ctx, resources: Json[]) {
-  const filterText = c.req.query('filter')
-  const filter = filterText ? parseFilter(filterText) : null
-  const all = filter ? resources.filter((r) => matches(r, filter)) : resources
+function parsePaging(c: Ctx) {
   const start = Math.max(1, Number.parseInt(c.req.query('startIndex') ?? '1', 10) || 1)
   const countParam = c.req.query('count')
-  const count = Math.min(
+  const pageCount = Math.min(
     MAX_COUNT,
     Math.max(0, countParam === undefined ? MAX_COUNT : Number.parseInt(countParam, 10) || 0),
   )
-  const page = all.slice(start - 1, start - 1 + count)
+  return { start, pageCount }
+}
+
+function pageResponse(c: Ctx, totalResults: number, start: number, page: Json[]) {
   return respond(c, {
     schemas: [LIST_SCHEMA],
-    totalResults: all.length,
+    totalResults,
     startIndex: start,
     itemsPerPage: page.length,
     Resources: page.map((r) => project(c, r)),
   })
 }
 
+// SQLite lower() only folds ASCII, and D1 caps bound parameters per query (~100).
+// Fall back to the in-memory filter path for non-ASCII values or deep `and` chains.
+const MAX_SQL_FILTER_CLAUSES = 40
+const hasNonAscii = (s: string) => {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return true
+  }
+  return false
+}
+
+function userFilterSql(f: Filter, budget = { left: MAX_SQL_FILTER_CLAUSES }): SQL | null {
+  const uo = schema.usersOrganizations
+  if (f.kind === 'and') {
+    const left = userFilterSql(f.left, budget)
+    const right = left ? userFilterSql(f.right, budget) : null
+    return left && right ? (and(left, right) ?? null) : null
+  }
+  if (--budget.left < 0) return null
+  if (f.kind !== 'cmp' || f.op !== 'eq') return null
+  if (f.path.urn && f.path.urn.toLowerCase() !== USER_SCHEMA.toLowerCase()) return null
+  const attr = f.path.attr.toLowerCase()
+  const sub = f.path.sub?.toLowerCase()
+  if ((attr === 'username' && !sub) || (attr === 'emails' && sub === 'value')) {
+    if (typeof f.value !== 'string' || hasNonAscii(f.value)) return null
+    return sql`lower(coalesce(${schema.users.email}, ${uo.email}, '')) = ${f.value.toLowerCase()}`
+  }
+  if (attr === 'externalid' && !sub && typeof f.value === 'string') {
+    return eq(uo.externalId, f.value)
+  }
+  if (attr === 'id' && !sub && typeof f.value === 'string') {
+    return eq(uo.uuid, f.value)
+  }
+  if (attr === 'active' && !sub && typeof f.value === 'boolean') {
+    return f.value ? ne(uo.status, Status.Revoked) : eq(uo.status, Status.Revoked)
+  }
+  return null
+}
+
+function groupFilterSql(f: Filter, budget = { left: MAX_SQL_FILTER_CLAUSES }): SQL | null {
+  const g = schema.groups
+  if (f.kind === 'and') {
+    const left = groupFilterSql(f.left, budget)
+    const right = left ? groupFilterSql(f.right, budget) : null
+    return left && right ? (and(left, right) ?? null) : null
+  }
+  if (--budget.left < 0) return null
+  if (f.kind !== 'cmp' || f.op !== 'eq') return null
+  if (f.path.urn && f.path.urn.toLowerCase() !== GROUP_SCHEMA.toLowerCase()) return null
+  const attr = f.path.attr.toLowerCase()
+  if (f.path.sub) return null
+  if (attr === 'displayname' && typeof f.value === 'string') {
+    if (hasNonAscii(f.value)) return null
+    return sql`lower(${g.name}) = ${f.value.toLowerCase()}`
+  }
+  if (attr === 'externalid' && typeof f.value === 'string') {
+    return eq(g.externalId, f.value)
+  }
+  if (attr === 'id' && typeof f.value === 'string') {
+    return eq(g.uuid, f.value)
+  }
+  return null
+}
+
+function listResponse(c: Ctx, resources: Json[]) {
+  const filterText = c.req.query('filter')
+  const filter = filterText ? parseFilter(filterText) : null
+  const all = filter ? resources.filter((r) => matches(r, filter)) : resources
+  const { start, pageCount } = parsePaging(c)
+  const page = all.slice(start - 1, start - 1 + pageCount)
+  return pageResponse(c, all.length, start, page)
+}
+
 async function readJson(c: Ctx): Promise<Json> {
+  await assertBodyWithin(
+    c,
+    DEFAULT_MAX_JSON_BYTES,
+    () => new ScimError(413, 'Request body is too large.'),
+  )
   const raw = await c.req.json().catch(() => null)
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ScimError(400, 'The request body must be a JSON object.', 'invalidSyntax')
@@ -592,7 +698,42 @@ function register(p: string) {
   scim.use(`${p}/Groups/*`, requireScimAuth)
 
   scim.get(`${p}/Users`, async (c) => {
-    const rows = await loadUsers(createDb(c.env.DB), orgOf(c))
+    const db = createDb(c.env.DB)
+    const orgUuid = orgOf(c)
+    const filterText = c.req.query('filter')
+    const filter = filterText ? parseFilter(filterText) : null
+    const filterSql = filter ? userFilterSql(filter) : undefined
+    if (!filter || filterSql) {
+      const { start, pageCount } = parsePaging(c)
+      const uo = schema.usersOrganizations
+      const where = filterSql
+        ? and(eq(uo.organizationUuid, orgUuid), filterSql)
+        : eq(uo.organizationUuid, orgUuid)
+      const [totalRow] = await db
+        .select({ total: count() })
+        .from(uo)
+        .leftJoin(schema.users, eq(schema.users.uuid, uo.userUuid))
+        .where(where)
+      const total = totalRow?.total ?? 0
+      if (pageCount === 0 || start - 1 >= total) {
+        return pageResponse(c, total, start, [])
+      }
+      const rows = await db
+        .select({ m: uo, u: { name: schema.users.name, email: schema.users.email } })
+        .from(uo)
+        .leftJoin(schema.users, eq(schema.users.uuid, uo.userUuid))
+        .where(where)
+        .orderBy(asc(uo.uuid))
+        .limit(pageCount)
+        .offset(start - 1)
+      return pageResponse(
+        c,
+        total,
+        start,
+        rows.map((r) => userResource(c, r)),
+      )
+    }
+    const rows = await loadUsers(db, orgUuid)
     return listResponse(
       c,
       rows.map((r) => userResource(c, r)),
@@ -611,12 +752,20 @@ function register(p: string) {
     const email = emailFrom(body)
     if (!email) throw new ScimError(400, 'An email address is required.', 'invalidValue')
     const externalId = stringOrNull(prop(body, 'externalId'))
-    const rows = await loadUsers(db, orgUuid)
-    if (
-      rows.some(
-        (r) => emailOf(r).toLowerCase() === email || (externalId && r.m.externalId === externalId),
-      )
-    ) {
+    const uo = schema.usersOrganizations
+    const dupCond = externalId
+      ? or(
+          sql`lower(coalesce(${schema.users.email}, ${uo.email}, '')) = ${email}`,
+          eq(uo.externalId, externalId),
+        )
+      : sql`lower(coalesce(${schema.users.email}, ${uo.email}, '')) = ${email}`
+    const [existing] = await db
+      .select({ id: uo.uuid })
+      .from(uo)
+      .leftJoin(schema.users, eq(schema.users.uuid, uo.userUuid))
+      .where(and(eq(uo.organizationUuid, orgUuid), dupCond))
+      .limit(1)
+    if (existing) {
       throw new ScimError(409, 'User already exists.', 'uniqueness')
     }
     const active = scimBool(prop(body, 'active')) !== false
@@ -682,7 +831,38 @@ function register(p: string) {
   })
 
   scim.get(`${p}/Groups`, async (c) => {
-    const groups = await loadGroups(createDb(c.env.DB), orgOf(c))
+    const db = createDb(c.env.DB)
+    const orgUuid = orgOf(c)
+    const filterText = c.req.query('filter')
+    const filter = filterText ? parseFilter(filterText) : null
+    const filterSql = filter ? groupFilterSql(filter) : undefined
+    if (!filter || filterSql) {
+      const { start, pageCount } = parsePaging(c)
+      const g = schema.groups
+      const where = filterSql
+        ? and(eq(g.organizationUuid, orgUuid), filterSql)
+        : eq(g.organizationUuid, orgUuid)
+      const [totalRow] = await db.select({ total: count() }).from(g).where(where)
+      const total = totalRow?.total ?? 0
+      if (pageCount === 0 || start - 1 >= total) {
+        return pageResponse(c, total, start, [])
+      }
+      const pageGroups = await db
+        .select()
+        .from(g)
+        .where(where)
+        .orderBy(asc(g.uuid))
+        .limit(pageCount)
+        .offset(start - 1)
+      const loaded = await loadGroupsWithMembers(db, orgUuid, pageGroups)
+      return pageResponse(
+        c,
+        total,
+        start,
+        loaded.map((x) => groupResource(c, x.group, x.members)),
+      )
+    }
+    const groups = await loadGroups(db, orgUuid)
     return listResponse(
       c,
       groups.map((g) => groupResource(c, g.group, g.members)),
@@ -697,17 +877,24 @@ function register(p: string) {
   scim.post(`${p}/Groups`, async (c) => {
     const body = await readJson(c)
     const db = createDb(c.env.DB)
+    const orgUuid = orgOf(c)
     const externalId = stringOrNull(prop(body, 'externalId'))
     const name = stringOrNull(prop(body, 'displayName'))
-    const all = await loadGroups(db, orgOf(c))
-    if (
-      all.some(
-        (g) =>
-          (externalId && g.group.externalId === externalId) ||
-          (!externalId && g.group.name === name),
-      )
-    ) {
-      throw new ScimError(409, 'Group already exists.', 'uniqueness')
+    const groupsTable = schema.groups
+    const dupCond = externalId
+      ? eq(groupsTable.externalId, externalId)
+      : name
+        ? eq(groupsTable.name, name)
+        : undefined
+    if (dupCond) {
+      const [existing] = await db
+        .select({ id: groupsTable.uuid })
+        .from(groupsTable)
+        .where(and(eq(groupsTable.organizationUuid, orgUuid), dupCond))
+        .limit(1)
+      if (existing) {
+        throw new ScimError(409, 'Group already exists.', 'uniqueness')
+      }
     }
     const uuid = await saveGroup(c, db, null, body, true)
     const g = await loadGroup(db, orgOf(c), uuid)

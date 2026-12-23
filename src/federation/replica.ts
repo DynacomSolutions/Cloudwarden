@@ -28,6 +28,8 @@ import {
 const CIPHER_FETCH_CHUNK = 200
 /** Time each peer may take in the scheduled resynchronisation. */
 export const RESYNC_BUDGET_MS = 20_000
+const RESYNC_CURSOR_KEY = 'federation.resync_cursor'
+const RESYNC_PAGE_SIZE = 100
 /** Invitations a peer may send per hour, and invitation emails per user per day. */
 export const INVITES_PER_PEER_HOUR = 30
 export const INVITE_EMAILS_PER_USER_DAY = 5
@@ -621,25 +623,109 @@ export async function purgeReplica(
   return true
 }
 
-/** Users of this instance that hold anything from `peer`. */
-async function usersOfPeer(env: Bindings, peerUuid: string): Promise<string[]> {
+/** Whether `userUuid` currently holds any replica or accepted invitation from `peerUuid`. */
+async function hasPeerUser(env: Bindings, peerUuid: string, userUuid: string): Promise<boolean> {
   const db = createDb(env.DB)
   const [a, b] = await Promise.all([
     db
       .select({ u: schema.federationReplicaOrgs.userUuid })
       .from(schema.federationReplicaOrgs)
-      .where(eq(schema.federationReplicaOrgs.peerUuid, peerUuid)),
+      .where(
+        and(
+          eq(schema.federationReplicaOrgs.peerUuid, peerUuid),
+          eq(schema.federationReplicaOrgs.userUuid, userUuid),
+        ),
+      )
+      .limit(1),
     db
       .select({ u: schema.federationInvitations.userUuid })
       .from(schema.federationInvitations)
       .where(
         and(
           eq(schema.federationInvitations.peerUuid, peerUuid),
+          eq(schema.federationInvitations.userUuid, userUuid),
           eq(schema.federationInvitations.status, 'accepted'),
         ),
-      ),
+      )
+      .limit(1),
   ])
-  return [...new Set([...a, ...b].map((r) => r.u))]
+  return a.length > 0 || b.length > 0
+}
+
+/** Deterministic sorted page of users that hold anything from `peer`. */
+async function usersOfPeerPage(
+  env: Bindings,
+  peerUuid: string,
+  afterUuid: string,
+  limit: number,
+  upToUuid?: string,
+): Promise<string[]> {
+  const sqlText = upToUuid
+    ? `SELECT user_uuid FROM (
+         SELECT user_uuid FROM federation_replica_orgs WHERE peer_uuid = ?1
+         UNION
+         SELECT user_uuid FROM federation_invitations WHERE peer_uuid = ?1 AND status = 'accepted'
+       ) WHERE user_uuid > ?2 AND user_uuid <= ?3 ORDER BY user_uuid ASC LIMIT ?4`
+    : `SELECT user_uuid FROM (
+         SELECT user_uuid FROM federation_replica_orgs WHERE peer_uuid = ?1
+         UNION
+         SELECT user_uuid FROM federation_invitations WHERE peer_uuid = ?1 AND status = 'accepted'
+       ) WHERE user_uuid > ?2 ORDER BY user_uuid ASC LIMIT ?3`
+  const stmt = upToUuid
+    ? env.DB.prepare(sqlText).bind(peerUuid, afterUuid, upToUuid, limit)
+    : env.DB.prepare(sqlText).bind(peerUuid, afterUuid, limit)
+  const { results } = await stmt.all<{ user_uuid: string }>()
+  return results.map((r) => r.user_uuid)
+}
+
+/** Users of this instance that hold anything from `peer`, in deterministic order. */
+async function usersOfPeer(env: Bindings, peerUuid: string): Promise<string[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT user_uuid FROM (
+       SELECT user_uuid FROM federation_replica_orgs WHERE peer_uuid = ?1
+       UNION
+       SELECT user_uuid FROM federation_invitations WHERE peer_uuid = ?1 AND status = 'accepted'
+     ) ORDER BY user_uuid ASC`,
+  )
+    .bind(peerUuid)
+    .all<{ user_uuid: string }>()
+  return results.map((r) => r.user_uuid)
+}
+
+async function loadResyncCursors(db: Db): Promise<Record<string, string>> {
+  const [row] = await db
+    .select({ config: schema.instanceSettings.config })
+    .from(schema.instanceSettings)
+    .where(eq(schema.instanceSettings.key, RESYNC_CURSOR_KEY))
+    .limit(1)
+  if (!row) return {}
+  try {
+    const parsed = JSON.parse(row.config)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.fromEntries(
+        Object.entries(parsed).filter(([, v]) => typeof v === 'string') as [string, string][],
+      )
+    }
+  } catch {
+    // Ignore malformed cursor state and start from the beginning.
+  }
+  return {}
+}
+
+async function saveResyncCursors(db: Db, cursors: Record<string, string>, now: number) {
+  await db
+    .insert(schema.instanceSettings)
+    .values({
+      key: RESYNC_CURSOR_KEY,
+      config: JSON.stringify(cursors),
+      sealedSecrets: null,
+      updatedAt: now,
+      updatedBy: null,
+    })
+    .onConflictDoUpdate({
+      target: schema.instanceSettings.key,
+      set: { config: JSON.stringify(cursors), updatedAt: now },
+    })
 }
 
 async function loadUser(env: Bindings, uuid: string) {
@@ -682,7 +768,7 @@ export async function handlePeerEvent(
   peer: Peer,
   body: z.infer<typeof eventSchema>,
 ) {
-  if (!(await usersOfPeer(env, peer.uuid)).includes(body.userId)) {
+  if (!(await hasPeerUser(env, peer.uuid, body.userId))) {
     throw new ApiError(404, 'Unknown federated user.')
   }
   const user = await loadUser(env, body.userId)
@@ -773,23 +859,75 @@ export async function syncUser(env: Bindings, user: User): Promise<void> {
   }
 }
 
-/** Scheduled catch-up for lost events: every user of every active peer. */
-export async function resyncAll(env: Bindings): Promise<void> {
-  const peers = await createDb(env.DB).select().from(schema.federationPeers)
-  for (const peer of peers.filter(isActive)) {
-    // Each peer gets a bounded share of the run, so one slow peer cannot starve the others.
-    const deadline = Date.now() + RESYNC_BUDGET_MS
-    for (const uuid of await usersOfPeer(env, peer.uuid)) {
-      if (Date.now() > deadline) break
-      const user = await loadUser(env, uuid)
-      if (!user) continue
-      try {
-        if (await syncUserFromPeer(env, user, peer, deadline)) await announce(env, uuid)
-      } catch (err) {
-        log('warn', 'federation.resync_failed', { errorKind: errorKind(err) }, env)
-      }
+/**
+ * Scheduled catch-up for lost events: every user of every active peer, ordered deterministically
+ * and resuming from a stored per-peer cursor when a run exhausts its time budget so tail users
+ * are never starved.
+ */
+export async function resyncAll(env: Bindings, budgetMs = RESYNC_BUDGET_MS): Promise<void> {
+  const db = createDb(env.DB)
+  const peers = await db.select().from(schema.federationPeers)
+  const activePeers = peers.filter(isActive)
+  const activeIds = new Set(activePeers.map((p) => p.uuid))
+  const cursors = await loadResyncCursors(db)
+  let saved = JSON.stringify(cursors)
+  const persistIfChanged = async () => {
+    const next = JSON.stringify(cursors)
+    if (next !== saved) {
+      await saveResyncCursors(db, cursors, Date.now())
+      saved = next
     }
   }
+  for (const id of Object.keys(cursors)) {
+    if (!activeIds.has(id)) delete cursors[id]
+  }
+  for (const peer of activePeers) {
+    // Each peer gets a bounded share of the run, so one slow peer cannot starve the others.
+    const deadline = Date.now() + budgetMs
+    const startCursor = cursors[peer.uuid] ?? ''
+    const runSlice = async (afterInitial: string, upTo?: string): Promise<boolean> => {
+      let after = afterInitial
+      for (;;) {
+        const page = await usersOfPeerPage(env, peer.uuid, after, RESYNC_PAGE_SIZE, upTo)
+        if (page.length === 0) return true
+        for (const uuid of page) {
+          if (Date.now() > deadline) {
+            if (after) cursors[peer.uuid] = after
+            return false
+          }
+          const user = await loadUser(env, uuid)
+          if (user) {
+            try {
+              if (await syncUserFromPeer(env, user, peer, deadline)) await announce(env, uuid)
+            } catch (err) {
+              log('warn', 'federation.resync_failed', { errorKind: errorKind(err) }, env)
+            }
+          }
+          after = uuid
+          if (Date.now() > deadline) {
+            cursors[peer.uuid] = after
+            return false
+          }
+        }
+        if (page.length < RESYNC_PAGE_SIZE) return true
+      }
+    }
+    const finishedTail = await runSlice(startCursor)
+    if (!finishedTail) {
+      await persistIfChanged()
+      continue
+    }
+    if (startCursor) {
+      const finishedWrap = await runSlice('', startCursor)
+      if (!finishedWrap) {
+        await persistIfChanged()
+        continue
+      }
+    }
+    delete cursors[peer.uuid]
+    await persistIfChanged()
+  }
+  await persistIfChanged()
 }
 
 /** Unpairing or a removed peer: purge every replica that came from it and tell the devices. */

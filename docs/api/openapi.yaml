@@ -85,6 +85,14 @@ tags:
   description: 'Cloudwarden federated organisations (docs/federation.md), not part of the Bitwarden API. `/federation/v1/*` is server to server: every request carries an RFC 9421 HTTP Message Signature (Ed25519, components `@method`, `@target-uri`, `content-type`, `content-digest`, `cloudwarden-federated-user`, `cloudwarden-federated-device`, with `created`, `expires`, `nonce` and `keyid` set to the sender instance id) and a Content-Digest; unknown, unapproved or suspended peers get 403, bad or replayed signatures 401. `/api/cloudwarden/federation/*` serves the web client. Everything answers 404 unless `FEDERATION_ENABLED` is true.'
 - name: PrivilegedAccess
   description: 'Privileged access management (docs/privileged-access.md): access connectors, credential rotation, access rules, access requests and leases. Read from the GPL-3.0 generated API client in github.com/bitwarden/sdk-internal (`crates/bitwarden-api-api`). Administration needs an owner or admin; requests and leases need privileged access (`users/enable-pam`). The connector-facing routes under `/api/access-connectors/rotation` accept only an access connector token (scope `api.access-connector`).'
+- name: Emergency Access
+  description: 'Trusted emergency contacts (view and takeover) and recovery workflow. Served under `/api/emergency-access`.'
+- name: Groups
+  description: 'Organization member groups and collection grants. Needs the `manageGroups` permission; access-all groups require an owner or admin.'
+- name: Sso
+  description: 'Organization single sign-on configuration, provider tests and browser-facing OIDC and SAML 2.0 endpoints.'
+- name: OrganizationDomains
+  description: 'Organization claimed DNS domains for SSO discovery and claimed-account management.'
 paths:
 
   /api/accounts:
@@ -20935,6 +20943,1845 @@ paths:
           description: Not found.
       x-source-version: sdk-internal@main
       x-source-file: crates/bitwarden-api-api/src/apis/cipher_lease_api.rs
+  /api/emergency-access/trusted:
+    get:
+      tags:
+      - Emergency Access
+      operationId: listEmergencyAccessTrusted
+      summary: List trusted emergency contacts granted by the caller
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyAccessGranteeDetailsList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/granted:
+    get:
+      tags:
+      - Emergency Access
+      operationId: listEmergencyAccessGranted
+      summary: List emergency access grants given to the caller
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyAccessGrantorDetailsList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/invite:
+    post:
+      tags:
+      - Emergency Access
+      operationId: inviteEmergencyAccess
+      summary: Invite an emergency contact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyAccessInviteRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}:
+    get:
+      tags:
+      - Emergency Access
+      operationId: getEmergencyAccess
+      summary: Get an emergency access record
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyAccessResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+    put:
+      tags:
+      - Emergency Access
+      operationId: updateEmergencyAccess
+      summary: Update an emergency access grant
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyAccessUpdateRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+    post:
+      tags:
+      - Emergency Access
+      operationId: updateEmergencyAccessPost
+      summary: Update an emergency access grant (POST alias)
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyAccessUpdateRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+    delete:
+      tags:
+      - Emergency Access
+      operationId: deleteEmergencyAccess
+      summary: Delete an emergency access grant
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/delete:
+    post:
+      tags:
+      - Emergency Access
+      operationId: deleteEmergencyAccessPost
+      summary: Delete an emergency access grant (POST alias)
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/reinvite:
+    post:
+      tags:
+      - Emergency Access
+      operationId: reinviteEmergencyAccess
+      summary: Resend an emergency access invitation
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/accept:
+    post:
+      tags:
+      - Emergency Access
+      operationId: acceptEmergencyAccess
+      summary: Accept an emergency access invitation
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - token
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/confirm:
+    post:
+      tags:
+      - Emergency Access
+      operationId: confirmEmergencyAccess
+      summary: Confirm an accepted emergency contact with an encrypted user key
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - key
+              properties:
+                key:
+                  type: string
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/policies:
+    get:
+      tags:
+      - Emergency Access
+      operationId: listEmergencyAccessPolicies
+      summary: List master password policies applicable to an approved takeover
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyResponseList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/initiate:
+    post:
+      tags:
+      - Emergency Access
+      operationId: initiateEmergencyAccess
+      summary: Initiate an emergency access recovery request
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/approve:
+    post:
+      tags:
+      - Emergency Access
+      operationId: approveEmergencyAccess
+      summary: Approve a pending emergency access request
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/reject:
+    post:
+      tags:
+      - Emergency Access
+      operationId: rejectEmergencyAccess
+      summary: Reject a pending or approved emergency access request
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/view:
+    post:
+      tags:
+      - Emergency Access
+      operationId: viewEmergencyAccess
+      summary: View the grantor's vault items after approved view recovery
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyAccessViewResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/takeover:
+    post:
+      tags:
+      - Emergency Access
+      operationId: takeoverEmergencyAccess
+      summary: Fetch key and KDF parameters for an approved takeover
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyAccessTakeoverResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/emergency-access/{id}/password:
+    post:
+      tags:
+      - Emergency Access
+      operationId: setEmergencyAccessPassword
+      summary: Complete an emergency access takeover with a new master password
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyAccessPasswordRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/emergency-access.ts
+  /api/organizations/{orgId}/groups:
+    get:
+      tags:
+      - Groups
+      operationId: listGroups
+      summary: List groups in an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    post:
+      tags:
+      - Groups
+      operationId: createGroup
+      summary: Create a group in an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GroupRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    delete:
+      tags:
+      - Groups
+      operationId: bulkDeleteGroups
+      summary: Delete multiple groups in an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - ids
+              properties:
+                ids:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/groups/details:
+    get:
+      tags:
+      - Groups
+      operationId: listGroupDetails
+      summary: List groups with collection grants in an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupDetailsResponseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/groups/{id}:
+    get:
+      tags:
+      - Groups
+      operationId: getGroup
+      summary: Get a group with its collection grants
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupDetailsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    put:
+      tags:
+      - Groups
+      operationId: updateGroup
+      summary: Update a group
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GroupRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    post:
+      tags:
+      - Groups
+      operationId: updateGroupPost
+      summary: Update a group (POST alias)
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GroupRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    delete:
+      tags:
+      - Groups
+      operationId: deleteGroup
+      summary: Delete a group
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/groups/{id}/delete:
+    post:
+      tags:
+      - Groups
+      operationId: deleteGroupPost
+      summary: Delete a group (POST alias)
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/groups/{id}/details:
+    get:
+      tags:
+      - Groups
+      operationId: getGroupDetails
+      summary: Get detailed collection grants of a group
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupDetailsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/groups/{id}/users:
+    get:
+      tags:
+      - Groups
+      operationId: listGroupUsers
+      summary: List organization user IDs belonging to a group
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+    put:
+      tags:
+      - Groups
+      operationId: updateGroupUsers
+      summary: Replace the member list of a group
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: string
+                format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/groups.ts
+  /api/organizations/{orgId}/users/{id}/reset-password-details:
+    get:
+      tags:
+      - OrganizationUsers
+      operationId: getResetPasswordDetails
+      summary: Get account recovery key details for a member
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUserResetPasswordDetailsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/account-recovery.ts
+  /api/organizations/{orgId}/users/account-recovery-details:
+    post:
+      tags:
+      - OrganizationUsers
+      operationId: listAccountRecoveryDetails
+      summary: Get account recovery details for multiple members
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUserResetPasswordDetailsList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/account-recovery.ts
+  /api/organizations/{orgId}/users/{id}/reset-password:
+    put:
+      tags:
+      - OrganizationUsers
+      operationId: resetMemberPassword
+      summary: Reset a member's master password via account recovery
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationUserResetPasswordRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/account-recovery.ts
+  /api/organizations/{orgId}/users/{id}/recover-account:
+    put:
+      tags:
+      - OrganizationUsers
+      operationId: recoverMemberAccount
+      summary: Recover a member's master password, two-step login or both
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationUserRecoverAccountRequest'
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/account-recovery.ts
+  /api/organizations/domain/sso/verified:
+    post:
+      tags:
+      - OrganizationDomains
+      operationId: listVerifiedSsoDomains
+      summary: Look up verified SSO organizations for an email address
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - email
+              properties:
+                email:
+                  type: string
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifiedOrganizationDomainSsoDetailsList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/domain/sso/details:
+    post:
+      tags:
+      - OrganizationDomains
+      operationId: getSsoDomainDetails
+      summary: Look up claimed domain SSO details for an email address
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - email
+              properties:
+                email:
+                  type: string
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainSsoDetailsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/sso:
+    get:
+      tags:
+      - Sso
+      operationId: getOrganizationSso
+      summary: Get an organization's SSO configuration
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationSsoResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+    post:
+      tags:
+      - Sso
+      operationId: saveOrganizationSso
+      summary: Save an organization's SSO configuration
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationSsoRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationSsoResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/sso/test:
+    post:
+      tags:
+      - Sso
+      operationId: testOrganizationSso
+      summary: Test an SSO configuration against the identity provider without saving
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/SsoConfigData'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsoTestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/domain:
+    get:
+      tags:
+      - OrganizationDomains
+      operationId: listOrganizationDomains
+      summary: List claimed domains for an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+    post:
+      tags:
+      - OrganizationDomains
+      operationId: createOrganizationDomain
+      summary: Add a claimed domain to an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - domainName
+              properties:
+                domainName:
+                  type: string
+                  maxLength: 255
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Domain is already added or claimed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/domain/mini:
+    get:
+      tags:
+      - OrganizationDomains
+      operationId: listOrganizationDomainsMini
+      summary: List claimed domains in compact form
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainMiniList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/domain/{id}:
+    get:
+      tags:
+      - OrganizationDomains
+      operationId: getOrganizationDomain
+      summary: Get a claimed domain record
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+    delete:
+      tags:
+      - OrganizationDomains
+      operationId: deleteOrganizationDomain
+      summary: Remove a claimed domain from an organization
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/domain/{id}/verify:
+    post:
+      tags:
+      - OrganizationDomains
+      operationId: verifyOrganizationDomain
+      summary: Trigger DNS TXT verification for a claimed domain
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDomainResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Domain is already claimed by another organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/domain/{id}/remove:
+    post:
+      tags:
+      - OrganizationDomains
+      operationId: deleteOrganizationDomainPost
+      summary: Remove a claimed domain from an organization (POST alias)
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/users/delete-account:
+    delete:
+      tags:
+      - OrganizationUsers
+      operationId: bulkDeleteClaimedAccounts
+      summary: Delete multiple claimed member accounts
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationUserBulkRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUserBulkResponseList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/organizations/{orgId}/users/{id}/delete-account:
+    delete:
+      tags:
+      - OrganizationUsers
+      operationId: deleteClaimedAccount
+      summary: Delete a claimed member account
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+    post:
+      tags:
+      - OrganizationUsers
+      operationId: deleteClaimedAccountPost
+      summary: Delete a claimed member account (POST alias)
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/accounts/sso/{organizationId}/delete:
+    post:
+      tags:
+      - Accounts
+      operationId: unlinkOrganizationSsoPost
+      summary: Unlink from an organization SSO (POST alias)
+      parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success, empty body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /api/accounts/key-connector/confirmation-details/{identifier}:
+    get:
+      tags:
+      - Accounts
+      operationId: getKeyConnectorConfirmationDetails
+      summary: Get organization name for Key Connector confirmation
+      parameters:
+      - name: identifier
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyConnectorConfirmationDetailsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso-admin.ts
+  /identity/connect/authorize:
+    get:
+      tags:
+      - Sso
+      operationId: authorizeSso
+      summary: Start an SSO authorization code flow with PKCE
+      security: []
+      parameters:
+      - name: client_id
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: redirect_uri
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uri
+      - name: response_type
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - code
+      - name: scope
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: state
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: code_challenge
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: code_challenge_method
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - S256
+      - name: domain_hint
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: ssoToken
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: response_mode
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - query
+      - name: user_identifier
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Auto-submitting HTML form for SAML HTTP-POST binding.
+          content:
+            text/html:
+              schema:
+                type: string
+        '302':
+          description: Redirect to the identity provider.
+        '400':
+          description: HTML error page describing why SSO could not start.
+          content:
+            text/html:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
+  /sso/oidc-signin:
+    get:
+      tags:
+      - Sso
+      operationId: oidcSigninGet
+      summary: OpenID Connect redirect callback
+      security: []
+      parameters:
+      - name: state
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: code
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '302':
+          description: Redirect back to the Bitwarden client with an authorization code.
+        '400':
+          description: HTML error page when validation fails.
+          content:
+            text/html:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
+    post:
+      tags:
+      - Sso
+      operationId: oidcSigninPost
+      summary: OpenID Connect form-post callback
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                state:
+                  type: string
+                code:
+                  type: string
+      responses:
+        '302':
+          description: Redirect back to the Bitwarden client with an authorization code.
+        '400':
+          description: HTML error page when validation fails.
+          content:
+            text/html:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
+  /sso/oidc-signedout:
+    get:
+      tags:
+      - Sso
+      operationId: oidcSignedOut
+      summary: OpenID Connect post-logout landing page
+      security: []
+      responses:
+        '200':
+          description: Signed-out HTML page.
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: Error page.
+          content:
+            text/html:
+              schema:
+                type: string
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
+  /sso/saml2/{orgId}:
+    get:
+      tags:
+      - Sso
+      operationId: getSamlMetadata
+      summary: Download SAML 2.0 service provider metadata XML
+      security: []
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: SAML 2.0 service provider metadata XML document.
+          content:
+            application/samlmetadata+xml:
+              schema:
+                type: string
+        '400':
+          description: HTML error page when no SSO configuration exists for the organization.
+          content:
+            text/html:
+              schema:
+                type: string
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
+  /sso/saml2/{orgId}/Acs:
+    post:
+      tags:
+      - Sso
+      operationId: postSamlAcs
+      summary: SAML 2.0 Assertion Consumer Service callback
+      security: []
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+              - SAMLResponse
+              properties:
+                SAMLResponse:
+                  type: string
+                RelayState:
+                  type: string
+      responses:
+        '302':
+          description: Redirect back to the Bitwarden client with an authorization code.
+        '400':
+          description: HTML error page when SAML validation fails.
+          content:
+            text/html:
+              schema:
+                type: string
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: web-v2026.9.1
+      x-source-file: src/routes/sso.ts
 components:
   securitySchemes:
     federationSignature:
@@ -29463,6 +31310,18 @@ components:
           type: string
         userKeyEncryptedUserPrivateKey:
           type: string
+        masterPasswordHash:
+          type:
+          - string
+          - 'null'
+        userVerificationToken:
+          type:
+          - string
+          - 'null'
+        otp:
+          type:
+          - string
+          - 'null'
       required:
       - userPublicKey
       - userKeyEncryptedUserPrivateKey
@@ -31822,3 +33681,895 @@ components:
       required:
       - object
       - data
+    EmergencyAccessGranteeDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - emergencyAccessGranteeDetails
+        id:
+          type: string
+          format: uuid
+        granteeId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        name:
+          type:
+          - string
+          - 'null'
+        email:
+          type: string
+        type:
+          type: integer
+          enum:
+          - 0
+          - 1
+          description: 0 = View, 1 = Takeover.
+        status:
+          type: integer
+          enum:
+          - 0
+          - 1
+          - 2
+          - 3
+          - 4
+          description: 0 = Invited, 1 = Accepted, 2 = Confirmed, 3 = RecoveryInitiated, 4 = RecoveryApproved.
+        waitTimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+        creationDate:
+          type: string
+          format: date-time
+        avatarColor:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - id
+      - email
+      - type
+      - status
+      - waitTimeDays
+      - creationDate
+    EmergencyAccessGranteeDetailsList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmergencyAccessGranteeDetailsResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    EmergencyAccessGrantorDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - emergencyAccessGrantorDetails
+        id:
+          type: string
+          format: uuid
+        grantorId:
+          type: string
+          format: uuid
+        name:
+          type:
+          - string
+          - 'null'
+        email:
+          type:
+          - string
+          - 'null'
+        type:
+          type: integer
+          enum:
+          - 0
+          - 1
+        status:
+          type: integer
+          enum:
+          - 0
+          - 1
+          - 2
+          - 3
+          - 4
+        waitTimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+        creationDate:
+          type: string
+          format: date-time
+        avatarColor:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - id
+      - grantorId
+      - type
+      - status
+      - waitTimeDays
+      - creationDate
+    EmergencyAccessGrantorDetailsList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmergencyAccessGrantorDetailsResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    EmergencyAccessInviteRequest:
+      type: object
+      required:
+      - email
+      - type
+      - waitTimeDays
+      properties:
+        email:
+          type: string
+          minLength: 3
+          maxLength: 256
+        type:
+          type: integer
+          enum:
+          - 0
+          - 1
+        waitTimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+    EmergencyAccessUpdateRequest:
+      type: object
+      required:
+      - type
+      - waitTimeDays
+      properties:
+        type:
+          type: integer
+          enum:
+          - 0
+          - 1
+        waitTimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+        keyEncrypted:
+          type:
+          - string
+          - 'null'
+    EmergencyAccessResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - emergencyAccess
+        id:
+          type: string
+          format: uuid
+        status:
+          type: integer
+          enum:
+          - 0
+          - 1
+          - 2
+          - 3
+          - 4
+        type:
+          type: integer
+          enum:
+          - 0
+          - 1
+        waitTimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+      required:
+      - object
+      - id
+      - status
+      - type
+      - waitTimeDays
+    EmergencyAccessViewResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - emergencyAccessView
+        keyEncrypted:
+          type:
+          - string
+          - 'null'
+        ciphers:
+          type: array
+          items:
+            $ref: '#/components/schemas/CipherResponse'
+      required:
+      - object
+      - ciphers
+    EmergencyAccessTakeoverResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - emergencyAccessTakeover
+        keyEncrypted:
+          type:
+          - string
+          - 'null'
+        kdf:
+          type: integer
+        kdfIterations:
+          type: integer
+        kdfMemory:
+          type:
+          - integer
+          - 'null'
+        kdfParallelism:
+          type:
+          - integer
+          - 'null'
+      required:
+      - object
+      - kdf
+      - kdfIterations
+    EmergencyAccessPasswordRequest:
+      type: object
+      required:
+      - newMasterPasswordHash
+      - key
+      properties:
+        newMasterPasswordHash:
+          type: string
+        key:
+          type: string
+    GroupRequest:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        accessAll:
+          type:
+          - boolean
+          - 'null'
+        externalId:
+          type:
+          - string
+          - 'null'
+        collections:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/SelectionReadOnly'
+        users:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+            format: uuid
+    GroupResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - group
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        accessAll:
+          type: boolean
+        externalId:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - id
+      - organizationId
+      - name
+      - accessAll
+    GroupResponseList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GroupResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    GroupDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - groupDetails
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        accessAll:
+          type: boolean
+        externalId:
+          type:
+          - string
+          - 'null'
+        collections:
+          type: array
+          items:
+            $ref: '#/components/schemas/SelectionReadOnly'
+      required:
+      - object
+      - id
+      - organizationId
+      - name
+      - accessAll
+      - collections
+    GroupDetailsResponseList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GroupDetailsResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    OrganizationUserResetPasswordDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - organizationUserResetPasswordDetails
+        organizationUserId:
+          type: string
+          format: uuid
+        kdf:
+          type: integer
+        kdfIterations:
+          type: integer
+        kdfMemory:
+          type:
+          - integer
+          - 'null'
+        kdfParallelism:
+          type:
+          - integer
+          - 'null'
+        masterPasswordSalt:
+          type: string
+        resetPasswordKey:
+          type: string
+        encryptedPrivateKey:
+          type: string
+      required:
+      - object
+      - organizationUserId
+      - kdf
+      - kdfIterations
+      - masterPasswordSalt
+      - resetPasswordKey
+      - encryptedPrivateKey
+    OrganizationUserResetPasswordDetailsList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUserResetPasswordDetailsResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    OrganizationUserResetPasswordRequest:
+      type: object
+      required:
+      - newMasterPasswordHash
+      - key
+      properties:
+        newMasterPasswordHash:
+          type: string
+        key:
+          type: string
+          pattern: '^\d+\.[A-Za-z0-9+/=|_-]+$'
+    OrganizationUserRecoverAccountRequest:
+      type: object
+      properties:
+        resetMasterPassword:
+          type:
+          - boolean
+          - 'null'
+        resetTwoFactor:
+          type:
+          - boolean
+          - 'null'
+        authenticationData:
+          oneOf:
+          - $ref: '#/components/schemas/MasterPasswordAuthenticationData'
+          - type: 'null'
+        unlockData:
+          oneOf:
+          - $ref: '#/components/schemas/MasterPasswordUnlockData'
+          - type: 'null'
+        newMasterPasswordHash:
+          type:
+          - string
+          - 'null'
+        key:
+          type:
+          - string
+          - 'null'
+    VerifiedOrganizationDomainSsoDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - verifiedOrganizationDomainSsoDetails
+        organizationName:
+          type: string
+        organizationIdentifier:
+          type:
+          - string
+          - 'null'
+        domainName:
+          type: string
+      required:
+      - object
+      - organizationName
+      - domainName
+    VerifiedOrganizationDomainSsoDetailsList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/VerifiedOrganizationDomainSsoDetailsResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    OrganizationDomainSsoDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - organizationDomainSsoDetails
+        id:
+          type: string
+          format: uuid
+        organizationIdentifier:
+          type:
+          - string
+          - 'null'
+        ssoAvailable:
+          type: boolean
+        domainName:
+          type: string
+        verifiedDate:
+          type: string
+          format: date-time
+      required:
+      - object
+      - id
+      - ssoAvailable
+      - domainName
+      - verifiedDate
+    SsoConfigData:
+      type: object
+      properties:
+        configType:
+          type:
+          - integer
+          - 'null'
+          enum:
+          - 0
+          - 1
+          - 2
+          - null
+          description: 0 = None, 1 = OpenIdConnect, 2 = Saml2.
+        memberDecryptionType:
+          type:
+          - integer
+          - 'null'
+          enum:
+          - 0
+          - 1
+          - 2
+          - null
+          description: 0 = MasterPassword, 1 = KeyConnector, 2 = TrustedDeviceEncryption.
+        keyConnectorUrl:
+          type:
+          - string
+          - 'null'
+        authority:
+          type:
+          - string
+          - 'null'
+        clientId:
+          type:
+          - string
+          - 'null'
+        clientSecret:
+          type:
+          - string
+          - 'null'
+        metadataAddress:
+          type:
+          - string
+          - 'null'
+        redirectBehavior:
+          type:
+          - integer
+          - 'null'
+        getClaimsFromUserInfoEndpoint:
+          type:
+          - boolean
+          - 'null'
+        additionalScopes:
+          type:
+          - string
+          - 'null'
+        additionalUserIdClaimTypes:
+          type:
+          - string
+          - 'null'
+        additionalEmailClaimTypes:
+          type:
+          - string
+          - 'null'
+        additionalNameClaimTypes:
+          type:
+          - string
+          - 'null'
+        acrValues:
+          type:
+          - string
+          - 'null'
+        expectedReturnAcrValue:
+          type:
+          - string
+          - 'null'
+        allowUnverifiedEmail:
+          type:
+          - boolean
+          - 'null'
+        spUniqueEntityId:
+          type:
+          - boolean
+          - 'null'
+        spNameIdFormat:
+          type:
+          - integer
+          - 'null'
+        spOutboundSigningAlgorithm:
+          type:
+          - string
+          - 'null'
+        spSigningBehavior:
+          type:
+          - integer
+          - 'null'
+        spMinIncomingSigningAlgorithm:
+          type:
+          - string
+          - 'null'
+        spWantAssertionsSigned:
+          type:
+          - boolean
+          - 'null'
+        spValidateCertificates:
+          type:
+          - boolean
+          - 'null'
+        idpEntityId:
+          type:
+          - string
+          - 'null'
+        idpBindingType:
+          type:
+          - integer
+          - 'null'
+        idpSingleSignOnServiceUrl:
+          type:
+          - string
+          - 'null'
+        idpSingleLogoutServiceUrl:
+          type:
+          - string
+          - 'null'
+        idpX509PublicCert:
+          type:
+          - string
+          - 'null'
+        idpOutboundSigningAlgorithm:
+          type:
+          - string
+          - 'null'
+        idpAllowUnsolicitedAuthnResponse:
+          type:
+          - boolean
+          - 'null'
+        idpDisableOutboundLogoutRequests:
+          type:
+          - boolean
+          - 'null'
+        idpWantAuthnRequestsSigned:
+          type:
+          - boolean
+          - 'null'
+    OrganizationSsoUrls:
+      type: object
+      properties:
+        callbackPath:
+          type: string
+          format: uri
+        signedOutCallbackPath:
+          type: string
+          format: uri
+        spEntityId:
+          type: string
+          format: uri
+        spEntityIdStatic:
+          type: string
+          format: uri
+        spMetadataUrl:
+          type: string
+          format: uri
+        spAcsUrl:
+          type: string
+          format: uri
+      required:
+      - callbackPath
+      - signedOutCallbackPath
+      - spEntityId
+      - spEntityIdStatic
+      - spMetadataUrl
+      - spAcsUrl
+    OrganizationSsoRequest:
+      type: object
+      required:
+      - enabled
+      properties:
+        enabled:
+          type: boolean
+        identifier:
+          type:
+          - string
+          - 'null'
+          maxLength: 50
+        data:
+          oneOf:
+          - $ref: '#/components/schemas/SsoConfigData'
+          - type: 'null'
+    OrganizationSsoResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - organizationSso
+        enabled:
+          type: boolean
+        identifier:
+          type:
+          - string
+          - 'null'
+        data:
+          oneOf:
+          - $ref: '#/components/schemas/SsoConfigData'
+          - type: 'null'
+        urls:
+          $ref: '#/components/schemas/OrganizationSsoUrls'
+      required:
+      - object
+      - enabled
+      - urls
+    SsoTestResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - ssoTest
+        success:
+          type: boolean
+        problems:
+          type: array
+          items:
+            type: string
+        issuer:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - success
+      - problems
+    OrganizationDomainResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - organizationDomain
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        txt:
+          type: string
+        domainName:
+          type: string
+        creationDate:
+          type: string
+          format: date-time
+        nextRunDate:
+          type: string
+          format: date-time
+        jobRunCount:
+          type: integer
+        verifiedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lastCheckedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - object
+      - id
+      - organizationId
+      - txt
+      - domainName
+      - creationDate
+      - nextRunDate
+      - jobRunCount
+    OrganizationDomainList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationDomainResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    OrganizationDomainMiniResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - organizationDomainMini
+        domainName:
+          type: string
+        verifiedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - object
+      - domainName
+    OrganizationDomainMiniList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationDomainMiniResponse'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    KeyConnectorConfirmationDetailsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - keyConnectorConfirmationDetails
+        organizationName:
+          type: string
+      required:
+      - object
+      - organizationName

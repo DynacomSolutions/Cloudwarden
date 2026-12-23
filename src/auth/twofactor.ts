@@ -13,6 +13,7 @@ import { overLimit, resetBudget, spendBudget, tooManyRequests } from '../ratelim
 import { randomB64u, safeEqualStrings, sha256B64u } from './crypto'
 import { type DuoConfig, duoAuthUrl, duoVerifyCode } from './duo'
 import { signingSecret, signJwt, verificationSecrets, verifyJwt } from './jwt'
+import { consumeOtp } from './otp'
 import { verifyMasterPassword } from './passwords'
 import { base32Encode, generateTotpKey, verifyTotp } from './totp'
 import { openAuthenticatorRow, openOrgDuoRow, openUserDuoRow } from './twofactor-secrets'
@@ -185,9 +186,10 @@ export async function issueVerificationToken(env: Bindings, user: User): Promise
 export interface IdentityProof {
   masterPasswordHash?: string | null
   userVerificationToken?: string | null
+  otp?: string | null
 }
 
-/** Accepts the master password hash or a verification token from an earlier `get-*` call. */
+/** Accepts the master password hash, a verification token from an earlier `get-*` call, or an emailed OTP. */
 export async function verifyIdentity(env: Bindings, user: User, proof: IdentityProof) {
   if (proof.userVerificationToken) {
     const claims = await verifyJwt<{
@@ -208,6 +210,11 @@ export async function verifyIdentity(env: Bindings, user: User, proof: IdentityP
     (await verifyMasterPassword(user, proof.masterPasswordHash))
   ) {
     return
+  } else if (proof.otp) {
+    const db = createDb(env.DB)
+    if (await consumeOtp(db, user.uuid, 'user-verification', proof.otp)) {
+      return
+    }
   }
   throw new ApiError(400, 'User verification failed.', {
     masterPasswordHash: ['Invalid password.'],

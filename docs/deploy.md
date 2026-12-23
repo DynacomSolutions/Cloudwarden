@@ -121,5 +121,15 @@ serialised (`deploy-<environment>` concurrency group, queued rather than cancell
 3. Jobs run on GitHub-hosted `ubuntu-latest` runners. The public repository uses GitHub-hosted runners only; if you
    fork and prefer your own runners, change `runs-on` in the workflows (and keep untrusted pull requests off them).
 
+## 8. Scheduled maintenance and automatic trash purge
+
+Cloudwarden runs an hourly Cron Trigger (`17 * * * *`) that removes:
+
+- trashed personal and organisation vault items (`ciphers.deleted_at` older than 30 days), with their attachments and R2 objects;
+- expired Sends and abandoned pending uploads;
+- orphaned blobs in R2.
+
+**First-run behaviour on upgrades:** earlier versions of Cloudwarden never purged trashed items automatically. When you deploy this change to an existing server, the first hourly run permanently deletes every trashed item whose deletion timestamp is more than 30 days old (matching the 30-day notice shown in Bitwarden clients). Take a backup (`docs/backup.md`) and tell users to restore any trashed items they want to keep before deploying.
+
 The domain, `MAIL_FROM` (whole value, address, local part, domain and display name), account id and D1 id are each
 masked separately in logs, because tools may print a truncated value that a mask of the whole value would miss. Worker secrets (step 4) are intentionally not touched by CI.

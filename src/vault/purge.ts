@@ -1,12 +1,15 @@
-import { and, eq, inArray, isNotNull, isNull, lt, lte, or } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm'
 import { createDb, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { errorKind, log } from '../log'
+import { Status } from '../orgs/constants'
 import { deleteBlobsNow, UPLOAD_CLAIM_TTL_MS } from './blobs'
 import { chunk } from './ciphers'
 
 /** Uploads not completed within this window are abandoned. */
 const PENDING_GRACE_MS = 24 * 60 * 60 * 1000
+/** Trashed items older than 30 days are permanently deleted, matching Bitwarden client wording. */
+export const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 /** Objects younger than this are never treated as orphans (an upload may be in flight). */
 const ORPHAN_GRACE_MS = 60 * 60 * 1000
 const BATCH = 200
@@ -17,6 +20,7 @@ export interface PurgeResult {
   sends: number
   attachments: number
   reports: number
+  ciphers: number
   orphans: number
 }
 
@@ -126,6 +130,110 @@ async function purgePendingReports(env: Bindings, now: number): Promise<number> 
   return rows.length
 }
 
+/** Permanently deletes trashed ciphers older than 30 days, with their attachments and R2 objects. */
+async function purgeTrashedCiphers(env: Bindings, now: number): Promise<number> {
+  const db = createDb(env.DB)
+  const cutoff = now - TRASH_RETENTION_MS
+  let total = 0
+  for (let round = 0; round < 5; round++) {
+    const rows = await db
+      .select({
+        uuid: schema.ciphers.uuid,
+        userUuid: schema.ciphers.userUuid,
+        organizationUuid: schema.ciphers.organizationUuid,
+      })
+      .from(schema.ciphers)
+      .where(and(isNotNull(schema.ciphers.deletedAt), lte(schema.ciphers.deletedAt, cutoff)))
+      .limit(BATCH)
+    if (rows.length === 0) break
+
+    const ids = rows.map((r) => r.uuid)
+    const attRows: { id: string; cipherUuid: string; key: string }[] = []
+    for (const part of chunk(ids)) {
+      const att = await db
+        .select({
+          id: schema.attachments.id,
+          cipherUuid: schema.attachments.cipherUuid,
+          key: schema.attachments.r2Key,
+        })
+        .from(schema.attachments)
+        .where(inArray(schema.attachments.cipherUuid, part))
+      attRows.push(...att)
+    }
+
+    const userUuids = [...new Set(rows.flatMap((r) => (r.userUuid ? [r.userUuid] : [])))]
+    const orgUuids = [
+      ...new Set(rows.flatMap((r) => (r.organizationUuid ? [r.organizationUuid] : []))),
+    ]
+    const deleteParts = chunk(ids)
+    const deleteStmts = deleteParts.map((part) =>
+      db
+        .delete(schema.ciphers)
+        .where(
+          and(
+            inArray(schema.ciphers.uuid, part),
+            isNotNull(schema.ciphers.deletedAt),
+            lte(schema.ciphers.deletedAt, cutoff),
+          ),
+        )
+        .returning({ uuid: schema.ciphers.uuid }),
+    )
+    const userBumpStmts = chunk(userUuids).map((part) =>
+      db
+        .update(schema.users)
+        .set({ updatedAt: sql`max(${schema.users.updatedAt} + 1, ${now})` })
+        .where(inArray(schema.users.uuid, part)),
+    )
+    const orgBumpStmts = chunk(orgUuids).map((part) =>
+      db
+        .update(schema.users)
+        .set({ updatedAt: sql`max(${schema.users.updatedAt} + 1, ${now})` })
+        .where(
+          sql`${schema.users.uuid} in (select ${schema.usersOrganizations.userUuid} from ${schema.usersOrganizations} where ${schema.usersOrganizations.organizationUuid} in (${sql.join(
+            part.map((o) => sql`${o}`),
+            sql`, `,
+          )}) and ${schema.usersOrganizations.status} >= ${Status.Accepted})`,
+        ),
+    )
+
+    const results = (await runBatch(db, [
+      ...deleteStmts,
+      ...userBumpStmts,
+      ...orgBumpStmts,
+    ])) as unknown[]
+    const deletedIds = new Set<string>()
+    for (const partResult of results.slice(0, deleteStmts.length)) {
+      if (Array.isArray(partResult)) {
+        for (const row of partResult as { uuid?: string }[]) {
+          if (row?.uuid) deletedIds.add(row.uuid)
+        }
+      }
+    }
+    const deleted = deletedIds.size
+
+    if (attRows.length > 0 && deleted > 0) {
+      // Always verify which attachment rows still exist in D1 before deleting R2 blobs.
+      // D1 meta.changes uses total_changes() which counts FK-cascaded rows, so never rely on it.
+      const surviving = new Set<string>()
+      for (const part of chunk(attRows.map((a) => a.id))) {
+        const left = await db
+          .select({ id: schema.attachments.id })
+          .from(schema.attachments)
+          .where(inArray(schema.attachments.id, part))
+        for (const row of left) surviving.add(row.id)
+      }
+      const keysToDelete = attRows
+        .filter((a) => deletedIds.has(a.cipherUuid) && !surviving.has(a.id))
+        .map((a) => a.key)
+      await deleteBlobsNow(env, keysToDelete)
+    }
+
+    total += deleted
+    if (rows.length < BATCH || deleted === 0) break
+  }
+  return total
+}
+
 /** Only these prefixes are ever listed or deleted by the sweep; other keys (backups) are not ours. */
 const BLOB_PREFIXES = ['attachments/', 'sends/', 'org-reports/']
 
@@ -196,6 +304,7 @@ export async function purgeExpired(env: Bindings, now = Date.now()): Promise<Pur
     sends: await step('sends', () => purgeSends(env, now)),
     attachments: await step('attachments', () => purgePendingAttachments(env, now)),
     reports: await step('reports', () => purgePendingReports(env, now)),
+    ciphers: await step('ciphers', () => purgeTrashedCiphers(env, now)),
     orphans: await step('orphans', () => purgeOrphans(env, now)),
   }
 }

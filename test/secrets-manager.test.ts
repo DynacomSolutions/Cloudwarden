@@ -1,7 +1,9 @@
 // Secrets Manager (TASKS #220): projects, secrets, machine accounts, access tokens, machine login,
 // access policy enforcement, sync and events.
+import { env } from 'cloudflare:workers'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { authed, form } from './helpers'
+import { signAccessJwt } from '../src/auth/access-keys'
+import { authed, BASE, form } from './helpers'
 import { type Actor, actor, addMember, createOrg } from './org-helpers'
 
 const enc = (label: string) =>
@@ -874,6 +876,82 @@ describe('object events (TASKS #231)', () => {
     )
     expect((await owner.call(`/api/organization/${orgId}/service-account/x/events`)).status).toBe(
       404,
+    )
+  })
+})
+
+describe('ES256 access tokens (F-09)', () => {
+  it('accepts ES256 user tokens and preserves machine account auth when JWT_SIGNING_KEY is set', async () => {
+    const { default: app } = await import('../src/index')
+    const pair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair
+    const der = new Uint8Array(
+      (await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer,
+    )
+    const signingEnv = { ...env, JWT_SIGNING_KEY: btoa(String.fromCharCode(...der)) }
+
+    const esOwnerToken = await signAccessJwt(signingEnv, decodeJwt(owner.token))
+    const esMemberToken = await signAccessJwt(signingEnv, decodeJwt(member.token))
+
+    const callAs = (token: string, path: string, method = 'GET', body?: unknown) =>
+      app.fetch(
+        new Request(`${BASE}${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+        signingEnv,
+      )
+
+    expect((await callAs(esOwnerToken, `/api/organizations/${orgId}/projects`)).status).toBe(200)
+    expect((await callAs(esOwnerToken, `/api/organizations/${orgId}/secrets`)).status).toBe(200)
+    expect((await callAs(esMemberToken, `/api/organizations/${orgId}/projects`)).status).toBe(200)
+
+    // Create and delete a project with an ES256 token.
+    const created = await callAs(esOwnerToken, `/api/organizations/${orgId}/projects`, 'POST', {
+      name: enc('es256-proj'),
+    })
+    expect(created.status).toBe(200)
+    const project = (await created.json()) as { id: string }
+
+    // Machine accounts continue working alongside ES256 user tokens.
+    const m = await newMachine('es256-machine')
+    const grantRes = await owner.call(
+      `/api/projects/${project.id}/access-policies/service-accounts`,
+      'PUT',
+      {
+        serviceAccountAccessPolicyRequests: [{ granteeId: m.saId, read: true, write: false }],
+      },
+    )
+    expect(grantRes.status).toBe(200)
+    const mTok = await machineToken(m)
+    const mProjects = await callAs(mTok, `/api/organizations/${orgId}/projects`)
+    expect(mProjects.status).toBe(200)
+    const mProjectsBody = (await mProjects.json()) as { data: { id: string }[] }
+    expect(mProjectsBody.data.some((p) => p.id === project.id)).toBe(true)
+
+    // Invalid ES256 tokens (wrong signing key) are still rejected with 401.
+    const otherPair = (await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )) as CryptoKeyPair
+    const otherDer = new Uint8Array(
+      (await crypto.subtle.exportKey('pkcs8', otherPair.privateKey)) as ArrayBuffer,
+    )
+    const forgedToken = await signAccessJwt(
+      { ...env, JWT_SIGNING_KEY: btoa(String.fromCharCode(...otherDer)) },
+      decodeJwt(owner.token),
+    )
+    expect((await callAs(forgedToken, `/api/organizations/${orgId}/projects`)).status).toBe(401)
+
+    expect((await callAs(esOwnerToken, '/api/projects/delete', 'POST', [project.id])).status).toBe(
+      200,
     )
   })
 })

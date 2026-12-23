@@ -20,6 +20,7 @@ import {
 } from '../orgs/recovery'
 import { authOnce, batch } from '../orgs/util'
 import { parseBody } from '../validation'
+import { chunk } from '../vault/ciphers'
 import {
   ADMIN_AUTH_REQUEST_TTL_MS,
   AuthRequestType,
@@ -51,21 +52,32 @@ const encString = z
 async function pendingRequests(db: Db, env: Env['Bindings'], orgUuid: string, ids?: string[]) {
   const uo = schema.usersOrganizations
   const ar = schema.authRequests
-  const rows = await db
-    .select({ r: ar, m: uo, email: schema.users.email, u: schema.users })
-    .from(ar)
-    .innerJoin(uo, and(eq(uo.userUuid, ar.userUuid), eq(uo.organizationUuid, orgUuid)))
-    .innerJoin(schema.users, eq(schema.users.uuid, ar.userUuid))
-    .where(
-      and(
-        eq(ar.type, AuthRequestType.AdminApproval),
-        isNull(ar.approved),
-        isNotNull(uo.resetPasswordKey),
-        eq(uo.status, Status.Confirmed),
-        ...(ids ? [inArray(ar.uuid, ids)] : []),
-      ),
-    )
-    .orderBy(desc(ar.createdAt))
+  const load = (idPart?: string[]) =>
+    db
+      .select({ r: ar, m: uo, email: schema.users.email, u: schema.users })
+      .from(ar)
+      .innerJoin(uo, and(eq(uo.userUuid, ar.userUuid), eq(uo.organizationUuid, orgUuid)))
+      .innerJoin(schema.users, eq(schema.users.uuid, ar.userUuid))
+      .where(
+        and(
+          eq(ar.type, AuthRequestType.AdminApproval),
+          isNull(ar.approved),
+          isNotNull(uo.resetPasswordKey),
+          eq(uo.status, Status.Confirmed),
+          ...(idPart ? [inArray(ar.uuid, idPart)] : []),
+        ),
+      )
+      .orderBy(desc(ar.createdAt))
+  let rows: Awaited<ReturnType<typeof load>>
+  if (ids) {
+    rows = []
+    for (const part of chunk([...new Set(ids)])) {
+      rows.push(...(await load(part)))
+    }
+    rows.sort((a, b) => b.r.createdAt - a.r.createdAt)
+  } else {
+    rows = await load()
+  }
   // Instance admins and owners, federated members and members of other organisations are never approvable from here.
   const blocked = await unrecoverableMembers(
     db,

@@ -98,19 +98,23 @@ export const requireSmAuth: MiddlewareHandler<Env> = async (c, next) => {
   const match = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization') ?? '')
   if (!match?.[1]) return unauthorized(c)
   const token = match[1]
-  const claims = await verifyJwt<MachineTokenClaims>(token, verificationSecrets(c.env))
-  if (!claims || claims.iss !== issuerFor(c.env.DOMAIN) || !Array.isArray(claims.scope)) {
-    return unauthorized(c)
-  }
-  if (claims.scope.includes('api')) {
-    const authed = await authenticateAccessToken(c.env, token)
-    if (!authed) return unauthorized(c)
+
+  // User access tokens may be ES256 (when JWT_SIGNING_KEY is set) or HS256; verify through the
+  // shared access token helper before checking HS256 machine account tokens.
+  const authed = await authenticateAccessToken(c.env, token)
+  if (authed) {
     c.set('user', authed.user)
     c.set('auth', { claims: authed.claims, deviceIdentifier: authed.claims.device })
     c.set('sm', { kind: 'user', user: authed.user })
     return next()
   }
+
+  const claims = await verifyJwt<MachineTokenClaims>(token, verificationSecrets(c.env))
   if (
+    !claims ||
+    claims.iss !== issuerFor(c.env.DOMAIN) ||
+    !Array.isArray(claims.scope) ||
+    claims.scope.includes('api') ||
     !claims.scope.includes(MACHINE_SCOPE) ||
     typeof claims.client_id !== 'string' ||
     typeof claims.sub !== 'string' ||

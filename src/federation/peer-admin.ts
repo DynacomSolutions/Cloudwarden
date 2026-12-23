@@ -5,6 +5,7 @@ import { and, eq, inArray, lt } from 'drizzle-orm'
 import { createDb, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
+import { chunk } from '../vault/ciphers'
 import { FederationEvent, federationEventStatement } from './events'
 import { normaliseFingerprint, ownDomain } from './identity'
 import {
@@ -79,15 +80,15 @@ export async function expireWorkspaceRequests(env: Bindings, now = Date.now()) {
       ),
     )
   if (old.length > 0) {
-    await db
-      .update(schema.federationQueuedShares)
-      .set({ status: 'expired', updatedAt: now })
-      .where(
-        inArray(
-          schema.federationQueuedShares.uuid,
-          old.map((r) => r.uuid),
-        ),
-      )
+    await runBatch(
+      db,
+      chunk(old.map((r) => r.uuid)).map((part) =>
+        db
+          .update(schema.federationQueuedShares)
+          .set({ status: 'expired', updatedAt: now })
+          .where(inArray(schema.federationQueuedShares.uuid, part)),
+      ),
+    )
   }
   // Finished queue entries are kept for a month so requesters can see what happened.
   await db

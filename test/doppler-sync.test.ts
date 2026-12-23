@@ -1781,4 +1781,97 @@ describe('Doppler sync security hardening regressions (H1, H2, M1-M6, L2, L6)', 
       .where(eq(schema.smDopplerSyncRuns.syncConfigUuid, cfg.id))
     expect(runs).toHaveLength(0)
   })
+
+  it('F-12: allows an Owner to replace Doppler credentials after a DATA_ENCRYPTION_KEY change', async () => {
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'F-12 Key Rotation Repair',
+      projectId: projectBId,
+      dopplerProject: 'example-f12',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+
+    // Sync once so item links and run history exist and must survive credential repair.
+    dopplerMock.setSecrets({ F12_SECRET: 'initial-value' })
+    const initialRun = await owner.json(`${basePath()}/${cfg.id}/sync`, 'POST')
+    expect(initialRun.status).toBe('succeeded')
+    expect(initialRun.createdCount).toBe(1)
+
+    // Simulate a DATA_ENCRYPTION_KEY rotation without DATA_ENCRYPTION_KEY_PREVIOUS.
+    const oldKeyEnv = {
+      ...env,
+      DATA_ENCRYPTION_KEY: 'rotated-out-data-encryption-key-0123456789abcdef',
+    } as typeof env
+    const unreadable = await sealDopplerSecrets(oldKeyEnv, cfg.id, {
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({ sealedSecrets: unreadable })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+
+    // PUT omitting both credentials returns 400 (not 500) naming both missing fields.
+    const noCredsRes = await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'F-12 Key Rotation Repair',
+      dopplerProject: 'example-f12',
+      dopplerConfig: 'prd',
+    })
+    expect(noCredsRes.status).toBe(400)
+    const noCredsBody = (await noCredsRes.json()) as {
+      validationErrors: Record<string, string[]>
+    }
+    expect(noCredsBody.validationErrors).toHaveProperty('serviceToken')
+    expect(noCredsBody.validationErrors).toHaveProperty('organizationKey')
+
+    // PUT supplying only one credential returns 400 naming the still-missing field.
+    const partialRes = await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'F-12 Key Rotation Repair',
+      dopplerProject: 'example-f12',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN_2,
+    })
+    expect(partialRes.status).toBe(400)
+    const partialBody = (await partialRes.json()) as {
+      validationErrors: Record<string, string[]>
+    }
+    expect(partialBody.validationErrors).not.toHaveProperty('serviceToken')
+    expect(partialBody.validationErrors).toHaveProperty('organizationKey')
+
+    // Non-owner admin still cannot replace credentials (403).
+    const adminRepair = await smAdmin.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'F-12 Key Rotation Repair',
+      dopplerProject: 'example-f12',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN_2,
+      organizationKey: ORG_KEY.b64,
+    })
+    expect(adminRepair.status).toBe(403)
+
+    // Owner supplying replacement credentials repairs the config under the new key without
+    // opening the unreadable blob, preserving item links and run history.
+    const repairRes = await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'F-12 Key Rotation Repaired',
+      dopplerProject: 'example-f12',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN_2,
+      organizationKey: ORG_KEY.b64,
+    })
+    expect(repairRes.status).toBe(200)
+
+    const itemsAfterRepair = await owner.json(`${basePath()}/${cfg.id}/items`)
+    expect(itemsAfterRepair.data).toHaveLength(1)
+    expect(itemsAfterRepair.data[0].dopplerKey).toBe('F12_SECRET')
+
+    // Subsequent sync succeeds using the replacement service token.
+    dopplerMock.calls.length = 0
+    dopplerMock.setSecrets({ F12_SECRET: 'updated-after-repair' })
+    const afterRun = await owner.json(`${basePath()}/${cfg.id}/sync`, 'POST')
+    expect(afterRun.status).toBe('succeeded')
+    expect(afterRun.updatedCount).toBe(1)
+    expect(dopplerMock.calls.at(-1)?.authorization).toBe(`Bearer ${FAKE_TOKEN_2}`)
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
 })

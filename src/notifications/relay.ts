@@ -2,6 +2,7 @@ import { and, asc, eq, gt, inArray } from 'drizzle-orm'
 import { createDb, schema } from '../db'
 import type { Bindings } from '../env'
 import { errorKind, log } from '../log'
+import { isRedirectStatus, readBoundedText } from '../outbound'
 import { loadStoredPush, pushKeyUnreadable } from './push-config'
 
 /**
@@ -16,6 +17,11 @@ import { loadStoredPush, pushKeyUnreadable } from './push-config'
 
 export const DEFAULT_RELAY_URI = 'https://push.bitwarden.com'
 export const DEFAULT_IDENTITY_URI = 'https://identity.bitwarden.com'
+const RELAY_TIMEOUT_MS = 5_000
+const RELAY_MAX_BYTES = 64 * 1024
+
+/** Timeout seam so tests can exercise relay timeout handling quickly. */
+export const relayNet = { timeoutMs: RELAY_TIMEOUT_MS }
 
 /** Device types that register with the relay: Android, iOS and Android (Amazon). */
 const MOBILE_TYPES = new Set([0, 1, 15])
@@ -100,9 +106,11 @@ async function accessToken(cfg: RelayConfig, force = false): Promise<string> {
   if (!force && cached && cached.key === key && cached.expires > Date.now() + 60_000) {
     return cached.token
   }
+  const signal = AbortSignal.timeout(relayNet.timeoutMs)
   const res = await fetch(`${cfg.identityUri}/connect/token`, {
     method: 'POST',
     redirect: 'manual',
+    signal,
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: new URLSearchParams({
       grant_type: 'client_credentials',
@@ -111,11 +119,15 @@ async function accessToken(cfg: RelayConfig, force = false): Promise<string> {
       client_secret: cfg.installationKey,
     }),
   })
-  if (!res.ok) {
+  if (isRedirectStatus(res.status) || !res.ok) {
+    await res.body?.cancel().catch(() => {})
     record(false, res.status)
     throw new Error(`relay token ${res.status}`)
   }
-  const body = (await res.json()) as { access_token?: string; expires_in?: number }
+  const body = JSON.parse(await readBoundedText(res, { maxBytes: RELAY_MAX_BYTES, signal })) as {
+    access_token?: string
+    expires_in?: number
+  }
   if (!body.access_token) throw new Error('relay token missing')
   cached = {
     key,
@@ -135,6 +147,7 @@ async function call(
     fetch(`${cfg.relayUri}${path}`, {
       method,
       redirect: 'manual',
+      signal: AbortSignal.timeout(relayNet.timeoutMs),
       headers: {
         Authorization: `Bearer ${await accessToken(cfg, force)}`,
         'Content-Type': 'application/json',
@@ -143,7 +156,10 @@ async function call(
     })
   let res = await send(false)
   // The token may have been revoked or rotated early: fetch a new one once.
-  if (res.status === 401) res = await send(true)
+  if (res.status === 401) {
+    await res.body?.cancel().catch(() => {})
+    res = await send(true)
+  }
   record(res.ok, res.status)
   return res
 }
@@ -341,10 +357,11 @@ export async function relayTestConnection(env: Bindings): Promise<TestClass> {
   const r = await resolveRelay(env).catch(() => null)
   if (!r) return 'not_configured'
   try {
+    const signal = AbortSignal.timeout(relayNet.timeoutMs)
     const res = await fetch(`${r.cfg.identityUri}/connect/token`, {
       method: 'POST',
       redirect: 'manual',
-      signal: AbortSignal.timeout(5000),
+      signal,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: new URLSearchParams({
         grant_type: 'client_credentials',
@@ -354,8 +371,17 @@ export async function relayTestConnection(env: Bindings): Promise<TestClass> {
       }),
     })
     record(res.ok, res.status)
-    if (!res.ok) return 'rejected'
-    const body = (await res.json().catch(() => null)) as { access_token?: string } | null
+    if (isRedirectStatus(res.status) || !res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return 'rejected'
+    }
+    const text = await readBoundedText(res, { maxBytes: RELAY_MAX_BYTES, signal })
+    let body: { access_token?: string } | null = null
+    try {
+      body = JSON.parse(text) as { access_token?: string }
+    } catch {
+      body = null
+    }
     return body?.access_token ? 'ok' : 'bad_response'
   } catch {
     record(false, null)

@@ -4,11 +4,11 @@ Cloudwarden syncs chosen Secrets Manager entries to GitHub Actions secrets and v
 
 ## Security model
 
-- **Zero-knowledge opt-in.** Secrets Manager values stay encrypted in D1 with the organisation key. Each sync target stores a Secrets Manager machine account access token (`0.<id>.<secret>:<seed>`). Cloudwarden reads only the secrets granted to that machine account by `sm_access_policies`. Revoking or expiring the access token stops sync immediately.
-- **Sealed credentials at rest.** Both the GitHub token and the Secrets Manager access token are encrypted together with AES-256-GCM (`src/orgs/sealed.ts`, purpose `gh-actions-sync:<targetId>`) using `DATA_ENCRYPTION_KEY`. Credentials are never returned in API responses or written to logs.
+- **Server-side decryption trust boundary.** Each sync target stores a Secrets Manager machine account access token (`0.<id>.<secret>:<seed>`). Because the access token contains the decryption seed, storing it on the server lets Cloudwarden unwrap `sm_access_tokens.encrypted_payload` and recover the organisation symmetric key during sync. Enabling GitHub Actions sync therefore gives the server cryptographic access to Secrets Manager data for that organisation and is not zero-knowledge. Cloudwarden still enforces `sm_access_policies` for the token's machine account on every run, and revoking or expiring the token stops sync immediately. Use a dedicated, expiring machine account access token granted read access only to the projects or secrets that must sync.
+- **Sealed credentials at rest.** Both the GitHub token and the Secrets Manager access token are encrypted together with AES-256-GCM (`src/orgs/sealed.ts`, purpose `gh-actions-sync:<targetId>`). GitHub Actions sync requires `DATA_ENCRYPTION_KEY` (at least 32 characters) and never falls back to `JWT_SECRET`. Credentials are never returned in API responses or written to logs.
 - **Sealed-box encryption in transit.** Before calling `PUT .../actions/secrets/{name}`, Cloudwarden fetches the target Actions public key and encrypts each secret value with libsodium-compatible `crypto_box_seal` (X25519 + BLAKE2b-192 + XSalsa20-Poly1305) in `src/github-sync/sealed-box.ts`.
-- **Host retargeting guard.** Changing `apiBaseUrl` on an existing target drops the stored GitHub token and requires re-entry, so a stored token cannot be sent to a different host. Outbound requests reject private IPs and HTTP redirects.
-- **Audit trail.** Every secret read records a Secrets Manager `Secret_Retrieved` (`2100`) event in `events`. Every sync execution and configuration change (`config_created`, `config_updated`, `config_deleted`) writes an audit row in `gh_actions_sync_runs` that survives target deletion.
+- **Destination retargeting guard.** Changing `apiBaseUrl`, `scope`, `owner`, or `repo` on an existing target drops the stored GitHub token and requires re-entry, so a stored token cannot be reused against another host, scope, owner, or repository. Outbound requests reject private IPs and HTTP redirects, enforce response body size limits (16 KiB), keep request timeouts active through body reads, and enforce a per-run deadline.
+- **Audit trail.** Before the first outbound GitHub push, Cloudwarden writes a `started` run row (with destination host, scope, owner, and repo) in `gh_actions_sync_runs` and records Secrets Manager `Secret_Retrieved` (`2100`) events in `events` for every decrypted secret. Configuration changes (`config_created`, `config_updated`, `config_deleted`) record destination metadata and changed field names and survive target deletion.
 
 ## Endpoints
 
@@ -19,7 +19,7 @@ All endpoints require an authenticated organisation owner or admin with `accessS
 | `GET` | `/api/organizations/:orgId/github-actions-sync` | List sync targets for the organisation |
 | `POST` | `/api/organizations/:orgId/github-actions-sync` | Create a sync target |
 | `GET` | `/api/organizations/:orgId/github-actions-sync/:id` | Fetch one sync target |
-| `PUT` | `/api/organizations/:orgId/github-actions-sync/:id` | Update a sync target (blank credentials are kept unless `apiBaseUrl` changes) |
+| `PUT` | `/api/organizations/:orgId/github-actions-sync/:id` | Update a sync target (blank credentials are kept unless `apiBaseUrl`, `scope`, `owner`, or `repo` changes; supplying replacement credentials repairs unreadable sealed credentials) |
 | `DELETE` | `/api/organizations/:orgId/github-actions-sync/:id` | Delete a sync target |
 | `POST` | `/api/organizations/:orgId/github-actions-sync/:id/sync` | Trigger an immediate sync run (returns `409` while another run holds the lease) |
 | `GET` | `/api/organizations/:orgId/github-actions-sync/:id/runs` | List recent sync and audit runs for one target |
@@ -30,9 +30,11 @@ All endpoints require an authenticated organisation owner or admin with `accessS
 - `scope`: `repository` (requires `repo`, forbids visibility fields) or `organization` (forbids `repo`, supports `defaultVisibility`: `all`, `private`, or `selected` with `defaultSelectedRepositoryIds`).
 - `mappings`: one or more items mapping a Secrets Manager entry (either `secretId`, or `sourceKey` with optional `projectId`) to a GitHub `targetName` and `kind` (`secret` or `variable`). Organisation targets may override `visibility` and `selectedRepositoryIds` per mapping. Names starting with `GITHUB_` are rejected.
 - `scheduleCron`: optional 5-field UTC cron schedule (for example `0 */6 * * *`).
-- `syncOnChange`: when `true`, the minute cron sweep runs the target automatically whenever the organisation `secretsRevisionDate` advances.
+- `syncOnChange`: when `true`, the minute cron sweep runs the target automatically whenever the organisation `secretsRevisionDate` advances or sync-relevant target settings change.
 - `apiBaseUrl`: optional HTTPS base URL for GitHub Enterprise Server (defaults to `https://api.github.com`).
 
-## Scheduling and retries
+## Scheduling, leases, and retention
 
-The existing minute cron (`* * * * *`) invokes `sweepGithubActionsSync` in `src/scheduled.ts`. Targets use a 5-minute D1 lease (`lease_until`) to prevent overlapping runs. Failed or partial runs back off exponentially (30 seconds up to 6 hours) and record a sanitised error summary without echoing response bodies or secret values.
+The minute cron (`* * * * *`) invokes `sweepGithubActionsSync` in `src/scheduled.ts`. Each run acquires a token-owned 5-minute D1 lease (`lease_until`, `lease_token`) conditionally on `config_revision` (and `enabled = 1` for scheduled runs), renews and verifies the lease before every outbound push, and updates status conditionally on matching lease owner and config revision so concurrent updates are never overwritten. Failed or partial runs back off exponentially (30 seconds up to 6 hours) and record a sanitised error summary without echoing response bodies or secret values.
+
+Run history in `gh_actions_sync_runs` keeps the latest 200 entries per target and the hourly purge removes rows older than 90 days.

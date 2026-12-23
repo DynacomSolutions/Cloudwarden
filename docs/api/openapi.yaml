@@ -12121,7 +12121,7 @@ paths:
       tags:
       - x-cloudwarden
       operationId: updateGithubActionsSyncTarget
-      summary: Update a GitHub Actions sync target (blank credentials are kept unless apiBaseUrl changes)
+      summary: Update a GitHub Actions sync target (blank credentials are kept unless apiBaseUrl, scope, owner, or repo changes)
       parameters:
       - name: orgId
         in: path
@@ -30959,6 +30959,28 @@ components:
       - targetName
       - kind
       - action
+    GithubActionsSyncDestination:
+      type: object
+      description: Safe destination metadata recorded on sync runs and configuration audit rows.
+      properties:
+        host:
+          type: string
+        scope:
+          type: string
+          enum:
+          - repository
+          - organization
+        owner:
+          type: string
+        repo:
+          type:
+          - string
+          - 'null'
+      required:
+      - host
+      - scope
+      - owner
+      - repo
     GithubActionsSyncRun:
       type: object
       description: Audit record for a sync execution or configuration change.
@@ -30993,6 +31015,7 @@ components:
         status:
           type: string
           enum:
+          - started
           - succeeded
           - partial
           - failed
@@ -31006,6 +31029,16 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GithubActionsSyncItemOutcome'
+        destination:
+          oneOf:
+          - $ref: '#/components/schemas/GithubActionsSyncDestination'
+          - type: 'null'
+        changedFields:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
         error:
           type:
           - string
@@ -31014,7 +31047,9 @@ components:
           type: string
           format: date-time
         finishedDate:
-          type: string
+          type:
+          - string
+          - 'null'
           format: date-time
       required:
       - object
@@ -31028,6 +31063,8 @@ components:
       - variablesSynced
       - failedCount
       - items
+      - destination
+      - changedFields
       - error
       - startedDate
       - finishedDate

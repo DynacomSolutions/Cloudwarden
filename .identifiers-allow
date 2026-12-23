@@ -60,3 +60,6 @@ archive\.ubuntu\.com
 
 # Timestamps in the vault filter spec read as IPv6 (TASKS #393)
 ^:00:$
+
+# Public vendor endpoint for Doppler Secrets Manager sync (mo-fd4hu9)
+^api\.doppler\.com$

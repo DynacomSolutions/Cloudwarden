@@ -119,8 +119,24 @@ export const EventType = {
   ServiceAccountDeleted: 2305,
 } as const
 
-/** `systemUser` of events raised without a member acting (TASKS #270). */
-export const EventSystemUser = { Scim: 1, DomainVerification: 2, PublicApi: 3 } as const
+/** `systemUser` of events raised without a member acting (TASKS #270, mo-fd4hu9). */
+export const EventSystemUser = {
+  Scim: 1,
+  DomainVerification: 2,
+  PublicApi: 3,
+  DopplerSync: 4,
+} as const
+
+/**
+ * Event codes for Secrets Manager Doppler sync configuration changes (mo-fd4hu9).
+ * Sit in the 9200 range outside official client codes, so they appear in organisation event logs
+ * without colliding with upstream codes.
+ */
+export const DopplerSyncEventType = {
+  ConfigCreated: 9201,
+  ConfigUpdated: 9202,
+  ConfigDeleted: 9203,
+} as const
 
 export const PERMISSION_KEYS = [
   'accessEventLogs',

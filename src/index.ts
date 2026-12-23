@@ -59,6 +59,7 @@ import { secretsManager } from './routes/secrets-manager'
 import { selfHostBilling } from './routes/self-host-billing'
 import { downloadSendFile, sends } from './routes/sends'
 import { settings } from './routes/settings'
+import { smDopplerSync } from './routes/sm-doppler-sync'
 import { sso } from './routes/sso'
 import { publicSso, ssoAccounts, ssoAdmin } from './routes/sso-admin'
 import { sync } from './routes/sync'
@@ -144,6 +145,7 @@ app.route('/', pamRules)
 app.route('/', pamLeases)
 app.route('/', orgIntegrations)
 app.route('/', githubActionsSync)
+app.route('/', smDopplerSync)
 // Billing, licence and sponsorship answers for a self-hosted server, and the absent Provider
 // Portal (TASKS #231). Literal paths only, so the order relative to the organisation routers is free.
 app.route('/', selfHostBilling)

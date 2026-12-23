@@ -144,6 +144,7 @@ Recorded in the existing events table (new columns `secret_uuid`, `project_uuid`
 | 2201, 2202, 2203 | Project created, edited, deleted |
 | 2300 to 2303 | Member or group added to, or removed from, a machine account |
 | 2304, 2305 | Machine account created, deleted |
+| 9201, 9202, 9203 | Doppler sync configuration created, updated, deleted |
 
 Machine actions set `serviceAccountId` and leave `actingUserId` null. They appear in the
 organisation event log and in `GET /api/sm/events/service-accounts/{id}`.
@@ -246,6 +247,22 @@ Shapes come from `apis/secret_versions_api.rs`, `apis/secrets_manager_porting_ap
   separate write endpoint). A machine account page has an "Events" tab listing
   `GET /sm/events/service-accounts/{id}` with paging. Specs: `sm-access-events.spec.ts`, `sm-import.spec.ts`,
   `sm-secret-versions-dialog.component.spec.ts`, `sm-secrets-page.spec.ts`.
+
+## Doppler inbound sync
+
+Confirmed Organisation Owners with Secrets Manager access can opt in to one-way server-side sync pairs from Doppler into Secrets Manager projects (`src/sm/doppler.ts`, `src/routes/sm-doppler-sync.ts`, migration `0040`). Owners and admins with Secrets Manager access can inspect configurations, trigger syncs, edit non-credential settings, review conflict reports and delete configurations.
+
+- **Explicit owner opt-in and trust boundary:** enabling server-side Doppler sync (or GitHub Actions sync) stores the 64 byte organisation symmetric key on the server, sealed at rest with AES-256-GCM under `DATA_ENCRYPTION_KEY` (`src/orgs/sealed.ts`). Organisations that do not enable server-side sync never store their organisation key on the server.
+- **Mandatory encryption key:** Doppler sync refuses to seal or unseal credentials unless `DATA_ENCRYPTION_KEY` (at least 32 characters) is configured (`503` on create or update). It never falls back to `JWT_SECRET`.
+- **Owner-only credential setup and key verification:** only confirmed Organisation Owners with Secrets Manager access can create a pair or change `serviceToken`, `organizationKey` or the Doppler target (`403` for plain admins). Cloudwarden verifies that the organisation key decrypts the target project name on create, on update (`400` on mismatch) and before each sync run.
+- **Service token scope:** validation checks the `dp.st.` Doppler service token format only. The prefix does not prove read-only access, so operators must issue a read-only service token scoped to a single Doppler config. Secrets are never returned or logged.
+- Each pair links a Doppler `(dopplerProject, dopplerConfig)` to one Secrets Manager project. Partial `PUT` updates preserve omitted fields and clear nullable fields (`keyAllowlist`, `keyPrefix`, `scheduleCron`) only when explicitly set to `null`.
+- During a sync run, Cloudwarden acquires a run lease identified by a random `lease_owner` token, reloads the live configuration row after taking the lease, re-checks `enabled` and due time for scheduled runs, pulls secrets from `https://api.doppler.com/v3/configs/config/secrets/download?format=json` under a 10-second timeout that covers the full body read and an 8 MiB response size cap, filters out Doppler metadata keys (`DOPPLER_PROJECT`, `DOPPLER_ENVIRONMENT`, `DOPPLER_CONFIG`) by default plus optional `keyPrefix` and `keyAllowlist` filters, encrypts each secret into Bitwarden Type 2 EncStrings (`src/sm/encstring.ts`), and writes changes atomically via `db.batch()`.
+- Sync runs on the one-minute Worker cron (`* * * * *`) according to each pair's optional five-field UTC `scheduleCron`, and can be triggered manually via `POST /api/organizations/{orgId}/sm/doppler-syncs/{id}/sync`.
+- **Keyed value digests and plaintext key names:** `sm_doppler_sync_items` stores keyed HMAC-SHA256 digests (`HKDF(DATA_ENCRYPTION_KEY, configId)`) of each Doppler key and value so offline database readers cannot brute-force low-entropy values. Secret key names (`doppler_key` and conflict or removal reports) are stored in plaintext so operators can inspect sync state and conflicts.
+- **Conflict safety and concurrency:** Cloudwarden guards unforced updates inside the D1 batch against the snapshotted local state (`updated_at`, ciphertext fields, `deleted_at` and project membership), archives the live prior value via `INSERT ... SELECT` into `sm_secret_versions` for both normal and forced writes, and reports any missed guard as a conflict instead of silently overwriting a concurrent local edit, deletion or move. Manual triggers may explicitly pass `forceOverwriteKeys` or `forceOverwriteAll: true` to adopt Doppler's value while preserving the true live prior value in `sm_secret_versions`.
+- Keys removed from Doppler are never deleted automatically from Cloudwarden; they are marked `removed_upstream` and reported.
+- Every secret-write batch monotonically bumps `secrets_revision_date` using commit-time clocks (`max(existing, now)`), records Secrets Manager events (`2101`, `2102`, `2105`) with `systemUser: 4`, and records config creates, updates and deletes as organisation audit events (`9201`, `9202`, `9203`) without secret data.
 
 ## Not implemented (deferred)
 

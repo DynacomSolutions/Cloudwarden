@@ -7,6 +7,7 @@ import { errorKind, log } from './log'
 import { verifyPendingDomains } from './orgs/domains'
 import { sweepAccess } from './pam/leases'
 import { sweepRotation } from './pam/rotation'
+import { sweepDopplerSyncs } from './sm/doppler'
 import { purgeExpired } from './vault/purge'
 
 /**
@@ -93,6 +94,12 @@ export const scheduled = async (
       await sweepGithubActionsSync(env)
     } catch (err) {
       log('error', 'gh_actions_sync.failed', { errorKind: errorKind(err) }, env)
+    }
+    // Secrets Manager: pull due Doppler project/config pairs into Secrets Manager projects.
+    try {
+      await sweepDopplerSyncs(env)
+    } catch (err) {
+      log('error', 'doppler_sync.failed', { errorKind: errorKind(err) }, env)
     }
   }
   if (backupFailed) throw backupError

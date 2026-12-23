@@ -12277,6 +12277,324 @@ paths:
           $ref: '#/components/responses/NotFound'
       x-source-version: cloudwarden
       x-source-file: src/routes/github-actions-sync.ts
+  /api/organizations/{orgId}/sm/doppler-syncs:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listDopplerSyncs
+      summary: List Doppler Secrets Manager sync configurations
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncConfigList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+    post:
+      tags:
+      - x-cloudwarden
+      operationId: createDopplerSync
+      summary: Create a Doppler Secrets Manager sync configuration
+      description: Confirmed Organisation Owners with Secrets Manager access only. Requires DATA_ENCRYPTION_KEY to be configured on the server.
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DopplerSyncConfigRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '503':
+          description: Service unavailable (DATA_ENCRYPTION_KEY is not configured).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+  /api/organizations/{orgId}/sm/doppler-syncs/{id}:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: getDopplerSync
+      summary: Get a Doppler Secrets Manager sync configuration
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+    put:
+      tags:
+      - x-cloudwarden
+      operationId: updateDopplerSync
+      summary: Update a Doppler Secrets Manager sync configuration
+      description: Preserves stored values for omitted optional fields and clears nullable fields only when explicitly set to null. Replacing credentials or retargeting Doppler requires a confirmed Organisation Owner.
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DopplerSyncConfigUpdateRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '503':
+          description: Service unavailable (DATA_ENCRYPTION_KEY is not configured).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+    delete:
+      tags:
+      - x-cloudwarden
+      operationId: deleteDopplerSync
+      summary: Delete a Doppler Secrets Manager sync configuration
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+  /api/organizations/{orgId}/sm/doppler-syncs/{id}/sync:
+    post:
+      tags:
+      - x-cloudwarden
+      operationId: triggerDopplerSync
+      summary: Trigger an inbound sync from Doppler into Secrets Manager
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DopplerSyncTriggerRequest'
+      responses:
+        '200':
+          description: Sync run completed (check status for conflicts or errors).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A sync is already in progress for this pair.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+  /api/organizations/{orgId}/sm/doppler-syncs/{id}/runs:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listDopplerSyncRuns
+      summary: List recent Doppler sync runs and conflict reports
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncRunList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
+  /api/organizations/{orgId}/sm/doppler-syncs/{id}/items:
+    get:
+      tags:
+      - x-cloudwarden
+      operationId: listDopplerSyncItems
+      summary: List tracked synced keys and divergence status
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DopplerSyncItemList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      x-source-version: cloudwarden
+      x-source-file: src/routes/sm-doppler-sync.ts
   /api/accounts/key-management/user-key-id:
     post:
       tags:
@@ -31081,6 +31399,426 @@ components:
             $ref: '#/components/schemas/GithubActionsSyncRun'
         continuationToken:
           type: 'null'
+      required:
+      - object
+      - data
+    DopplerSyncConfig:
+      type: object
+      description: One-way Doppler to Secrets Manager sync pair. Sealed credentials are never returned.
+      properties:
+        object:
+          type: string
+          enum:
+          - dopplerSyncConfig
+        id:
+          type: string
+          format: uuid
+        organizationId:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        dopplerProject:
+          type: string
+        dopplerConfig:
+          type: string
+        keyAllowlist:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        keyPrefix:
+          type:
+          - string
+          - 'null'
+        includeDopplerMeta:
+          type: boolean
+        enabled:
+          type: boolean
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+        nextSyncDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lastSyncDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        lastSyncStatus:
+          type: string
+          enum:
+          - never
+          - succeeded
+          - succeeded_with_conflicts
+          - failed
+        lastSyncError:
+          type:
+          - string
+          - 'null'
+        lastConflictCount:
+          type: integer
+        failureCount:
+          type: integer
+        creationDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        revisionDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - object
+      - id
+      - organizationId
+      - projectId
+      - name
+      - dopplerProject
+      - dopplerConfig
+      - includeDopplerMeta
+      - enabled
+      - lastSyncStatus
+      - lastConflictCount
+      - failureCount
+    DopplerSyncConfigList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DopplerSyncConfig'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    DopplerSyncConfigRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        projectId:
+          type: string
+          format: uuid
+        dopplerProject:
+          type: string
+        dopplerConfig:
+          type: string
+        serviceToken:
+          type: string
+          description: Doppler service token in dp.st.* format (operators should issue a read-only token scoped to one config), stored sealed under DATA_ENCRYPTION_KEY.
+        organizationKey:
+          type: string
+          description: Base64-encoded 64-byte organisation symmetric key verified against the target project and stored sealed under DATA_ENCRYPTION_KEY.
+        keyAllowlist:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        keyPrefix:
+          type:
+          - string
+          - 'null'
+        includeDopplerMeta:
+          type:
+          - boolean
+          - 'null'
+        enabled:
+          type:
+          - boolean
+          - 'null'
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+      required:
+      - name
+      - projectId
+      - dopplerProject
+      - dopplerConfig
+      - serviceToken
+      - organizationKey
+    DopplerSyncConfigUpdateRequest:
+      type: object
+      description: Omitted optional fields keep their stored values. Pass explicit null to clear nullable fields (keyAllowlist, keyPrefix, scheduleCron).
+      properties:
+        name:
+          type: string
+        projectId:
+          type: string
+          format: uuid
+        dopplerProject:
+          type: string
+        dopplerConfig:
+          type: string
+        serviceToken:
+          type:
+          - string
+          - 'null'
+        organizationKey:
+          type:
+          - string
+          - 'null'
+        keyAllowlist:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        keyPrefix:
+          type:
+          - string
+          - 'null'
+        includeDopplerMeta:
+          type:
+          - boolean
+          - 'null'
+        enabled:
+          type:
+          - boolean
+          - 'null'
+        scheduleCron:
+          type:
+          - string
+          - 'null'
+      required:
+      - name
+      - dopplerProject
+      - dopplerConfig
+    DopplerSyncTriggerRequest:
+      type: object
+      properties:
+        forceOverwriteKeys:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        forceOverwriteAll:
+          type:
+          - boolean
+          - 'null'
+    DopplerSyncConflict:
+      type: object
+      properties:
+        dopplerKey:
+          type: string
+        secretId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        reason:
+          type: string
+          enum:
+          - locally_edited
+          - locally_deleted
+          - locally_moved
+          - existing_local_secret
+        upstreamChanged:
+          type: boolean
+        detectedAt:
+          type: string
+          format: date-time
+      required:
+      - dopplerKey
+      - secretId
+      - reason
+      - upstreamChanged
+      - detectedAt
+    DopplerSyncRun:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - dopplerSyncRun
+        id:
+          type: string
+          format: uuid
+        syncConfigId:
+          type: string
+          format: uuid
+        trigger:
+          type: string
+          enum:
+          - manual
+          - scheduled
+        triggeredByUserId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        status:
+          type: string
+          enum:
+          - succeeded
+          - succeeded_with_conflicts
+          - failed
+        createdCount:
+          type: integer
+        updatedCount:
+          type: integer
+        unchangedCount:
+          type: integer
+        overwrittenCount:
+          type: integer
+        conflictCount:
+          type: integer
+        removedUpstreamCount:
+          type: integer
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DopplerSyncConflict'
+        removedUpstream:
+          type: array
+          items:
+            type: string
+        error:
+          type:
+          - string
+          - 'null'
+        startedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        finishedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - object
+      - id
+      - syncConfigId
+      - trigger
+      - status
+      - createdCount
+      - updatedCount
+      - unchangedCount
+      - overwrittenCount
+      - conflictCount
+      - removedUpstreamCount
+      - conflicts
+      - removedUpstream
+    DopplerSyncRunList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DopplerSyncRun'
+        continuationToken:
+          type:
+          - string
+          - 'null'
+      required:
+      - object
+      - data
+    DopplerSyncItem:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - dopplerSyncItem
+        id:
+          type: string
+          format: uuid
+        syncConfigId:
+          type: string
+          format: uuid
+        secretId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        dopplerKey:
+          type: string
+        status:
+          type: string
+          enum:
+          - synced
+          - conflict
+          - removed_upstream
+        conflictReason:
+          type:
+          - string
+          - 'null'
+          enum:
+          - locally_edited
+          - locally_deleted
+          - locally_moved
+          - existing_local_secret
+          - null
+        conflictDetectedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        hasPendingUpstreamChange:
+          type: boolean
+        lastSyncedDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        creationDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        revisionDate:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - object
+      - id
+      - syncConfigId
+      - dopplerKey
+      - status
+      - hasPendingUpstreamChange
+    DopplerSyncItemList:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+          - list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DopplerSyncItem'
+        continuationToken:
+          type:
+          - string
+          - 'null'
       required:
       - object
       - data

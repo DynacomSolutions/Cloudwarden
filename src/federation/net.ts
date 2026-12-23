@@ -12,7 +12,15 @@ const DOH_MAX_BYTES = 64 * 1024
 export const FETCH_TIMEOUT_MS = 15_000
 
 /** Keeps the active request timeout attached to a Response through subsequent body reads. */
-const responseSignals = new WeakMap<Response, AbortSignal>()
+const responseTimeouts = new WeakMap<Response, { signal: AbortSignal; clear: () => void }>()
+
+/** Releases the total-request deadline attached to a Response from `safeFetch`. */
+export function clearResponseTimeout(res: Response): void {
+  const timeout = responseTimeouts.get(res)
+  if (!timeout) return
+  timeout.clear()
+  responseTimeouts.delete(res)
+}
 
 /** Lower-case host name, or null when it is not an acceptable peer domain. */
 export function parsePeerDomain(input: string): string | null {
@@ -95,19 +103,79 @@ export async function safeFetch(
   }
   if (!parsePeerDomain(url.hostname)) throw new ApiError(400, 'Invalid peer domain.')
   if (checkDns) await assertPublicHost(env, url.hostname)
-  const signal = AbortSignal.timeout(timeoutMs)
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+  }, timeoutMs)
+  const clear = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
   try {
-    const res = await transportOf(env)(new Request(request, { redirect: 'manual', signal }))
+    const res = await transportOf(env)(
+      new Request(request, { redirect: 'manual', signal: controller.signal }),
+    )
     if (isRedirectStatus(res.status)) {
+      clear()
       await res.body?.cancel().catch(() => {})
       throw new ApiError(502, 'The peer answered with a redirect, which federation refuses.')
     }
-    responseSignals.set(res, signal)
+    responseTimeouts.set(res, { signal: controller.signal, clear })
     return res
   } catch (err) {
+    clear()
     if (err instanceof ApiError) throw err
     throw new ApiError(502, 'The peer could not be reached.')
   }
+}
+
+/**
+ * Releases the total-request deadline on `res` and wraps its body stream with a per-chunk idle
+ * timeout so large relayed attachments (up to 100 MiB) are not cut off by the 15 s request cap
+ * while stalled upstream streams still abort.
+ */
+export function relayBody(
+  res: Response,
+  idleTimeoutMs = FETCH_TIMEOUT_MS,
+): ReadableStream<Uint8Array> | null {
+  clearResponseTimeout(res)
+  if (!res.body) return null
+  const reader = res.body.getReader()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const idle = new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          void reader.cancel().catch(() => {})
+          reject(new DOMException('The stream timed out while idle.', 'TimeoutError'))
+        }, idleTimeoutMs)
+      })
+      try {
+        const { done, value } = await Promise.race([reader.read(), idle])
+        clearIdle()
+        if (done) {
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (err) {
+        clearIdle()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      clearIdle()
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
 }
 
 /** Reads a JSON body of at most `limit` bytes. */
@@ -121,12 +189,15 @@ export async function readJson<T>(res: Response, limit = 8 * 1024 * 1024): Promi
 }
 
 export async function readText(res: Response, limit: number): Promise<string> {
+  const timeout = responseTimeouts.get(res)
   try {
-    return await readBoundedText(res, { maxBytes: limit, signal: responseSignals.get(res) })
+    return await readBoundedText(res, { maxBytes: limit, signal: timeout?.signal })
   } catch (err) {
     if (err instanceof ResponseTooLargeError) {
       throw new ApiError(502, 'The peer response is too large.')
     }
     throw new ApiError(502, 'The peer could not be reached.')
+  } finally {
+    clearResponseTimeout(res)
   }
 }

@@ -745,4 +745,30 @@ describe('SSO configuration', () => {
       oidcNet.timeoutMs = prevTimeout
     }
   })
+
+  it('allows OIDC providers on explicit non-default HTTPS ports while keeping SSRF checks', async () => {
+    const publicIp = [8, 8, 8, 8].join('.')
+    const portIdp = await startIdp({ issuer: 'https://idp-port.example.com:8443' })
+    interceptFetch(async (input) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const u = new URL(raw)
+      if (u.hostname === 'cloudflare-dns.com' && u.pathname === '/dns-query') {
+        const name = (u.searchParams.get('name') ?? '').toLowerCase()
+        const type = (u.searchParams.get('type') ?? '').toUpperCase()
+        if (name === 'idp-port.example.com') {
+          return Response.json({
+            Status: 0,
+            Answer: type === 'A' ? [{ type: 1, data: publicIp }] : [],
+          })
+        }
+      }
+      return null
+    })
+
+    const as = await discover({ authority: portIdp.issuer })
+    expect(as.issuer).toBe('https://idp-port.example.com:8443')
+
+    // Private host on a non-default port must still be rejected.
+    await expect(discover({ authority: 'https://127.0.0.1:8443' })).rejects.toThrow()
+  })
 })

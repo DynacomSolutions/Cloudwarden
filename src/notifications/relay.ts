@@ -143,17 +143,19 @@ async function call(
   path: string,
   body?: unknown,
 ): Promise<Response> {
-  const send = async (force: boolean) =>
-    fetch(`${cfg.relayUri}${path}`, {
+  const send = async (force: boolean) => {
+    const token = await accessToken(cfg, force)
+    return fetch(`${cfg.relayUri}${path}`, {
       method,
       redirect: 'manual',
       signal: AbortSignal.timeout(relayNet.timeoutMs),
       headers: {
-        Authorization: `Bearer ${await accessToken(cfg, force)}`,
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
+  }
   let res = await send(false)
   // The token may have been revoked or rotated early: fetch a new one once.
   if (res.status === 401) {

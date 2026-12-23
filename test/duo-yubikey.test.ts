@@ -686,4 +686,65 @@ describe('Duo', () => {
       (JSON.parse(migratedOrg?.data ?? '{}') as { clientSecret?: string }).clientSecret,
     ).toMatch(/^v1\./)
   })
+
+  it('omits unreadable Duo rows from challenges without failing other providers or skipping 2FA', async () => {
+    // User with only an unreadable personal Duo row still gets a 400 2FA challenge (never 500 or 200).
+    const soloEmail = 'duo-unreadable-solo@example.com'
+    const solo = await createSession(soloEmail)
+    fakeDuo()
+    await call(
+      solo.access_token,
+      '/api/two-factor/duo',
+      { ...duoBody, masterPasswordHash: PW },
+      'PUT',
+    )
+    await env.DB.prepare(
+      'UPDATE twofactor SET data = ? WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 2',
+    )
+      .bind(
+        JSON.stringify({ ...duoBody, clientSecret: 'v1.j.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB' }),
+        soloEmail,
+      )
+      .run()
+    const soloChallenge = await tokenLogin(soloEmail, {})
+    expect(soloChallenge.status).toBe(400)
+    expect(soloChallenge.body.access_token).toBeUndefined()
+    expect(soloChallenge.body.TwoFactorProviders).toEqual([])
+
+    // Member in two orgs with Org Duo: first org Duo is unreadable, second org Duo is readable.
+    const owner = await actor('duo-multi-owner@example.com')
+    const member = await actor('duo-multi-member@example.com')
+    const orgA = await createOrg(owner)
+    const orgB = await createOrg(owner)
+    await addMember(owner, orgA.id, member)
+    await addMember(owner, orgB.id, member)
+    const [firstOrg, secondOrg] = [orgA.id, orgB.id].sort() as [string, string]
+    for (const orgId of [firstOrg, secondOrg]) {
+      const put = await owner.call(`/api/organizations/${orgId}/two-factor/duo`, 'PUT', {
+        ...duoBody,
+        masterPasswordHash: PW,
+      })
+      expect(put.status).toBe(200)
+    }
+    await env.DB.prepare(
+      'UPDATE organization_twofactor SET data = ? WHERE organization_uuid = ? AND atype = 6',
+    )
+      .bind(
+        JSON.stringify({ ...duoBody, clientSecret: 'v1.j.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB' }),
+        firstOrg,
+      )
+      .run()
+
+    const ch = await tokenLogin(member.email, {})
+    expect(ch.status).toBe(400)
+    expect(ch.body.TwoFactorProviders).toEqual(['6'])
+    const url = new URL(ch.body.TwoFactorProviders2['6'].AuthUrl)
+    const request = (await verifyHs512(url.searchParams.get('request') as string, SECRET)) as any
+    const ok = await tokenLogin(member.email, {
+      twoFactorProvider: '6',
+      twoFactorToken: await duoToken(member.email, request.state),
+    })
+    expect(ok.status).toBe(200)
+    expect(ok.body.access_token).toBeTruthy()
+  })
 })

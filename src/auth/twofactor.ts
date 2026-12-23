@@ -703,6 +703,7 @@ async function challengeBody(
   c: Context<Env>,
   user: User,
   allRows: TwoFactorRow[],
+  orgDuoRows: TwoFactorRow[],
   message: string,
   device: string | undefined,
 ) {
@@ -717,29 +718,45 @@ async function challengeBody(
         'Email two-step login needs email, which this server cannot send. Use your recovery code.'
     }
   }
-  const types = [...new Set(rows.map((r) => r.atype))].sort((a, b) => a - b)
+  const offeredTypes = new Set<number>()
   const params: Record<string, unknown> = {}
   for (const row of rows) {
     if (row.atype === TwoFactorType.Email) {
       const data = parseData<EmailData>(row)
       params[String(row.atype)] = { Email: maskEmail(data?.email ?? user.email) }
+      offeredTypes.add(row.atype)
     } else if (row.atype === TwoFactorType.WebAuthn) {
       const data = parseData<WebAuthnData>(row) ?? { credentials: [] }
       params[String(row.atype)] = await assertionOptions(c.env, user, data)
+      offeredTypes.add(row.atype)
     } else if (row.atype === TwoFactorType.Duo) {
-      params[String(row.atype)] = await duoParams(c, user, await openUserDuoRow(c.env, row), device)
+      const cfg = await openUserDuoRow(c.env, row).catch(() => null)
+      if (!cfg) continue
+      params[String(row.atype)] = await duoParams(c, user, cfg, device)
+      offeredTypes.add(row.atype)
     } else if (row.atype === TwoFactorType.OrganizationDuo) {
-      params[String(row.atype)] = await duoParams(
-        c,
-        user,
-        await openOrgDuoRow(c.env, { organizationUuid: row.uuid, data: row.data }),
-        device,
-      )
+      let cfg: DuoData | null = null
+      for (const orgRow of orgDuoRows) {
+        cfg = await openOrgDuoRow(c.env, {
+          organizationUuid: orgRow.uuid,
+          data: orgRow.data,
+        }).catch(() => null)
+        if (cfg) break
+      }
+      if (!cfg) continue
+      params[String(row.atype)] = await duoParams(c, user, cfg, device)
+      offeredTypes.add(row.atype)
     } else if (row.atype === TwoFactorType.YubiKey) {
       params[String(row.atype)] = { Nfc: parseData<YubiKeyData>(row)?.nfc ?? false }
+      offeredTypes.add(row.atype)
     } else {
       params[String(row.atype)] = null
+      offeredTypes.add(row.atype)
     }
+  }
+  const types = [...offeredTypes].sort((a, b) => a - b)
+  if (types.length === 0 && allRows.length > 0) {
+    message = 'Two-step login could not load your configured provider. Use your recovery code.'
   }
   return c.json(
     {
@@ -779,7 +796,14 @@ export const enforceTwoFactor: TwoFactorHook = async (c, user, form) => {
     )
   }
   if (!token || !Number.isFinite(provider)) {
-    return challengeBody(c, user, rows, 'Two factor required.', form.deviceIdentifier?.trim())
+    return challengeBody(
+      c,
+      user,
+      rows,
+      orgDuo,
+      'Two factor required.',
+      form.deviceIdentifier?.trim(),
+    )
   }
 
   if (await overLimit(c, 'two-factor', user.uuid)) return tooManyRequests(c)
@@ -813,7 +837,14 @@ export const enforceTwoFactor: TwoFactorHook = async (c, user, form) => {
       await resetBudget(c.env.DB, budgetKey)
       return null
     }
-    return challengeBody(c, user, rows, 'Two factor required.', form.deviceIdentifier?.trim())
+    return challengeBody(
+      c,
+      user,
+      rows,
+      orgDuo,
+      'Two factor required.',
+      form.deviceIdentifier?.trim(),
+    )
   }
 
   const row = rows.find((r) => r.atype === provider)
@@ -835,9 +866,11 @@ export const enforceTwoFactor: TwoFactorHook = async (c, user, form) => {
   } else if (row?.atype === TwoFactorType.Duo || row?.atype === TwoFactorType.OrganizationDuo) {
     const opened =
       row.atype === TwoFactorType.Duo
-        ? [await openUserDuoRow(c.env, row)]
+        ? [await openUserDuoRow(c.env, row).catch(() => null)]
         : await Promise.all(
-            orgDuo.map((r) => openOrgDuoRow(c.env, { organizationUuid: r.uuid, data: r.data })),
+            orgDuo.map((r) =>
+              openOrgDuoRow(c.env, { organizationUuid: r.uuid, data: r.data }).catch(() => null),
+            ),
           )
     const configs = opened.filter((d): d is DuoData => d !== null)
     ok = await verifyDuoLogin(c, db, user, row.atype, configs, token, form.deviceIdentifier?.trim())

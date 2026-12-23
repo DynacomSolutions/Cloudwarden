@@ -41,7 +41,7 @@ import {
   requireFederation,
   WELL_KNOWN_PATH,
 } from './identity'
-import { safeFetch } from './net'
+import { clearResponseTimeout, relayBody, safeFetch } from './net'
 import {
   addPendingPeer,
   approvePeerLocally,
@@ -372,13 +372,14 @@ federation.get('/federation/attachments/:peerId/:cipherId/:attachmentId', async 
   const length = res.headers.get('content-length')
   if (length && /^\d+$/.test(length)) headers.set('content-length', length)
   if (!res.ok) {
+    clearResponseTimeout(res)
     await res.body?.cancel()
     return c.json(
       { message: 'Attachment not available.', object: 'error' },
       res.status === 404 ? 404 : 502,
     )
   }
-  return new Response(res.body, { status: 200, headers })
+  return new Response(relayBody(res), { status: 200, headers })
 })
 
 // ----- peer lifecycle shared by the admin API and the unpair call -----

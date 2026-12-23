@@ -16,6 +16,7 @@ import { requireFolder } from '../vault/ciphers'
 import { FederationEvent, federationEventStatement } from './events'
 import { NOT_FEDERATED, NOT_FEDERATED_MESSAGE } from './hosting'
 import { federationEnabled } from './identity'
+import { readText, relayBody } from './net'
 import { isActive, type Peer, PeerStatus, peerFetch } from './peers'
 import {
   federatedCipherOrgs,
@@ -288,13 +289,17 @@ export async function forward(
       'content-security-policy': "sandbox; default-src 'none'",
       'x-content-type-options': 'nosniff',
     })
-    return new Response(res.body, { status: res.status, headers })
+    return new Response(relayBody(res), { status: res.status, headers })
   }
+  const text = await readText(res, 8 * 1024 * 1024)
   let json: unknown = null
-  try {
-    json = JSON.parse(await res.text())
-  } catch {
-    json = null
+  if (text.length > 0) {
+    try {
+      json = JSON.parse(text)
+    } catch {
+      if (res.ok) throw new ApiError(502, 'The peer sent an invalid response.')
+      json = null
+    }
   }
   if (res.ok) {
     const expectId = opts.folderFor && opts.folderFor !== 'new' ? opts.folderFor : undefined

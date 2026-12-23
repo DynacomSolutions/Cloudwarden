@@ -2,6 +2,7 @@ import { env } from 'cloudflare:workers'
 import { afterEach, describe, expect, it } from 'vitest'
 import { generateTotpKey, totpAt } from '../src/auth/totp'
 import { clock } from '../src/auth/twofactor'
+import { sealAuthenticatorData, sealLegacyTwoFactorSecrets } from '../src/auth/twofactor-secrets'
 import { assert as assertion, newAuthenticator, register } from './authenticator'
 import { authed, createSession, form, json, login, type Session, withEnv } from './helpers'
 
@@ -1043,5 +1044,58 @@ describe('security hardening', () => {
     expect((await attempt()).status).toBe(400)
     await seed(`two-factor:${user?.uuid}`)
     expect((await attempt()).status).toBe(429)
+  })
+
+  it('re-seals stale v1 TOTP seeds in the bulk pass during JWT_SECRET rotation', async () => {
+    clock.now = () => FIXED
+    const email = 'tf-rotate-bulk@example.com'
+    const s = await createSession(email)
+    const { key } = await enableTotp(s)
+    const user = await env.DB.prepare('select uuid from users where email = ?')
+      .bind(email)
+      .first<{ uuid: string }>()
+    if (!user) throw new Error('expected user row')
+    const secretA = 'a'.repeat(48)
+    const secretB = 'b'.repeat(48)
+    const envA = { ...env, DATA_ENCRYPTION_KEY: undefined, JWT_SECRET: secretA }
+    const sealedUnderA = await sealAuthenticatorData(envA, user.uuid, { key })
+    await sqlOne(
+      'update twofactor set data = ? where user_uuid = ? and atype = 0',
+      JSON.stringify(sealedUnderA),
+      user.uuid,
+    )
+
+    // Bulk pass under secret B with JWT_SECRET_PREVIOUS = secret A re-seals the stale v1 value.
+    const envRotating = {
+      ...env,
+      DATA_ENCRYPTION_KEY: undefined,
+      JWT_SECRET: secretB,
+      JWT_SECRET_PREVIOUS: secretA,
+    }
+    await sealLegacyTwoFactorSecrets(envRotating)
+
+    // After removing JWT_SECRET_PREVIOUS, TOTP login still succeeds under secret B alone.
+    clock.now = () => FIXED + 60_000
+    const code = (await totpAt(key, clock.now())) as string
+    const res = await withEnv(
+      { DATA_ENCRYPTION_KEY: undefined, JWT_SECRET: secretB, JWT_SECRET_PREVIOUS: undefined },
+      '/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: email,
+          password: PW,
+          deviceIdentifier: 'device-rotate',
+          deviceType: '9',
+          twoFactorProvider: '0',
+          twoFactorToken: code,
+        }).toString(),
+      },
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { access_token?: string }
+    expect(body.access_token).toBeTruthy()
   })
 })

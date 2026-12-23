@@ -119,20 +119,25 @@ async function resolvePublicHost(
 }
 
 /**
- * Verifies that `url` targets a public HTTPS host on the default port whose A/AAAA records
- * resolve exclusively to publicly routable addresses. Plain loopback HTTP is allowed only when
- * `allowLoopbackHttp` is explicitly set (local development and e2e tests).
+ * Verifies that `url` targets a public HTTPS host whose A/AAAA records resolve exclusively to
+ * publicly routable addresses. Non-default ports are rejected unless `allowNonDefaultPort` is set.
+ * Plain loopback HTTP is allowed only when `allowLoopbackHttp` is explicitly set (local
+ * development and e2e tests).
  */
 export async function assertPublicUrl(
   url: URL,
-  opts: { allowLoopbackHttp?: boolean; transport?: typeof fetch } = {},
+  opts: {
+    allowLoopbackHttp?: boolean
+    allowNonDefaultPort?: boolean
+    transport?: typeof fetch
+  } = {},
 ): Promise<void> {
   if (opts.allowLoopbackHttp && isLoopbackHttpUrl(url)) return
   if (url.protocol !== 'https:') throw new OutboundError('The target URL must use https.')
   if (url.username || url.password) {
     throw new OutboundError('The target URL must not include credentials.')
   }
-  if (url.port !== '' && url.port !== '443') {
+  if (!opts.allowNonDefaultPort && url.port !== '' && url.port !== '443') {
     throw new OutboundError('The target URL must use the default https port.')
   }
   const hostCheck = validateHost(url.hostname)
@@ -147,6 +152,7 @@ export async function assertPublicUrl(
 
 export interface GuardedFetchOptions extends Omit<RequestInit, 'redirect'> {
   allowLoopbackHttp?: boolean
+  allowNonDefaultPort?: boolean
   maxBytes?: number
   timeoutMs?: number
   transport?: typeof fetch
@@ -160,9 +166,16 @@ export async function guardedFetch(
   input: URL | string,
   opts: GuardedFetchOptions = {},
 ): Promise<{ response: Response; text: string }> {
-  const { allowLoopbackHttp, maxBytes, timeoutMs = 10_000, transport = fetch, ...rest } = opts
+  const {
+    allowLoopbackHttp,
+    allowNonDefaultPort,
+    maxBytes,
+    timeoutMs = 10_000,
+    transport = fetch,
+    ...rest
+  } = opts
   const url = input instanceof URL ? input : new URL(input)
-  await assertPublicUrl(url, { allowLoopbackHttp, transport })
+  await assertPublicUrl(url, { allowLoopbackHttp, allowNonDefaultPort, transport })
   const signal = rest.signal ?? AbortSignal.timeout(timeoutMs)
   const response = await transport(url.href, {
     ...rest,

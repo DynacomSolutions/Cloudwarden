@@ -76,7 +76,17 @@ export async function discover(
   return as
 }
 
-async function guardedDiscoveryFetch(
+const OIDC_SAFE_HEADERS = [
+  'content-type',
+  'cache-control',
+  'etag',
+  'expires',
+  'last-modified',
+  'date',
+  'www-authenticate',
+] as const
+
+async function guardedOidcFetch(
   input: string | URL,
   init: RequestInit | undefined,
   insecure: boolean,
@@ -85,13 +95,17 @@ async function guardedDiscoveryFetch(
   const { response, text } = await guardedFetch(input, {
     method: init?.method ?? 'GET',
     headers: init?.headers,
+    body: init?.body,
     allowLoopbackHttp: insecure,
+    allowNonDefaultPort: true,
     maxBytes: MAX_DISCOVERY_BYTES,
     signal,
   })
   const headers = new Headers()
-  const contentType = response.headers.get('content-type')
-  if (contentType) headers.set('content-type', contentType)
+  for (const name of OIDC_SAFE_HEADERS) {
+    const value = response.headers.get(name)
+    if (value) headers.set(name, value)
+  }
   return new Response(text, {
     status: response.status,
     statusText: response.statusText,
@@ -120,16 +134,11 @@ async function discoverUncached(
   }
   try {
     const response = meta
-      ? await guardedDiscoveryFetch(
-          meta,
-          { headers: { Accept: 'application/json' } },
-          insecure,
-          signal,
-        )
+      ? await guardedOidcFetch(meta, { headers: { Accept: 'application/json' } }, insecure, signal)
       : await oauth.discoveryRequest(issuer, {
           algorithm: 'oidc',
           signal,
-          [oauth.customFetch]: (url, init) => guardedDiscoveryFetch(url, init, insecure, signal),
+          [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, signal),
           ...httpOk(insecure),
         })
     return await oauth.processDiscoveryResponse(issuer, response)
@@ -272,6 +281,7 @@ export async function completeOidc(
   let result: oauth.TokenEndpointResponse
   let tokenResponse: Response
   try {
+    const tokenSignal = AbortSignal.timeout(oidcNet.timeoutMs)
     tokenResponse = await oauth.authorizationCodeGrantRequest(
       as,
       c,
@@ -279,7 +289,11 @@ export async function completeOidc(
       callback,
       ssoUrls(env, orgUuid).callbackPath,
       expected.codeVerifier,
-      { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), ...httpOk(insecure) },
+      {
+        signal: tokenSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, tokenSignal),
+        ...httpOk(insecure),
+      },
     )
     result = await oauth.processAuthorizationCodeResponse(as, c, tokenResponse, {
       expectedNonce: expected.nonce,
@@ -310,8 +324,11 @@ export async function completeOidc(
         cache = {}
         jwksCaches.set(as.issuer, cache)
       }
+      const jwksSignal = AbortSignal.timeout(oidcNet.timeoutMs)
       await oauth.validateApplicationLevelSignature(as, tokenResponse, {
         [oauth.jwksCache]: cache,
+        signal: jwksSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, jwksSignal),
         ...httpOk(insecure),
       })
     } catch (err) {
@@ -331,8 +348,10 @@ export async function completeOidc(
 
   if (data.getClaimsFromUserInfoEndpoint && as.userinfo_endpoint) {
     try {
+      const userInfoSignal = AbortSignal.timeout(oidcNet.timeoutMs)
       const response = await oauth.userInfoRequest(as, c, result.access_token, {
-        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        signal: userInfoSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, userInfoSignal),
         ...httpOk(insecure),
       })
       const info = await oauth.processUserInfoResponse(as, c, idClaims.sub, response)

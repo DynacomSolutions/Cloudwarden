@@ -3,7 +3,7 @@ import { env } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
 import { assertForwardable } from '../src/federation/hosting'
 import { fingerprintOf, loadIdentity, normaliseFingerprint } from '../src/federation/identity'
-import { parsePeerDomain, readText, safeFetch } from '../src/federation/net'
+import { parsePeerDomain, readText, relayBody, safeFetch } from '../src/federation/net'
 import { sanitizeCipher } from '../src/federation/sanitize'
 import {
   contentDigest,
@@ -166,6 +166,59 @@ describe('federation outbound timeout', () => {
       ])
       expect(outcome).not.toBe('hung')
       expect(outcome).toBeInstanceOf(Error)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('allows relayed attachment streams longer than the header deadline when chunks keep arriving', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          for (let i = 0; i < 4; i++) {
+            await new Promise((r) => setTimeout(r, 25))
+            controller.enqueue(new TextEncoder().encode(`chunk-${i}:`))
+          }
+          controller.close()
+        },
+      })
+      return new Response(body, { status: 200 })
+    }) as typeof fetch
+    try {
+      const res = await safeFetch(
+        env,
+        new Request('https://peer.example.com/attachments/a/b'),
+        false,
+        50,
+      )
+      const stream = relayBody(res, 80)
+      const text = await new Response(stream).text()
+      expect(text).toBe('chunk-0:chunk-1:chunk-2:chunk-3:')
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('aborts a relayed stream when the upstream stalls past the idle timeout', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally stalls after headers arrive.
+        },
+      })
+      return new Response(body, { status: 200 })
+    }) as typeof fetch
+    try {
+      const res = await safeFetch(
+        env,
+        new Request('https://peer.example.com/attachments/a/b'),
+        false,
+        50,
+      )
+      const stream = relayBody(res, 40)
+      await expect(new Response(stream).text()).rejects.toThrow()
     } finally {
       globalThis.fetch = realFetch
     }

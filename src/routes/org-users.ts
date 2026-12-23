@@ -1287,6 +1287,56 @@ const updateMember = async (c: Ctx) => {
   ]
   if (body.type !== Role.Owner) {
     const guard = notLastOwnerGuard(target)
+    const guardExists = sql`exists (select 1 from ${schema.usersOrganizations} where ${guard})`
+    const conditionalExtras = [
+      ...(body.collections !== undefined || accessAll
+        ? [
+            db
+              .delete(schema.usersCollections)
+              .where(
+                and(eq(schema.usersCollections.organizationUserUuid, target.uuid), guardExists),
+              ),
+            ...(accessAll
+              ? []
+              : collections.map((s) =>
+                  db.insert(schema.usersCollections).select(
+                    db
+                      .select({
+                        organizationUserUuid: sql<string>`${target.uuid}`.as(
+                          'organization_user_uuid',
+                        ),
+                        collectionUuid: sql<string>`${s.id}`.as('collection_uuid'),
+                        readOnly: sql<boolean>`${s.readOnly ? 1 : 0}`.as('read_only'),
+                        hidePasswords: sql<boolean>`${s.hidePasswords ? 1 : 0}`.as(
+                          'hide_passwords',
+                        ),
+                        manage: sql<boolean>`${s.manage ? 1 : 0}`.as('manage'),
+                      })
+                      .from(schema.usersOrganizations)
+                      .where(guard),
+                  ),
+                )),
+          ]
+        : []),
+      ...(body.groups != null
+        ? [
+            db
+              .delete(schema.groupsUsers)
+              .where(and(eq(schema.groupsUsers.organizationUserUuid, target.uuid), guardExists)),
+            ...groupIds.map((g) =>
+              db.insert(schema.groupsUsers).select(
+                db
+                  .select({
+                    groupUuid: sql<string>`${g}`.as('group_uuid'),
+                    organizationUserUuid: sql<string>`${target.uuid}`.as('organization_user_uuid'),
+                  })
+                  .from(schema.usersOrganizations)
+                  .where(guard),
+              ),
+            ),
+          ]
+        : []),
+    ]
     const eventStatements = [
       ...(body.groups != null
         ? [
@@ -1315,17 +1365,26 @@ const updateMember = async (c: Ctx) => {
         guard,
       ),
     ]
-    const updateOffset = eventStatements.length
-    const results = await batch(db, [
+    const preStatements = [
       ...eventStatements,
+      ...conditionalExtras,
+      db
+        .update(schema.users)
+        .set({ updatedAt: now })
+        .where(
+          and(
+            sql`${schema.users.uuid} in (select ${schema.usersOrganizations.userUuid} from ${schema.usersOrganizations} where ${schema.usersOrganizations.organizationUuid} = ${orgUuid} and ${schema.usersOrganizations.status} >= ${Status.Accepted})`,
+            guardExists,
+          ),
+        ),
+    ]
+    const updateOffset = preStatements.length
+    const results = await batch(db, [
+      ...preStatements,
       db.update(schema.usersOrganizations).set(memberSet).where(guard),
-      ...(extraStatements.length === 0 ? [bumpOrgRevision(db, orgUuid, now)] : []),
     ])
     if (changes(results[updateOffset]) === 0) {
       throw new ApiError(400, 'Organization must have at least one confirmed owner.')
-    }
-    if (extraStatements.length > 0) {
-      await runBatch(db, [...extraStatements, bumpOrgRevision(db, orgUuid, now)])
     }
     return c.body(null, 200)
   }

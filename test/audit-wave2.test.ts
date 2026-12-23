@@ -1365,5 +1365,109 @@ describe('Audit Wave 2 regressions', () => {
         expect(restoredEvents).toHaveLength(0)
       }
     })
+
+    it('rolls back role change, access, and audit events when group insert fails in updateMember', async () => {
+      const mb = mailbox()
+      const { default: app } = await import('../src/index')
+      const owner = await actor(`${uid('sr6-o')}@example.com`, mb)
+      const coOwner = await actor(`${uid('sr6-co')}@example.com`, mb)
+      const org = await createOrg(owner, 'UpdateMemberAtomic')
+      const realDb = env.DB
+      const db = createDb(realDb)
+
+      const mId = await addMember(owner, org.id, coOwner, { type: Role.Owner }, mb)
+
+      const makeCollection = async (name: string) => {
+        const res = await owner.call(`/api/organizations/${org.id}/collections`, 'POST', {
+          name: `2.${name}`,
+        })
+        expect(res.status).toBe(200)
+        return ((await res.json()) as { id: string }).id
+      }
+      const makeGroup = async (name: string) => {
+        const res = await owner.call(`/api/organizations/${org.id}/groups`, 'POST', {
+          name,
+          accessAll: false,
+          collections: [],
+        })
+        expect(res.status).toBe(200)
+        return ((await res.json()) as { id: string }).id
+      }
+
+      const oldCol = await makeCollection('OldCol')
+      const newCol = await makeCollection('NewCol')
+      const oldGroup = await makeGroup('OldGroup')
+      const newGroup = await makeGroup('NewGroup')
+
+      await db.insert(schema.usersCollections).values({
+        organizationUserUuid: mId,
+        collectionUuid: oldCol,
+        readOnly: false,
+        hidePasswords: false,
+        manage: false,
+      })
+      await db.insert(schema.groupsUsers).values({
+        groupUuid: oldGroup,
+        organizationUserUuid: mId,
+      })
+
+      const eventsBefore = await db
+        .select()
+        .from(schema.events)
+        .where(eq(schema.events.organizationUserUuid, mId))
+
+      const racingDb = withBatchRace(realDb, async () => {
+        await realDb.prepare('DELETE FROM groups WHERE uuid = ?1').bind(newGroup).run()
+      })
+
+      const res = await app.fetch(
+        new Request(`https://example.com/api/organizations/${org.id}/users/${mId}`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${owner.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            type: Role.Admin,
+            accessAll: false,
+            collections: [{ id: newCol, readOnly: false, hidePasswords: false, manage: false }],
+            groups: [newGroup],
+          }),
+        }),
+        { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+      )
+      expect(res.status).toBeGreaterThanOrEqual(400)
+
+      const [memberAfter] = await db
+        .select()
+        .from(schema.usersOrganizations)
+        .where(eq(schema.usersOrganizations.uuid, mId))
+      expect(memberAfter?.atype).toBe(Role.Owner)
+
+      const colsAfter = await db
+        .select()
+        .from(schema.usersCollections)
+        .where(eq(schema.usersCollections.organizationUserUuid, mId))
+      expect(colsAfter.map((c) => c.collectionUuid)).toEqual([oldCol])
+
+      const groupsAfter = await db
+        .select()
+        .from(schema.groupsUsers)
+        .where(eq(schema.groupsUsers.organizationUserUuid, mId))
+      expect(groupsAfter.map((g) => g.groupUuid)).toEqual([oldGroup])
+
+      const eventsAfter = await db
+        .select()
+        .from(schema.events)
+        .where(eq(schema.events.organizationUserUuid, mId))
+      expect(eventsAfter).toHaveLength(eventsBefore.length)
+      expect(
+        eventsAfter.filter(
+          (e) =>
+            e.eventType === EventType.OrganizationUserUpdated ||
+            e.eventType === EventType.OrganizationUserUpdatedGroups,
+        ),
+      ).toHaveLength(0)
+    })
   })
 })

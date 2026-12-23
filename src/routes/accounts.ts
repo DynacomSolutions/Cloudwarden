@@ -23,6 +23,7 @@ import {
   stampRotationStatements,
   storedV2,
 } from '../auth/session'
+import { verifyIdentity } from '../auth/twofactor'
 import { sealUserSecret, viewUserSecret } from '../auth/user-secrets'
 import { findUserByEmail, normalizeEmail } from '../auth/users'
 import { createDb, type Db, runBatch, schema } from '../db'
@@ -32,7 +33,7 @@ import { emailVerifiedFor, mailConfigured } from '../emailless'
 import type { Env, User } from '../env'
 import { ApiError } from '../errors'
 import { federatedProfileOrgs } from '../federation/replica'
-import { MAX_CIPHER_NOTES, MAX_ENC_NAME } from '../limits'
+import { MAX_CIPHER_NOTES, MAX_ENC_NAME, MAX_IMPORT_BODY } from '../limits'
 import { LogOutReason, pushLogOut } from '../notifications/publish'
 import { relayDeleteDevice } from '../notifications/relay'
 import { EventType, Status } from '../orgs/constants'
@@ -227,9 +228,13 @@ interface CredentialChange {
   kdf: KdfParams | null
 }
 
-function resolveChange(body: z.infer<typeof credentialChange>, email: string): CredentialChange {
+function resolveChange(
+  body: z.infer<typeof credentialChange>,
+  email: string,
+  opts?: { allowLegacy?: boolean },
+): CredentialChange {
   if (body.authenticationData && body.unlockData) {
-    const kdf = checkNested(body.authenticationData, body.unlockData, email)
+    const kdf = checkNested(body.authenticationData, body.unlockData, email, opts)
     return {
       newHash: body.authenticationData.masterPasswordAuthenticationHash,
       key: body.unlockData.masterKeyWrappedUserKey,
@@ -263,7 +268,7 @@ const kdfColumns = (k: KdfParams) => ({
 accounts.post('/api/accounts/password', requireAuth, async (c) => {
   const body = await parseBody(c, credentialChange)
   const user = c.var.user
-  const change = resolveChange(body, user.email)
+  const change = resolveChange(body, user.email, { allowLegacy: true })
   // A password change must not alter the KDF (the client would derive the wrong hash).
   if (change.kdf) {
     const k = change.kdf
@@ -823,38 +828,50 @@ function validateAccountKeys(user: User, body: Pick<RotationInput, 'privateKey' 
   }
 }
 
+const ROTATION_SENTINEL = -1
+
+function isRotationConflict(err: unknown): boolean {
+  let cur: unknown = err
+  while (cur instanceof Error) {
+    if (cur.message.includes('NOT NULL constraint failed: users.email')) return true
+    cur = cur.cause
+  }
+  return false
+}
+
 async function applyRotation(c: Ctx, user: User, body: RotationInput) {
   const db = createDb(c.env.DB)
 
-  const owned = async (
-    table: typeof schema.folders | typeof schema.ciphers | typeof schema.sends,
-  ) =>
-    new Set(
-      (await db.select({ id: table.uuid }).from(table).where(eq(table.userUuid, user.uuid))).map(
-        (r) => r.id,
-      ),
-    )
-  const [folderIds, cipherIds, sendIds] = await Promise.all([
-    owned(schema.folders),
-    owned(schema.ciphers),
-    owned(schema.sends),
+  const [folderRows, cipherRows, sendRows] = await Promise.all([
+    db
+      .select({ id: schema.folders.uuid, updatedAt: schema.folders.updatedAt })
+      .from(schema.folders)
+      .where(eq(schema.folders.userUuid, user.uuid)),
+    db
+      .select({
+        id: schema.ciphers.uuid,
+        type: schema.ciphers.atype,
+        updatedAt: schema.ciphers.updatedAt,
+      })
+      .from(schema.ciphers)
+      .where(eq(schema.ciphers.userUuid, user.uuid)),
+    db
+      .select({ id: schema.sends.uuid, updatedAt: schema.sends.updatedAt })
+      .from(schema.sends)
+      .where(eq(schema.sends.userUuid, user.uuid)),
   ])
-  const storedTypes = new Map(
-    (
-      await db
-        .select({ id: schema.ciphers.uuid, type: schema.ciphers.atype })
-        .from(schema.ciphers)
-        .where(eq(schema.ciphers.userUuid, user.uuid))
-    ).map((r) => [r.id, r.type]),
-  )
-  const same = (given: { id: string }[], have: Set<string>) =>
+  const folderUpdatedAt = new Map(folderRows.map((r) => [r.id, r.updatedAt]))
+  const cipherUpdatedAt = new Map(cipherRows.map((r) => [r.id, r.updatedAt]))
+  const sendUpdatedAt = new Map(sendRows.map((r) => [r.id, r.updatedAt]))
+  const storedTypes = new Map(cipherRows.map((r) => [r.id, r.type]))
+  const same = (given: { id: string }[], have: Map<string, number>) =>
     given.length === have.size &&
     given.every((g) => have.has(g.id)) &&
     new Set(given.map((g) => g.id)).size === have.size
   if (
-    !same(body.folders, folderIds) ||
-    !same(body.ciphers, cipherIds) ||
-    !same(body.sends, sendIds)
+    !same(body.folders, folderUpdatedAt) ||
+    !same(body.ciphers, cipherUpdatedAt) ||
+    !same(body.sends, sendUpdatedAt)
   ) {
     throw new ApiError(400, 'Rotation must include every folder, cipher and send exactly once.')
   }
@@ -882,61 +899,138 @@ async function applyRotation(c: Ctx, user: User, body: RotationInput) {
   const emergencyStatements = await emergencyRotation(db, user.uuid, body.emergency)
 
   const now = Date.now()
-  await runBatch(db, [
-    ...emergencyStatements,
-    ...passkeyStatements,
-    ...deviceStatements,
-    ...recoveryStatements,
-    db
-      .update(schema.users)
-      .set({
-        ...(body.key === undefined ? {} : { akey: body.key }),
-        userKeyId: body.newUserKeyId ?? null,
-        privateKey: body.privateKey,
-        ...(body.publicKey ? { publicKey: body.publicKey } : {}),
-        accountKeysV2: body.v2Keys ? JSON.stringify(body.v2Keys) : null,
-        v2UpgradeToken: upgrade ? JSON.stringify(body.recoveryUpgradeToken) : null,
-        ...(body.credentials
-          ? {
-              ...(await hashMasterPassword(body.credentials.hash)),
-              ...kdfColumns(body.credentials.kdf),
-              passwordHint: body.credentials.hint,
-              // A new master password replaces any temporary one set by an account recovery.
-              forcePasswordReset: false,
-            }
-          : {}),
-        updatedAt: now,
-      })
-      .where(eq(schema.users.uuid, user.uuid)),
-    ...body.folders.map((f) =>
+  // Guard every folder, cipher and send write with the updated_at read above using a negative
+  // sentinel timestamp that normal writes never produce. The user update then checks that the
+  // user row and every vault item matched; if anything changed concurrently, setting email to
+  // NULL trips the NOT NULL constraint and rolls back the entire batch atomically.
+  const vaultUnchanged = sql`${schema.users.updatedAt} = ${user.updatedAt}
+    and (select count(*) from ${schema.ciphers} where ${schema.ciphers.userUuid} = ${user.uuid}) = ${cipherRows.length}
+    and (select count(*) from ${schema.ciphers} where ${schema.ciphers.userUuid} = ${user.uuid} and ${schema.ciphers.updatedAt} = ${ROTATION_SENTINEL}) = ${cipherRows.length}
+    and (select count(*) from ${schema.folders} where ${schema.folders.userUuid} = ${user.uuid}) = ${folderRows.length}
+    and (select count(*) from ${schema.folders} where ${schema.folders.userUuid} = ${user.uuid} and ${schema.folders.updatedAt} = ${ROTATION_SENTINEL}) = ${folderRows.length}
+    and (select count(*) from ${schema.sends} where ${schema.sends.userUuid} = ${user.uuid}) = ${sendRows.length}
+    and (select count(*) from ${schema.sends} where ${schema.sends.userUuid} = ${user.uuid} and ${schema.sends.updatedAt} = ${ROTATION_SENTINEL}) = ${sendRows.length}`
+
+  try {
+    await runBatch(db, [
+      ...emergencyStatements,
+      ...passkeyStatements,
+      ...deviceStatements,
+      ...recoveryStatements,
+      ...body.folders.map((f) =>
+        db
+          .update(schema.folders)
+          .set({ name: f.name, updatedAt: ROTATION_SENTINEL })
+          .where(
+            and(
+              eq(schema.folders.uuid, f.id),
+              eq(schema.folders.userUuid, user.uuid),
+              eq(schema.folders.updatedAt, folderUpdatedAt.get(f.id) as number),
+            ),
+          ),
+      ),
+      ...body.ciphers.map((ci) => {
+        const data = packPayload(ci, storedTypes.get(ci.id))
+        return db
+          .update(schema.ciphers)
+          .set({
+            name: ci.name,
+            notes: ci.notes ?? null,
+            key: ci.key ?? null,
+            fields: ci.fields == null ? null : JSON.stringify(ci.fields),
+            passwordHistory: ci.passwordHistory == null ? null : JSON.stringify(ci.passwordHistory),
+            data,
+            updatedAt: ROTATION_SENTINEL,
+          })
+          .where(
+            and(
+              eq(schema.ciphers.uuid, ci.id),
+              eq(schema.ciphers.userUuid, user.uuid),
+              eq(schema.ciphers.updatedAt, cipherUpdatedAt.get(ci.id) as number),
+            ),
+          )
+      }),
+      ...body.sends.map((s) =>
+        db
+          .update(schema.sends)
+          .set({ akey: s.key, ...(s.name ? { name: s.name } : {}), updatedAt: ROTATION_SENTINEL })
+          .where(
+            and(
+              eq(schema.sends.uuid, s.id),
+              eq(schema.sends.userUuid, user.uuid),
+              eq(schema.sends.updatedAt, sendUpdatedAt.get(s.id) as number),
+            ),
+          ),
+      ),
       db
-        .update(schema.folders)
-        .set({ name: f.name, updatedAt: now })
-        .where(eq(schema.folders.uuid, f.id)),
-    ),
-    ...body.ciphers.map((ci) => {
-      const data = packPayload(ci, storedTypes.get(ci.id))
-      return db
-        .update(schema.ciphers)
+        .update(schema.users)
         .set({
-          name: ci.name,
-          notes: ci.notes ?? null,
-          key: ci.key ?? null,
-          fields: ci.fields == null ? null : JSON.stringify(ci.fields),
-          passwordHistory: ci.passwordHistory == null ? null : JSON.stringify(ci.passwordHistory),
-          data,
+          email: sql<string>`case when (${vaultUnchanged}) then ${schema.users.email} else null end`,
+          ...(body.key === undefined ? {} : { akey: body.key }),
+          userKeyId: body.newUserKeyId ?? null,
+          privateKey: body.privateKey,
+          ...(body.publicKey ? { publicKey: body.publicKey } : {}),
+          accountKeysV2: body.v2Keys ? JSON.stringify(body.v2Keys) : null,
+          v2UpgradeToken: upgrade ? JSON.stringify(body.recoveryUpgradeToken) : null,
+          ...(body.credentials
+            ? {
+                ...(await hashMasterPassword(body.credentials.hash)),
+                ...kdfColumns(body.credentials.kdf),
+                passwordHint: body.credentials.hint,
+                // A new master password replaces any temporary one set by an account recovery.
+                forcePasswordReset: false,
+              }
+            : {}),
           updatedAt: now,
         })
-        .where(eq(schema.ciphers.uuid, ci.id))
-    }),
-    ...body.sends.map((s) =>
-      db
-        .update(schema.sends)
-        .set({ akey: s.key, ...(s.name ? { name: s.name } : {}), updatedAt: now })
-        .where(eq(schema.sends.uuid, s.id)),
-    ),
-    ...(upgrade ? [] : stampRotationStatements(db, user.uuid)),
-  ])
+        .where(eq(schema.users.uuid, user.uuid)),
+      ...(folderRows.length > 0
+        ? [
+            db
+              .update(schema.folders)
+              .set({ updatedAt: now })
+              .where(
+                and(
+                  eq(schema.folders.userUuid, user.uuid),
+                  eq(schema.folders.updatedAt, ROTATION_SENTINEL),
+                ),
+              ),
+          ]
+        : []),
+      ...(cipherRows.length > 0
+        ? [
+            db
+              .update(schema.ciphers)
+              .set({ updatedAt: now })
+              .where(
+                and(
+                  eq(schema.ciphers.userUuid, user.uuid),
+                  eq(schema.ciphers.updatedAt, ROTATION_SENTINEL),
+                ),
+              ),
+          ]
+        : []),
+      ...(sendRows.length > 0
+        ? [
+            db
+              .update(schema.sends)
+              .set({ updatedAt: now })
+              .where(
+                and(
+                  eq(schema.sends.userUuid, user.uuid),
+                  eq(schema.sends.updatedAt, ROTATION_SENTINEL),
+                ),
+              ),
+          ]
+        : []),
+      ...(upgrade ? [] : stampRotationStatements(db, user.uuid)),
+    ])
+  } catch (err) {
+    if (isRotationConflict(err)) {
+      throw new ApiError(409, 'Vault data changed during key rotation. Sync and try again.')
+    }
+    throw err
+  }
   c.executionCtx.waitUntil(
     pushLogOut(
       c.env,
@@ -949,7 +1043,7 @@ async function applyRotation(c: Ctx, user: User, body: RotationInput) {
 }
 
 accounts.post('/api/accounts/key', requireAuth, async (c) => {
-  const { masterPasswordHash, ...rest } = await parseBody(c, rotateSchema)
+  const { masterPasswordHash, ...rest } = await parseBody(c, rotateSchema, MAX_IMPORT_BODY)
   await requirePassword(c.var.user, masterPasswordHash)
   await applyRotation(c, c.var.user, rest)
   return c.body(null, 200)
@@ -1043,7 +1137,7 @@ const rotateAccountKeys = z.object({
   newUserKeyId: z.string().max(200).nullish(),
 })
 accounts.post('/api/accounts/key-management/rotate-user-account-keys', requireAuth, async (c) => {
-  const body = await parseBody(c, rotateAccountKeys)
+  const body = await parseBody(c, rotateAccountKeys, MAX_IMPORT_BODY)
   const user = c.var.user
   const m = body.accountUnlockData.masterPasswordUnlockData
   if (m.email.trim().toLowerCase() !== user.email) {
@@ -1138,7 +1232,7 @@ const rotateUserKeys = z.object({
   newUserKeyId: z.string().max(200).nullish(),
 })
 accounts.post('/api/accounts/key-management/rotate-user-keys', requireAuth, async (c) => {
-  const body = await parseBody(c, rotateUserKeys)
+  const body = await parseBody(c, rotateUserKeys, MAX_IMPORT_BODY)
   const user = c.var.user
   const state = body.wrappedAccountCryptographicState
   const method = body.unlockMethodData
@@ -1283,11 +1377,15 @@ accounts.get('/api/accounts/key-management/key-rotation-data', requireAuth, asyn
 const regenerateKeys = z.object({
   userPublicKey: z.string().min(1).max(10_000),
   userKeyEncryptedUserPrivateKey: z.string().min(1).max(10_000),
+  masterPasswordHash: z.string().nullish(),
+  userVerificationToken: z.string().nullish(),
 })
 accounts.post('/api/accounts/key-management/regenerate-keys', requireAuth, async (c) => {
   const body = await parseBody(c, regenerateKeys)
   const user = c.var.user
+  await verifyIdentity(c.env, user, body)
   const db = createDb(c.env.DB)
+  await assertNotSoleOwner(db, user.uuid)
   const now = Date.now()
   const uo = schema.usersOrganizations
   const ea = schema.emergencyAccess

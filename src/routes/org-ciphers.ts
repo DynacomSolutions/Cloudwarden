@@ -450,6 +450,7 @@ orgCiphers.on(['PUT', 'POST'], '/api/ciphers/share', async (c) => {
       ciphers: z.array(cipherSchema.extend({ id: z.string().min(1) })).max(MAX_BULK),
       collectionIds: z.array(z.string()).default([]),
     }),
+    MAX_IMPORT_BODY,
   )
   const db = createDb(c.env.DB)
   const first = body.ciphers[0]

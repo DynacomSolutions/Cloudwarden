@@ -29463,6 +29463,18 @@ components:
           type: string
         userKeyEncryptedUserPrivateKey:
           type: string
+        masterPasswordHash:
+          type:
+          - string
+          - 'null'
+        userVerificationToken:
+          type:
+          - string
+          - 'null'
+        otp:
+          type:
+          - string
+          - 'null'
       required:
       - userPublicKey
       - userKeyEncryptedUserPrivateKey

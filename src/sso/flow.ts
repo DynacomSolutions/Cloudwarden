@@ -222,114 +222,129 @@ export async function provisionSsoUser(
     if (linkUserUuid && linkUserUuid !== user.uuid) {
       throw new SsoError('This identity is already linked to another account.')
     }
-  } else {
-    const email = identity.email ? normalizeEmail(identity.email) : null
-    if (!email) throw new SsoError('The identity provider did not return an email address.')
-    // Linking or provisioning by email needs an address the provider has verified.
-    if (identity.emailVerified === false) {
-      throw new SsoError('The identity provider has not verified this email address.')
-    }
-    if (linkUserUuid) {
-      ;[user] = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.uuid, linkUserUuid))
-        .limit(1)
-      if (!user) throw new SsoError('The account to link was not found.')
-      // Linking is started by the signed-in account; the provider must vouch for the same address,
-      // so a crafted link URL cannot attach someone else's identity to an attacker's account.
-      if (email !== user.email) {
-        throw new SsoError(
-          'The identity provider returned a different email address than your account.',
-        )
-      }
-      const m = await findMembership(db, orgUuid, user)
-      if (!m || m.status === Status.Revoked) {
-        throw new SsoError('Your account is not a member of this organization.')
-      }
-      if (m.status === Status.Invited) {
-        try {
-          await assertSingleOrgCompliant(db, user.uuid, orgUuid, m.atype)
-        } catch (err) {
-          throw err instanceof ApiError ? new SsoError(err.message) : err
-        }
-      }
-    } else {
-      ;[user] = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
-      // An existing account is linked by email only when it already joined the organisation
-      // (accepted or confirmed). A pending invitation, or a claimed domain, is not enough: the
-      // person must sign in with their master password and link SSO (or accept the invitation).
-      if (user && !(await joinedMembership(db, orgUuid, user.uuid))) {
-        throw new SsoError(
-          'An account with this email already exists. Log in with your master password, accept the organization invitation or link single sign-on from your account, then use SSO.',
-        )
-      }
-    }
+    if (!user.enabled) throw new SsoError('This account has been disabled.')
+    const memberStmts = await membershipStatements(db, orgUuid, user.uuid, user.email, now)
+    if (memberStmts.length > 0) await runBatch(db, memberStmts)
+    return { user, firstLogin }
+  }
 
-    if (user) {
-      // Stand-in accounts of federated members never link to or sign in through SSO here.
-      if (isStandInUser(user)) {
-        throw new SsoError(
-          'This account belongs to another server and cannot use single sign-on here.',
-        )
-      }
-      const [existing] = await db
-        .select()
-        .from(schema.ssoUsers)
-        .where(
-          and(
-            eq(schema.ssoUsers.organizationUuid, orgUuid),
-            eq(schema.ssoUsers.userUuid, user.uuid),
-          ),
-        )
-        .limit(1)
-      if (existing) throw new SsoError('This account is already linked to another identity.')
-    } else {
-      // Just-in-time provisioning, only for addresses the organisation vouches for: a domain it
-      // has claimed, or an invitation it sent. The address counts as verified only for a claimed
-      // domain.
-      const claimed = await orgClaimsEmail(db, orgUuid, email)
-      if (!claimed && !(await pendingInvitation(db, orgUuid, email))) {
-        throw new SsoError(
-          'You need an invitation to join this organization. Ask an administrator to invite you.',
-        )
-      }
-      const created: typeof schema.users.$inferInsert = {
-        uuid: crypto.randomUUID(),
-        email,
-        name: (identity.name ?? email.split('@')[0] ?? email).slice(0, 50),
-        passwordHash: '',
-        salt: '',
-        passwordIterations: 0,
-        akey: '',
-        securityStamp: crypto.randomUUID(),
-        verifiedAt: claimed ? now : null,
-        createdAt: now,
-        updatedAt: now,
-      }
-      try {
-        await db.insert(schema.users).values(created)
-      } catch {
-        throw new SsoError('The account could not be created. Try again.')
-      }
-      ;[user] = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
-      if (!user) throw new SsoError('The account could not be created. Try again.')
+  const email = identity.email ? normalizeEmail(identity.email) : null
+  if (!email) throw new SsoError('The identity provider did not return an email address.')
+  // Linking or provisioning by email needs an address the provider has verified.
+  if (identity.emailVerified === false) {
+    throw new SsoError('The identity provider has not verified this email address.')
+  }
+  if (linkUserUuid) {
+    ;[user] = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.uuid, linkUserUuid))
+      .limit(1)
+    if (!user) throw new SsoError('The account to link was not found.')
+    // Linking is started by the signed-in account; the provider must vouch for the same address,
+    // so a crafted link URL cannot attach someone else's identity to an attacker's account.
+    if (email !== user.email) {
+      throw new SsoError(
+        'The identity provider returned a different email address than your account.',
+      )
     }
+    const m = await findMembership(db, orgUuid, user.uuid, user.email)
+    if (!m || m.status === Status.Revoked) {
+      throw new SsoError('Your account is not a member of this organization.')
+    }
+    if (m.status === Status.Invited) {
+      try {
+        await assertSingleOrgCompliant(db, user.uuid, orgUuid, m.atype)
+      } catch (err) {
+        throw err instanceof ApiError ? new SsoError(err.message) : err
+      }
+    }
+  } else {
+    ;[user] = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
+    // An existing account is linked by email only when it already joined the organisation
+    // (accepted or confirmed). A pending invitation, or a claimed domain, is not enough: the
+    // person must sign in with their master password and link SSO (or accept the invitation).
+    if (user && !(await joinedMembership(db, orgUuid, user.uuid))) {
+      throw new SsoError(
+        'An account with this email already exists. Log in with your master password, accept the organization invitation or link single sign-on from your account, then use SSO.',
+      )
+    }
+  }
+
+  if (user) {
+    // Stand-in accounts of federated members never link to or sign in through SSO here.
+    if (isStandInUser(user)) {
+      throw new SsoError(
+        'This account belongs to another server and cannot use single sign-on here.',
+      )
+    }
+    if (!user.enabled) throw new SsoError('This account has been disabled.')
+    const [existing] = await db
+      .select()
+      .from(schema.ssoUsers)
+      .where(
+        and(eq(schema.ssoUsers.organizationUuid, orgUuid), eq(schema.ssoUsers.userUuid, user.uuid)),
+      )
+      .limit(1)
+    if (existing) throw new SsoError('This account is already linked to another identity.')
+    const memberStmts = await membershipStatements(db, orgUuid, user.uuid, user.email, now)
+    const linkStmt = db.insert(schema.ssoUsers).values({
+      organizationUuid: orgUuid,
+      userUuid: user.uuid,
+      externalId: identity.externalId,
+      createdAt: now,
+    })
     try {
-      await db.insert(schema.ssoUsers).values({
-        organizationUuid: orgUuid,
-        userUuid: user.uuid,
-        externalId: identity.externalId,
-        createdAt: now,
-      })
-    } catch {
+      await runBatch(db, [linkStmt, ...memberStmts])
+    } catch (err) {
+      if (isInvitationGuardError(err)) {
+        throw new SsoError('Your invitation is no longer valid.')
+      }
       throw new SsoError('This account is already linked to another identity.')
     }
     firstLogin = true
+    return { user, firstLogin }
   }
 
-  if (!user.enabled) throw new SsoError('This account has been disabled.')
-  await ensureMembership(db, orgUuid, user, now)
+  // Just-in-time provisioning, only for addresses the organisation vouches for: a domain it
+  // has claimed, or an invitation it sent. The address counts as verified only for a claimed
+  // domain. User, SSO link and membership writes run in one atomic batch.
+  const claimed = await orgClaimsEmail(db, orgUuid, email)
+  if (!claimed && !(await pendingInvitation(db, orgUuid, email))) {
+    throw new SsoError(
+      'You need an invitation to join this organization. Ask an administrator to invite you.',
+    )
+  }
+  const userUuid = crypto.randomUUID()
+  const memberStmts = await membershipStatements(db, orgUuid, userUuid, email, now)
+  const created: typeof schema.users.$inferInsert = {
+    uuid: userUuid,
+    email,
+    name: (identity.name ?? email.split('@')[0] ?? email).slice(0, 50),
+    passwordHash: '',
+    salt: '',
+    passwordIterations: 0,
+    akey: '',
+    securityStamp: crypto.randomUUID(),
+    verifiedAt: claimed ? now : null,
+    createdAt: now,
+    updatedAt: now,
+  }
+  const userStmt = db.insert(schema.users).values(created)
+  const linkStmt = db.insert(schema.ssoUsers).values({
+    organizationUuid: orgUuid,
+    userUuid,
+    externalId: identity.externalId,
+    createdAt: now,
+  })
+  try {
+    await runBatch(db, [userStmt, linkStmt, ...memberStmts])
+  } catch {
+    throw new SsoError('The account could not be created. Try again.')
+  }
+  ;[user] = await db.select().from(schema.users).where(eq(schema.users.uuid, userUuid)).limit(1)
+  if (!user) throw new SsoError('The account could not be created. Try again.')
+  firstLogin = true
   return { user, firstLogin }
 }
 
@@ -366,56 +381,97 @@ async function pendingInvitation(db: Db, orgUuid: string, email: string) {
   return m !== undefined
 }
 
-async function findMembership(db: Db, orgUuid: string, user: User): Promise<Member | undefined> {
+async function findMembership(
+  db: Db,
+  orgUuid: string,
+  userUuid: string,
+  email: string,
+): Promise<Member | undefined> {
   const [m] = await db
     .select()
     .from(schema.usersOrganizations)
     .where(
       and(
         eq(schema.usersOrganizations.organizationUuid, orgUuid),
-        sql`(${schema.usersOrganizations.userUuid} = ${user.uuid} or (${schema.usersOrganizations.userUuid} is null and lower(${schema.usersOrganizations.email}) = ${user.email}))`,
+        sql`(${schema.usersOrganizations.userUuid} = ${userUuid} or (${schema.usersOrganizations.userUuid} is null and lower(${schema.usersOrganizations.email}) = ${email}))`,
       ),
     )
     .limit(1)
   return m
 }
 
-async function ensureMembership(db: Db, orgUuid: string, user: User, now: number) {
-  const m = await findMembership(db, orgUuid, user)
+function isInvitationGuardError(err: unknown): boolean {
+  let cur: unknown = err
+  while (cur instanceof Error) {
+    if (cur.message.includes('NOT NULL constraint failed: users.email')) return true
+    cur = cur.cause
+  }
+  return false
+}
+
+async function membershipStatements(
+  db: Db,
+  orgUuid: string,
+  userUuid: string,
+  email: string,
+  now: number,
+) {
+  const m = await findMembership(db, orgUuid, userUuid, email)
   if (m?.status === Status.Revoked) {
     throw new SsoError('Your access to this organization has been revoked.')
   }
-  if (m && m.status !== Status.Invited) return
+  if (m && m.status !== Status.Invited) return []
   if (m) {
     try {
-      await assertSingleOrgCompliant(db, user.uuid, orgUuid, m.atype)
+      await assertSingleOrgCompliant(db, userUuid, orgUuid, m.atype)
     } catch (err) {
       throw err instanceof ApiError ? new SsoError(err.message) : err
     }
-    await db
-      .update(schema.usersOrganizations)
-      .set({ userUuid: user.uuid, status: Status.Accepted, updatedAt: now })
-      .where(eq(schema.usersOrganizations.uuid, m.uuid))
-    return
+    return [
+      db
+        .update(schema.usersOrganizations)
+        .set({ userUuid, status: Status.Accepted, updatedAt: now })
+        .where(
+          and(
+            eq(schema.usersOrganizations.uuid, m.uuid),
+            eq(schema.usersOrganizations.status, Status.Invited),
+          ),
+        ),
+      // Abort the batch if the invitation was concurrently revoked or deleted so no orphan
+      // account or SSO link is committed without accepting the invitation.
+      db
+        .update(schema.users)
+        .set({
+          email: sql<string>`case when exists (
+            select 1 from users_organizations
+            where uuid = ${m.uuid}
+              and user_uuid = ${userUuid}
+              and status = ${Status.Accepted}
+          ) then ${schema.users.email} else null end`,
+        })
+        .where(eq(schema.users.uuid, userUuid)),
+    ]
   }
   try {
-    await assertSingleOrgCompliant(db, user.uuid, orgUuid, Role.User)
+    await assertSingleOrgCompliant(db, userUuid, orgUuid, Role.User)
     await assertSeatsAvailable(db, orgUuid)
   } catch (err) {
     throw err instanceof ApiError ? new SsoError(err.message) : err
   }
-  await db.insert(schema.usersOrganizations).values({
-    uuid: crypto.randomUUID(),
-    userUuid: user.uuid,
-    organizationUuid: orgUuid,
-    email: user.email,
-    akey: '',
-    status: Status.Accepted,
-    atype: Role.User,
-    accessAll: false,
-    createdAt: now,
-    updatedAt: now,
-  })
+  return [
+    db.insert(schema.usersOrganizations).values({
+      uuid: crypto.randomUUID(),
+      userUuid,
+      organizationUuid: orgUuid,
+      email,
+      akey: '',
+      status: Status.Accepted,
+      atype: Role.User,
+      accessAll: false,
+      createdAt: now,
+      updatedAt: now,
+    }),
+  ]
 }
 
 /** Issues a one-time authorization code for the flow's client. Returns the plain code. */

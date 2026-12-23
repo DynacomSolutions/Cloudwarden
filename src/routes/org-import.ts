@@ -28,7 +28,7 @@ orgImport.post(
     // Permission first: a caller without it never makes the worker read the body.
     const actor = await requirePermission(db, c.var.user.uuid, orgUuid, 'manageUsers')
     await assertBodyWithin(c, MAX_IMPORT_BYTES, tooLarge)
-    const body = await parseBody(c, clientImportSchema)
+    const body = await parseBody(c, clientImportSchema, MAX_IMPORT_BYTES)
     if ((body.groups?.length ?? 0) > 0 || body.overwriteExisting) {
       await requirePermission(db, c.var.user.uuid, orgUuid, 'manageGroups')
     }

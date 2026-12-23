@@ -1,5 +1,5 @@
 // Secrets Manager access decisions (TASKS #220). See docs/secrets-manager.md for the model.
-import { and, eq, inArray, or, type SQL } from 'drizzle-orm'
+import { and, eq, inArray, or, type SQL, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { type Db, schema } from '../db'
 import type { Env, SmActor } from '../env'
@@ -152,11 +152,13 @@ export function creatorPolicy(
   ]
 }
 
-/** Marks Secrets Manager data of the organisation as changed (drives `secrets/sync`). */
+/** Marks Secrets Manager data of the organisation as changed (drives `secrets/sync`). Never regresses. */
 export const bumpSecretsRevision = (db: Db, orgUuid: string, now: number) =>
   db
     .update(schema.organizations)
-    .set({ secretsRevisionDate: now })
+    .set({
+      secretsRevisionDate: sql`max(coalesce(${schema.organizations.secretsRevisionDate}, 0), ${now})`,
+    })
     .where(eq(schema.organizations.uuid, orgUuid))
 
 /** Event fields naming the caller: acting user, or acting machine account. */

@@ -1,21 +1,35 @@
 // Doppler inbound sync tests for Secrets Manager (mo-fd4hu9):
 // encryption compatibility, config CRUD, RBAC, initial pull, idempotency, conflict/divergence
 // protection, explicit force-overwrite, upstream removal, error handling, cron sweep and OpenAPI.
+
 import { env } from 'cloudflare:workers'
+import { createCipheriv, createDecipheriv, createHmac } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
 import { beforeAll, describe, expect, it } from 'vitest'
+import { sha256B64u } from '../src/auth/crypto'
 import { createDb, schema } from '../src/db'
-import { EventSystemUser, EventType } from '../src/orgs/constants'
+import { DopplerSyncEventType, EventSystemUser, EventType } from '../src/orgs/constants'
+import { MissingDataEncryptionKeyError, seal } from '../src/orgs/sealed'
 import { scheduled } from '../src/scheduled'
-import { sweepDopplerSyncs } from '../src/sm/doppler'
+import {
+  DopplerSyncSkippedError,
+  deriveDopplerValueHashKey,
+  dopplerSecretsPurpose,
+  dopplerValueHash,
+  openDopplerSecrets,
+  sealDopplerSecrets,
+  sweepDopplerSyncs,
+  syncDopplerConfig,
+} from '../src/sm/doppler'
 import { decryptType2, encryptType2, parseOrgKey } from '../src/sm/encstring'
-import { authed, form } from './helpers'
+import { authed, form, withEnv } from './helpers'
 import { type Actor, actor, addMember, createOrg } from './org-helpers'
 import { findOperation, responseErrors } from './spec'
 
 const NIL = '00000000-0000-4000-8000-000000000000'
 const FAKE_TOKEN = 'dp.st.prd.example_readonly_token_0001'
 const FAKE_TOKEN_2 = 'dp.st.stg.example_readonly_token_0002'
+const TEST_DEK = 'example-data-encryption-key-0123456789abcdef'
 
 /** Deterministic 64-byte base64 organisation key for tests. */
 function makeOrgKey(seedByte = 0x42): { b64: string; bytes: Uint8Array } {
@@ -97,7 +111,7 @@ let projectAId: string
 let projectBId: string
 
 beforeAll(async () => {
-  const over = { DOPPLER_TRANSPORT: dopplerMock.transport }
+  const over = { DOPPLER_TRANSPORT: dopplerMock.transport, DATA_ENCRYPTION_KEY: TEST_DEK }
   owner = await actor('doppler-owner@example.com', undefined, over)
   smAdmin = await actor('doppler-sm-admin@example.com', undefined, over)
   nonSmAdmin = await actor('doppler-nonsm-admin@example.com', undefined, over)
@@ -164,6 +178,40 @@ describe('Type 2 EncString crypto helper', () => {
     await expect(decryptType2(`0.${ivPart}|${ctPart}`, ORG_KEY.bytes)).rejects.toThrow(
       /Unsupported EncString type/,
     )
+  })
+
+  it('matches an independent fixed Bitwarden Type 2 EncString vector verified with node:crypto (L5)', async () => {
+    const fixedKey = Uint8Array.from({ length: 64 }, (_, i) => i)
+    const fixedIv = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i)
+    const expectedPlaintext = 'bitwarden-type2-fixed-vector-example'
+    const goldenEncString =
+      '2.oKGio6SlpqeoqaqrrK2urw==|SME7DOsI19Uy7q+4Of6Xeu6K9l5/vRGntpnEgkBTit1NTyMzNH6LK5gw8uw8NRV9|g1liiUqr4x5K0Cql1NBP0upQMzqzQkjikFrRSzsstKQ='
+
+    // Verify golden vector independently with node:crypto.
+    const cipher = createCipheriv('aes-256-cbc', fixedKey.subarray(0, 32), fixedIv)
+    const ct = Buffer.concat([cipher.update(expectedPlaintext, 'utf8'), cipher.final()])
+    const mac = createHmac('sha256', fixedKey.subarray(32, 64)).update(fixedIv).update(ct).digest()
+    const rebuilt = `2.${Buffer.from(fixedIv).toString('base64')}|${ct.toString('base64')}|${mac.toString('base64')}`
+    expect(rebuilt).toBe(goldenEncString)
+
+    // Verify decryptType2 matches the golden vector.
+    expect(await decryptType2(goldenEncString, fixedKey)).toBe(expectedPlaintext)
+
+    // Verify encryptType2 output decrypts and authenticates cleanly with node:crypto.
+    const produced = await encryptType2(expectedPlaintext, fixedKey)
+    expect(produced.startsWith('2.')).toBe(true)
+    const [ivB64 = '', ctB64 = '', macB64 = ''] = produced.slice(2).split('|')
+    const ivBuf = Buffer.from(ivB64, 'base64')
+    const ctBuf = Buffer.from(ctB64, 'base64')
+    const macBuf = Buffer.from(macB64, 'base64')
+    const expectedMac = createHmac('sha256', fixedKey.subarray(32, 64))
+      .update(ivBuf)
+      .update(ctBuf)
+      .digest()
+    expect(macBuf.equals(expectedMac)).toBe(true)
+    const decipher = createDecipheriv('aes-256-cbc', fixedKey.subarray(0, 32), ivBuf)
+    const decrypted = Buffer.concat([decipher.update(ctBuf), decipher.final()]).toString('utf8')
+    expect(decrypted).toBe(expectedPlaintext)
   })
 })
 
@@ -888,7 +936,10 @@ describe('Doppler sync error handling, concurrency lease and scheduled cron swee
       .where(eq(schema.smDopplerSyncConfigs.uuid, dueCfg.id))
 
     const mock = createDopplerMock({ SCHED_KEY: 'v1' })
-    const ran = await sweepDopplerSyncs({ ...env, DOPPLER_TRANSPORT: mock.transport }, { now })
+    const ran = await sweepDopplerSyncs(
+      { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, DOPPLER_TRANSPORT: mock.transport },
+      { now },
+    )
     expect(ran).toBe(1)
 
     const afterDue = await owner.json(`${basePath}/${dueCfg.id}`)
@@ -915,7 +966,7 @@ describe('Doppler sync error handling, concurrency lease and scheduled cron swee
     mock.setSecrets({ SCHED_KEY: 'upstream-v2' })
     await scheduled(
       { cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} } as ScheduledController,
-      { ...env, DOPPLER_TRANSPORT: mock.transport },
+      { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, DOPPLER_TRANSPORT: mock.transport },
       { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
     )
 
@@ -927,5 +978,807 @@ describe('Doppler sync error handling, concurrency lease and scheduled cron swee
 
     await owner.call(`${basePath}/${dueCfg.id}`, 'DELETE')
     await owner.call(`${basePath}/${disabledCfg.id}`, 'DELETE')
+  })
+})
+
+describe('Doppler sync security hardening regressions (H1, H2, M1-M6, L2, L6)', () => {
+  const basePath = () => `/api/organizations/${orgId}/sm/doppler-syncs`
+  const db = createDb(env.DB)
+
+  const envWithDek = (extra: Record<string, unknown> = {}) =>
+    ({
+      ...env,
+      DATA_ENCRYPTION_KEY: TEST_DEK,
+      DOPPLER_TRANSPORT: dopplerMock.transport,
+      ...extra,
+    }) as typeof env
+
+  const loadConfigRow = async (id: string) => {
+    const [row] = await db
+      .select()
+      .from(schema.smDopplerSyncConfigs)
+      .where(eq(schema.smDopplerSyncConfigs.uuid, id))
+    if (!row) throw new Error(`Missing Doppler sync config ${id}`)
+    return row
+  }
+
+  /** Wraps `env.DB` so `hook` runs immediately before the `nth` call to `DB.batch()`. */
+  const hookBatch = (nth: number, hook: () => Promise<void>) => {
+    let count = 0
+    return new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (++count === nth) await hook()
+            return target.batch(stmts)
+          }
+        }
+        const value = (target as unknown as Record<PropertyKey, unknown>)[prop]
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }
+
+  it('H2: restricts create and credential replacement to confirmed Owners and requires DATA_ENCRYPTION_KEY', async () => {
+    // Plain SM Admin cannot create a Doppler sync config (403).
+    const adminCreate = await smAdmin.call(basePath(), 'POST', {
+      name: 'Admin Blocked',
+      projectId: projectBId,
+      dopplerProject: 'example-h2',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+    expect(adminCreate.status).toBe(403)
+
+    // Confirmed Owner creates the config.
+    const created = await owner.json(basePath(), 'POST', {
+      name: 'Owner Created',
+      projectId: projectBId,
+      dopplerProject: 'example-h2',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+    expect(created.id).toBeTruthy()
+
+    // Plain SM Admin CAN edit non-credential metadata.
+    const adminMetaUpdate = await smAdmin.call(`${basePath()}/${created.id}`, 'PUT', {
+      name: 'Admin Renamed',
+      dopplerProject: 'example-h2',
+      dopplerConfig: 'prd',
+      keyPrefix: 'ADM_',
+    })
+    expect(adminMetaUpdate.status).toBe(200)
+
+    // Plain SM Admin CANNOT replace serviceToken, organizationKey or Doppler target (403).
+    expect(
+      (
+        await smAdmin.call(`${basePath()}/${created.id}`, 'PUT', {
+          name: 'Admin Token Swap',
+          dopplerProject: 'example-h2',
+          dopplerConfig: 'prd',
+          serviceToken: FAKE_TOKEN_2,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await smAdmin.call(`${basePath()}/${created.id}`, 'PUT', {
+          name: 'Admin Key Swap',
+          dopplerProject: 'example-h2',
+          dopplerConfig: 'prd',
+          organizationKey: ORG_KEY.b64,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await smAdmin.call(`${basePath()}/${created.id}`, 'PUT', {
+          name: 'Admin Retarget',
+          dopplerProject: 'example-h2',
+          dopplerConfig: 'stg',
+        })
+      ).status,
+    ).toBe(403)
+
+    // Without DATA_ENCRYPTION_KEY (or < 32 chars): POST and PUT return 503.
+    const noDekHeaders = {
+      Authorization: `Bearer ${owner.token}`,
+      'Content-Type': 'application/json',
+    }
+    expect(
+      (
+        await withEnv(
+          { DOPPLER_TRANSPORT: dopplerMock.transport, DATA_ENCRYPTION_KEY: '' },
+          basePath(),
+          {
+            method: 'POST',
+            headers: noDekHeaders,
+            body: JSON.stringify({
+              name: 'No DEK',
+              projectId: projectBId,
+              dopplerProject: 'example-nodek',
+              dopplerConfig: 'prd',
+              serviceToken: FAKE_TOKEN,
+              organizationKey: ORG_KEY.b64,
+            }),
+          },
+        )
+      ).status,
+    ).toBe(503)
+    expect(
+      (
+        await withEnv(
+          { DOPPLER_TRANSPORT: dopplerMock.transport, DATA_ENCRYPTION_KEY: 'too-short' },
+          `${basePath()}/${created.id}`,
+          {
+            method: 'PUT',
+            headers: noDekHeaders,
+            body: JSON.stringify({
+              name: 'No DEK Update',
+              dopplerProject: 'example-h2',
+              dopplerConfig: 'prd',
+            }),
+          },
+        )
+      ).status,
+    ).toBe(503)
+
+    // Direct seal/open refuse missing DEK and refuse JWT_SECRET-sealed `v1.j.*` blobs.
+    const envNoDek = { ...env, DATA_ENCRYPTION_KEY: undefined } as typeof env
+    await expect(
+      sealDopplerSecrets(envNoDek, created.id, {
+        serviceToken: FAKE_TOKEN,
+        organizationKey: ORG_KEY.b64,
+      }),
+    ).rejects.toBeInstanceOf(MissingDataEncryptionKeyError)
+
+    const jwtSealed = await seal(
+      envNoDek,
+      dopplerSecretsPurpose(created.id),
+      JSON.stringify({ serviceToken: FAKE_TOKEN, organizationKey: ORG_KEY.b64 }),
+    )
+    expect(jwtSealed.startsWith('v1.j.')).toBe(true)
+    await expect(openDopplerSecrets(envWithDek(), created.id, jwtSealed)).rejects.toThrow(
+      /DATA_ENCRYPTION_KEY/,
+    )
+
+    // Running sync without DATA_ENCRYPTION_KEY fails cleanly without touching secrets.
+    const noDekRun = await syncDopplerConfig(envNoDek, await loadConfigRow(created.id), {
+      trigger: 'manual',
+    })
+    expect(noDekRun.status).toBe('failed')
+    expect(noDekRun.error).toContain('DATA_ENCRYPTION_KEY')
+
+    await owner.call(`${basePath()}/${created.id}`, 'DELETE')
+  })
+
+  it('M1: stores per-config keyed HMAC-SHA256 value digests instead of unkeyed SHA-256', async () => {
+    const cfg1 = await owner.json(basePath(), 'POST', {
+      name: 'M1 Pair A',
+      projectId: projectAId,
+      dopplerProject: 'example-m1-a',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+      keyAllowlist: ['M1_FLAG'],
+    })
+    const cfg2 = await owner.json(basePath(), 'POST', {
+      name: 'M1 Pair B',
+      projectId: projectBId,
+      dopplerProject: 'example-m1-b',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+      keyAllowlist: ['M1_FLAG'],
+    })
+
+    dopplerMock.setSecrets({ M1_FLAG: 'true' })
+    expect((await owner.json(`${basePath()}/${cfg1.id}/sync`, 'POST')).status).toBe('succeeded')
+    expect((await owner.json(`${basePath()}/${cfg2.id}/sync`, 'POST')).status).toBe('succeeded')
+
+    const [item1] = await db
+      .select()
+      .from(schema.smDopplerSyncItems)
+      .where(eq(schema.smDopplerSyncItems.syncConfigUuid, cfg1.id))
+    const [item2] = await db
+      .select()
+      .from(schema.smDopplerSyncItems)
+      .where(eq(schema.smDopplerSyncItems.syncConfigUuid, cfg2.id))
+    const unkeyed = await sha256B64u('M1_FLAG\0true')
+
+    expect(item1?.lastDopplerValueHash).toBeTruthy()
+    expect(item2?.lastDopplerValueHash).toBeTruthy()
+    expect(item1?.lastDopplerValueHash).not.toBe(unkeyed)
+    expect(item2?.lastDopplerValueHash).not.toBe(unkeyed)
+    // Different configs produce distinct HMAC digests for the identical key and value.
+    expect(item1?.lastDopplerValueHash).not.toBe(item2?.lastDopplerValueHash)
+
+    const expected1 = await dopplerValueHash(
+      await deriveDopplerValueHashKey(envWithDek(), cfg1.id),
+      'M1_FLAG',
+      'true',
+    )
+    expect(item1?.lastDopplerValueHash).toBe(expected1)
+
+    await owner.call(`${basePath()}/${cfg1.id}`, 'DELETE')
+    await owner.call(`${basePath()}/${cfg2.id}`, 'DELETE')
+  })
+
+  it('M2: rejects wrong organisation key on create, update and before each sync run', async () => {
+    // Create with wrong 64-byte key rejected with 400.
+    const badCreate = await owner.call(basePath(), 'POST', {
+      name: 'Wrong Key Create',
+      projectId: projectBId,
+      dopplerProject: 'example-m2',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: OTHER_KEY.b64,
+    })
+    expect(badCreate.status).toBe(400)
+
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'M2 Valid Key',
+      projectId: projectBId,
+      dopplerProject: 'example-m2',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+
+    // PUT replacing with wrong key rejected with 400.
+    const badUpdate = await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'M2 Valid Key',
+      dopplerProject: 'example-m2',
+      dopplerConfig: 'prd',
+      organizationKey: OTHER_KEY.b64,
+    })
+    expect(badUpdate.status).toBe(400)
+
+    // Corrupt stored org key directly in D1: sync fails before fetching or writing secrets.
+    const wrongSealed = await sealDopplerSecrets(envWithDek(), cfg.id, {
+      serviceToken: FAKE_TOKEN,
+      organizationKey: OTHER_KEY.b64,
+    })
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({ sealedSecrets: wrongSealed })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+
+    dopplerMock.calls.length = 0
+    dopplerMock.setSecrets({ M2_MUST_NOT_WRITE: 'secret' })
+    const failRun = await owner.json(`${basePath()}/${cfg.id}/sync`, 'POST')
+    expect(failRun).toMatchObject({ status: 'failed', createdCount: 0, updatedCount: 0 })
+    expect(failRun.error).toContain('target project')
+    expect(dopplerMock.calls).toHaveLength(0)
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
+
+  it('M5: audits config create, update and delete in organisation events without secret data', async () => {
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'M5 Audited',
+      projectId: projectBId,
+      dopplerProject: 'example-m5',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+    expect(
+      (
+        await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+          name: 'M5 Audited Updated',
+          dopplerProject: 'example-m5',
+          dopplerConfig: 'prd',
+        })
+      ).status,
+    ).toBe(200)
+    expect((await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')).status).toBe(200)
+
+    const orgEventsRes = await owner.call(`/api/organizations/${orgId}/events`)
+    expect(orgEventsRes.status).toBe(200)
+    const orgEventsBody = (await orgEventsRes.json()) as { data: Array<Record<string, unknown>> }
+    const types = orgEventsBody.data.map((e) => e.type)
+    expect(types).toContain(DopplerSyncEventType.ConfigCreated)
+    expect(types).toContain(DopplerSyncEventType.ConfigUpdated)
+    expect(types).toContain(DopplerSyncEventType.ConfigDeleted)
+    expect(JSON.stringify(orgEventsBody)).not.toContain(FAKE_TOKEN)
+    expect(JSON.stringify(orgEventsBody)).not.toContain(ORG_KEY.b64)
+  })
+
+  it('M6: preserves omitted fields on partial PUT and clears nullable fields only on explicit null', async () => {
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'M6 Partial PUT',
+      projectId: projectBId,
+      dopplerProject: 'example-m6',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+      enabled: false,
+      includeDopplerMeta: true,
+      keyPrefix: 'SVC_',
+      keyAllowlist: ['SVC_A', 'SVC_B'],
+      scheduleCron: '*/10 * * * *',
+    })
+
+    // Partial PUT omitting optional fields must preserve all stored values.
+    const partial = await owner.json(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'M6 Renamed Only',
+      dopplerProject: 'example-m6',
+      dopplerConfig: 'prd',
+    })
+    expect(partial).toMatchObject({
+      name: 'M6 Renamed Only',
+      enabled: false,
+      includeDopplerMeta: true,
+      keyPrefix: 'SVC_',
+      keyAllowlist: ['SVC_A', 'SVC_B'],
+      scheduleCron: '*/10 * * * *',
+      nextSyncDate: null,
+    })
+
+    // Explicit null clears nullable fields; explicit enabled: true enables sync.
+    const cleared = await owner.json(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'M6 Cleared',
+      dopplerProject: 'example-m6',
+      dopplerConfig: 'prd',
+      enabled: true,
+      includeDopplerMeta: false,
+      keyPrefix: null,
+      keyAllowlist: null,
+      scheduleCron: null,
+    })
+    expect(cleared).toMatchObject({
+      name: 'M6 Cleared',
+      enabled: true,
+      includeDopplerMeta: false,
+      keyPrefix: null,
+      keyAllowlist: null,
+      scheduleCron: null,
+      nextSyncDate: null,
+    })
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
+
+  it('H1: preserves concurrent local edits, trashes and moves racing between snapshot and batch, and archives live prior value on force', async () => {
+    const raceProject = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await enc('Race Project'),
+    })
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'H1 Race Pair',
+      projectId: raceProject.id,
+      dopplerProject: 'example-h1',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+
+    // Initial sync establishes 4 tracked secrets.
+    dopplerMock.setSecrets({
+      RACE_EDIT: 'v1',
+      RACE_TRASH: 'v1',
+      RACE_MOVE: 'v1',
+      RACE_FORCE: 'v1',
+    })
+    expect((await owner.json(`${basePath()}/${cfg.id}/sync`, 'POST')).status).toBe('succeeded')
+    const items = (await owner.json(`${basePath()}/${cfg.id}/items`)).data as Array<{
+      dopplerKey: string
+      secretId: string
+    }>
+    const idOf = (k: string) => {
+      const found = items.find((i) => i.dopplerKey === k)
+      if (!found) throw new Error(`Missing Doppler sync item ${k}`)
+      return found.secretId
+    }
+
+    // Put RACE_FORCE into conflict beforehand with 'local-before-race'.
+    expect(
+      (
+        await owner.call(`/api/secrets/${idOf('RACE_FORCE')}`, 'PUT', {
+          key: await enc('RACE_FORCE'),
+          value: await enc('local-before-race'),
+          note: await enc(''),
+          projectIds: [raceProject.id],
+        })
+      ).status,
+    ).toBe(200)
+
+    // Doppler updates all 4 keys; right before batch 1 commits, interleave concurrent local edits:
+    // - RACE_EDIT is edited locally to 'local-race-winner'
+    // - RACE_TRASH is soft-deleted locally
+    // - RACE_MOVE is moved to projectBId
+    // - RACE_FORCE (being forced) is edited right before overwrite to 'local-last-second'
+    dopplerMock.setSecrets({
+      RACE_EDIT: 'doppler-v2-must-not-win',
+      RACE_TRASH: 'doppler-v2-must-not-restore',
+      RACE_MOVE: 'doppler-v2-must-not-pull-back',
+      RACE_FORCE: 'doppler-v2-forced',
+    })
+
+    const hookedDb = hookBatch(1, async () => {
+      expect(
+        (
+          await owner.call(`/api/secrets/${idOf('RACE_EDIT')}`, 'PUT', {
+            key: await enc('RACE_EDIT'),
+            value: await enc('local-race-winner'),
+            note: await enc('concurrent local edit'),
+            projectIds: [raceProject.id],
+          })
+        ).status,
+      ).toBe(200)
+      expect((await owner.call('/api/secrets/delete', 'POST', [idOf('RACE_TRASH')])).status).toBe(
+        200,
+      )
+      expect(
+        (
+          await owner.call(`/api/secrets/${idOf('RACE_MOVE')}`, 'PUT', {
+            key: await enc('RACE_MOVE'),
+            value: await enc('v1'),
+            note: await enc('moved concurrently'),
+            projectIds: [projectBId],
+          })
+        ).status,
+      ).toBe(200)
+      expect(
+        (
+          await owner.call(`/api/secrets/${idOf('RACE_FORCE')}`, 'PUT', {
+            key: await enc('RACE_FORCE'),
+            value: await enc('local-last-second'),
+            note: await enc('last second edit'),
+            projectIds: [raceProject.id],
+          })
+        ).status,
+      ).toBe(200)
+    })
+
+    const run = await syncDopplerConfig(envWithDek({ DB: hookedDb }), await loadConfigRow(cfg.id), {
+      trigger: 'manual',
+      triggeredByUserUuid: owner.uuid,
+      forceOverwriteKeys: ['RACE_FORCE'],
+    })
+
+    expect(run).toMatchObject({
+      status: 'succeeded_with_conflicts',
+      updatedCount: 0,
+      overwrittenCount: 1,
+      conflictCount: 3,
+    })
+    const conflictsByKey = new Map(run.conflicts.map((c) => [c.dopplerKey, c]))
+    expect(conflictsByKey.get('RACE_EDIT')?.reason).toBe('locally_edited')
+    expect(conflictsByKey.get('RACE_TRASH')?.reason).toBe('locally_deleted')
+    expect(conflictsByKey.get('RACE_MOVE')?.reason).toBe('locally_moved')
+
+    // 1. Concurrent edit preserved, no Doppler SecretEdited event emitted for RACE_EDIT.
+    const editSecret = await owner.json(`/api/secrets/${idOf('RACE_EDIT')}`)
+    expect(await dec(editSecret.value)).toBe('local-race-winner')
+    const editDopplerEvents = await db
+      .select()
+      .from(schema.events)
+      .where(
+        and(
+          eq(schema.events.secretUuid, idOf('RACE_EDIT')),
+          eq(schema.events.eventType, EventType.SecretEdited),
+          eq(schema.events.systemUser, EventSystemUser.DopplerSync),
+        ),
+      )
+    expect(editDopplerEvents).toHaveLength(0)
+
+    // 2. Concurrent trash preserved.
+    const [trashRow] = await db
+      .select()
+      .from(schema.smSecrets)
+      .where(eq(schema.smSecrets.uuid, idOf('RACE_TRASH')))
+    expect(trashRow?.deletedAt).not.toBeNull()
+    expect(await dec(trashRow?.value ?? '')).toBe('v1')
+
+    // 3. Concurrent move preserved.
+    const moveLinks = await db
+      .select()
+      .from(schema.smSecretsProjects)
+      .where(eq(schema.smSecretsProjects.secretUuid, idOf('RACE_MOVE')))
+    expect(moveLinks.map((l) => l.projectUuid)).toEqual([projectBId])
+
+    // 4. Forced write applied Doppler value AND archived the true live value ('local-last-second').
+    const forcedSecret = await owner.json(`/api/secrets/${idOf('RACE_FORCE')}`)
+    expect(await dec(forcedSecret.value)).toBe('doppler-v2-forced')
+    const forcedVersions = await db
+      .select()
+      .from(schema.smSecretVersions)
+      .where(eq(schema.smSecretVersions.secretUuid, idOf('RACE_FORCE')))
+    const forcedVersionValues = await Promise.all(forcedVersions.map((v) => dec(v.value)))
+    expect(forcedVersionValues).toContain('local-last-second')
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
+
+  it('M3: never regresses secrets_revision_date during sweep and bumps + reports true partial counts on batch failure', async () => {
+    const m3Project = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await enc('M3 Revision Project'),
+    })
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'M3 Sweep Pair',
+      projectId: m3Project.id,
+      dopplerProject: 'example-m3',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+      scheduleCron: '* * * * *',
+      enabled: true,
+    })
+
+    // Seed initial secret and make config due.
+    const mock = createDopplerMock({ M3_KEY: 'v1' })
+    await syncDopplerConfig(
+      envWithDek({ DOPPLER_TRANSPORT: mock.transport }),
+      await loadConfigRow(cfg.id),
+      { trigger: 'manual' },
+    )
+    const otherSecret = await owner.json(`/api/organizations/${orgId}/secrets`, 'POST', {
+      key: await enc('M3_CONCURRENT_OTHER'),
+      value: await enc('b1'),
+      note: await enc(''),
+      projectIds: [m3Project.id],
+    })
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({ nextSyncAt: 1 })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+
+    // During Doppler fetch, advance time, record client sync timestamp, and write another secret.
+    let clientSyncIso = ''
+    mock.setResponse(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+      clientSyncIso = new Date().toISOString()
+      await new Promise((r) => setTimeout(r, 30))
+      await owner.call(`/api/secrets/${otherSecret.id}`, 'PUT', {
+        key: await enc('M3_CONCURRENT_OTHER'),
+        value: await enc('b2'),
+        note: await enc(''),
+        projectIds: [m3Project.id],
+      })
+      return Response.json({ M3_KEY: 'v2-rotated' })
+    })
+
+    const ran = await sweepDopplerSyncs(envWithDek({ DOPPLER_TRANSPORT: mock.transport }))
+    expect(ran).toBe(1)
+    const smSync = await owner.json(
+      `/api/organizations/${orgId}/secrets/sync?lastSyncedDate=${encodeURIComponent(clientSyncIso)}`,
+    )
+    expect(smSync.hasChanges).toBe(true)
+
+    // Partial batch failure with 30 new secrets (splits across 2 D1 batches): batch 1 commits and
+    // bumps secrets_revision_date; batch 2 throws; failed run records true committed createdCount.
+    const partialProject = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await enc('M3 Partial Project'),
+    })
+    const partialCfg = await owner.json(basePath(), 'POST', {
+      name: 'M3 Partial Pair',
+      projectId: partialProject.id,
+      dopplerProject: 'example-m3-partial',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+    const beforeRev =
+      (
+        await db
+          .select({ rev: schema.organizations.secretsRevisionDate })
+          .from(schema.organizations)
+          .where(eq(schema.organizations.uuid, orgId))
+      )[0]?.rev ?? 0
+
+    // Ensure commit timestamp is strictly greater than beforeRev.
+    await new Promise((r) => setTimeout(r, 5))
+    const thirtySecrets = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`P_${i}`, 'v']))
+    dopplerMock.setSecrets(thirtySecrets)
+    const failSecondBatch = hookBatch(2, async () => {
+      throw new Error('simulated transient D1 batch failure')
+    })
+    const failRun = await syncDopplerConfig(
+      envWithDek({ DB: failSecondBatch }),
+      await loadConfigRow(partialCfg.id),
+      { trigger: 'manual' },
+    )
+    const afterRev =
+      (
+        await db
+          .select({ rev: schema.organizations.secretsRevisionDate })
+          .from(schema.organizations)
+          .where(eq(schema.organizations.uuid, orgId))
+      )[0]?.rev ?? 0
+    const writtenLinks = await db
+      .select()
+      .from(schema.smSecretsProjects)
+      .where(eq(schema.smSecretsProjects.projectUuid, partialProject.id))
+
+    expect(failRun.status).toBe('failed')
+    expect(writtenLinks.length).toBeGreaterThan(0)
+    expect(writtenLinks.length).toBeLessThan(30)
+    expect(failRun.createdCount).toBe(writtenLinks.length)
+    expect(afterRev).toBeGreaterThan(beforeRev)
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+    await owner.call(`${basePath()}/${partialCfg.id}`, 'DELETE')
+  })
+
+  it('M4: reloads config after acquiring lease, guards reseal against concurrent rotation, and releases lease by owner token', async () => {
+    const m4Project = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await enc('M4 Lease Project'),
+    })
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'M4 Pair',
+      projectId: m4Project.id,
+      dopplerProject: 'example-m4',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+      scheduleCron: '* * * * *',
+      enabled: true,
+    })
+
+    // 1. Stale row says enabled + due, but live DB was disabled before lease acquisition.
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({ nextSyncAt: Date.now() - 1000 })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+    const staleEnabledRow = await loadConfigRow(cfg.id)
+    await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'M4 Pair',
+      dopplerProject: 'example-m4',
+      dopplerConfig: 'prd',
+      enabled: false,
+    })
+    dopplerMock.calls.length = 0
+    await expect(
+      syncDopplerConfig(envWithDek(), staleEnabledRow, { trigger: 'scheduled' }),
+    ).rejects.toBeInstanceOf(DopplerSyncSkippedError)
+    expect(dopplerMock.calls).toHaveLength(0)
+    expect((await loadConfigRow(cfg.id)).leaseOwner).toBeNull()
+
+    // 2. Stale row had no allowlist, but live DB was updated with allowlist before lease.
+    await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+      name: 'M4 Pair',
+      dopplerProject: 'example-m4',
+      dopplerConfig: 'prd',
+      enabled: true,
+      keyAllowlist: ['ALLOWED_ONLY'],
+    })
+    dopplerMock.setSecrets({ ALLOWED_ONLY: 'yes', BLOCKED_KEY: 'no' })
+    const reloadRun = await syncDopplerConfig(envWithDek(), staleEnabledRow, { trigger: 'manual' })
+    expect(reloadRun).toMatchObject({ status: 'succeeded', createdCount: 1 })
+
+    // 3. Concurrent credential rotation and schedule edit during Doppler fetch are preserved.
+    const rotatedMock = createDopplerMock()
+    rotatedMock.setResponse(async () => {
+      // Owner rotates token to FAKE_TOKEN_2 and disables scheduled sync while the run is in flight.
+      const rot = await owner.call(`${basePath()}/${cfg.id}`, 'PUT', {
+        name: 'M4 Pair',
+        dopplerProject: 'example-m4',
+        dopplerConfig: 'prd',
+        serviceToken: FAKE_TOKEN_2,
+        enabled: false,
+      })
+      expect(rot.status).toBe(200)
+      return Response.json({ ALLOWED_ONLY: 'yes' })
+    })
+    const rotatedEnv = envWithDek({ DOPPLER_TRANSPORT: rotatedMock.transport })
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({ nextSyncAt: Date.now() - 1000 })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+    await syncDopplerConfig(rotatedEnv, await loadConfigRow(cfg.id), { trigger: 'scheduled' })
+    const afterRotateRow = await loadConfigRow(cfg.id)
+    const afterReseal = await openDopplerSecrets(rotatedEnv, cfg.id, afterRotateRow.sealedSecrets)
+    expect(afterReseal.serviceToken).toBe(FAKE_TOKEN_2)
+    // Concurrent disable during scheduled run must keep nextSyncAt null (not overwrite it).
+    expect(afterRotateRow.enabled).toBe(false)
+    expect(afterRotateRow.nextSyncAt).toBeNull()
+
+    // 4. Stale worker must NOT clear a lease that another owner took over.
+    const stolenLeaseUntil = Date.now() + 300_000
+    const hijackMock = createDopplerMock()
+    hijackMock.setResponse(async () => {
+      await db
+        .update(schema.smDopplerSyncConfigs)
+        .set({ leaseOwner: 'other-worker-token', leaseUntil: stolenLeaseUntil })
+        .where(eq(schema.smDopplerSyncConfigs.uuid, cfg.id))
+      return Response.json({ ALLOWED_ONLY: 'yes' })
+    })
+    await expect(
+      syncDopplerConfig(
+        envWithDek({ DOPPLER_TRANSPORT: hijackMock.transport }),
+        await loadConfigRow(cfg.id),
+        { trigger: 'manual' },
+      ),
+    ).rejects.toThrow(/lease expired/)
+    const afterHijack = await loadConfigRow(cfg.id)
+    expect(afterHijack.leaseOwner).toBe('other-worker-token')
+    expect(afterHijack.leaseUntil).toBe(stolenLeaseUntil)
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
+
+  it('L2: enforces fetch timeout through full body read and caps oversized Doppler responses', async () => {
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'L2 Limits Pair',
+      projectId: projectBId,
+      dopplerProject: 'example-l2',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+
+    // 1. Streaming body that stalls past timeout fails cleanly with timeout error.
+    const slowMock = createDopplerMock()
+    slowMock.setResponse(
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"SLOW":'))
+              // Never close; reader must abort when timeout fires.
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
+    const timeoutRun = await syncDopplerConfig(
+      envWithDek({ DOPPLER_TRANSPORT: slowMock.transport }),
+      await loadConfigRow(cfg.id),
+      { trigger: 'manual', timeoutMs: 80 },
+    )
+    expect(timeoutRun.status).toBe('failed')
+    expect(timeoutRun.error).toContain('10 seconds')
+
+    // 2. Oversized chunked response without Content-Length fails cleanly with size cap error.
+    const bigMock = createDopplerMock()
+    bigMock.setResponse(
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify({ BIG: 'x'.repeat(256) })))
+              controller.close()
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
+    const bigRun = await syncDopplerConfig(
+      envWithDek({ DOPPLER_TRANSPORT: bigMock.transport }),
+      await loadConfigRow(cfg.id),
+      { trigger: 'manual', maxResponseBytes: 128 },
+    )
+    expect(bigRun.status).toBe('failed')
+    expect(bigRun.error).toContain('maximum allowed size')
+
+    await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')
+  })
+
+  it('L6: handles config deletion during an active run gracefully without a 500 FK error', async () => {
+    const cfg = await owner.json(basePath(), 'POST', {
+      name: 'L6 Deleted Mid-Run',
+      projectId: projectBId,
+      dopplerProject: 'example-l6',
+      dopplerConfig: 'prd',
+      serviceToken: FAKE_TOKEN,
+      organizationKey: ORG_KEY.b64,
+    })
+
+    dopplerMock.setResponse(async () => {
+      expect((await owner.call(`${basePath()}/${cfg.id}`, 'DELETE')).status).toBe(200)
+      return Response.json({ ORPHAN_KEY: 'must-not-write' })
+    })
+
+    const res = await owner.call(`${basePath()}/${cfg.id}/sync`, 'POST')
+    expect(res.status).toBe(404)
+
+    const runs = await db
+      .select()
+      .from(schema.smDopplerSyncRuns)
+      .where(eq(schema.smDopplerSyncRuns.syncConfigUuid, cfg.id))
+    expect(runs).toHaveLength(0)
   })
 })

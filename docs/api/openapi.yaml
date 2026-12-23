@@ -12011,6 +12011,7 @@ paths:
       - x-cloudwarden
       operationId: createDopplerSync
       summary: Create a Doppler Secrets Manager sync configuration
+      description: Confirmed Organisation Owners with Secrets Manager access only. Requires DATA_ENCRYPTION_KEY to be configured on the server.
       parameters:
       - name: orgId
         in: path
@@ -12041,6 +12042,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: Conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '503':
+          description: Service unavailable (DATA_ENCRYPTION_KEY is not configured).
           content:
             application/json:
               schema:
@@ -12086,6 +12093,7 @@ paths:
       - x-cloudwarden
       operationId: updateDopplerSync
       summary: Update a Doppler Secrets Manager sync configuration
+      description: Preserves stored values for omitted optional fields and clears nullable fields only when explicitly set to null. Replacing credentials or retargeting Doppler requires a confirmed Organisation Owner.
       parameters:
       - name: orgId
         in: path
@@ -12122,6 +12130,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: Conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseModel'
+        '503':
+          description: Service unavailable (DATA_ENCRYPTION_KEY is not configured).
           content:
             application/json:
               schema:
@@ -30730,10 +30744,10 @@ components:
           type: string
         serviceToken:
           type: string
-          description: Read-only Doppler service token (dp.st.*) stored encrypted at rest.
+          description: Doppler service token in dp.st.* format (operators should issue a read-only token scoped to one config), stored sealed under DATA_ENCRYPTION_KEY.
         organizationKey:
           type: string
-          description: Base64-encoded 64-byte organisation symmetric key stored encrypted at rest for Type 2 EncString encryption.
+          description: Base64-encoded 64-byte organisation symmetric key verified against the target project and stored sealed under DATA_ENCRYPTION_KEY.
         keyAllowlist:
           type:
           - array
@@ -30765,6 +30779,7 @@ components:
       - organizationKey
     DopplerSyncConfigUpdateRequest:
       type: object
+      description: Omitted optional fields keep their stored values. Pass explicit null to clear nullable fields (keyAllowlist, keyPrefix, scheduleCron).
       properties:
         name:
           type: string

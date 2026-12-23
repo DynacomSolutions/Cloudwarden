@@ -1,6 +1,8 @@
 // Doppler inbound sync tables for Secrets Manager (mo-fd4hu9).
 // Service tokens and organisation encryption keys are sealed with `src/orgs/sealed.ts`
-// (AES-256-GCM under DATA_ENCRYPTION_KEY); plaintext secrets are never stored in D1.
+// (AES-256-GCM under DATA_ENCRYPTION_KEY, never falling back to JWT_SECRET).
+// Plaintext secret values are never stored in D1; secret key names (`doppler_key` and conflict/
+// removal reports) are stored in plaintext so operators can inspect sync status and conflicts.
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 import { organizations, smProjects, smSecrets } from '../db/schema'
 
@@ -41,6 +43,8 @@ export const smDopplerSyncConfigs = sqliteTable(
     nextSyncAt: integer('next_sync_at'),
     /** Active run lease (epoch ms); prevents overlapping sync runs for the same pair. */
     leaseUntil: integer('lease_until').notNull().default(0),
+    /** Random token identifying the worker holding the active lease, or null when idle. */
+    leaseOwner: text('lease_owner'),
     lastSyncAt: integer('last_sync_at'),
     /** 'never' | 'succeeded' | 'succeeded_with_conflicts' | 'failed' */
     lastSyncStatus: text('last_sync_status').notNull().default('never'),
@@ -65,8 +69,9 @@ export const smDopplerSyncConfigs = sqliteTable(
 
 /**
  * Per-key sync state for one Doppler sync config.
- * Tracks hashes of the last synced Doppler value and Cloudwarden ciphertext plus the synced
- * revision timestamp, so local edits in Cloudwarden are always detected and never silently overwritten.
+ * Tracks keyed HMAC-SHA256 digests of the last synced Doppler value and hashes of the Cloudwarden
+ * ciphertext plus the synced revision timestamp, so local edits in Cloudwarden are always detected
+ * and never silently overwritten. Secret key names (`dopplerKey`) are stored in plaintext.
  */
 export const smDopplerSyncItems = sqliteTable(
   'sm_doppler_sync_items',
@@ -80,7 +85,7 @@ export const smDopplerSyncItems = sqliteTable(
       .references(() => organizations.uuid, { onDelete: 'cascade' }),
     secretUuid: text('secret_uuid').references(() => smSecrets.uuid, { onDelete: 'set null' }),
     dopplerKey: text('doppler_key').notNull(),
-    /** SHA-256 (base64url) of `<dopplerKey>\0<plaintextValue>` from the last applied Doppler sync. */
+    /** HMAC-SHA256 (base64url, keyed from DATA_ENCRYPTION_KEY + config uuid) of `<dopplerKey>\0<plaintextValue>`. */
     lastDopplerValueHash: text('last_doppler_value_hash').notNull(),
     /** SHA-256 (base64url) of `<encKey>\0<encValue>\0<encNote>` last written by Doppler sync. */
     lastSyncedCiphertextHash: text('last_synced_ciphertext_hash').notNull(),
@@ -91,7 +96,7 @@ export const smDopplerSyncItems = sqliteTable(
     /** 'locally_edited' | 'locally_deleted' | 'locally_moved' | 'existing_local_secret' | null */
     conflictReason: text('conflict_reason'),
     conflictDetectedAt: integer('conflict_detected_at'),
-    /** SHA-256 of the upstream Doppler value skipped due to conflict, or null. */
+    /** Keyed HMAC-SHA256 of the upstream Doppler value skipped due to conflict, or null. */
     pendingDopplerValueHash: text('pending_doppler_value_hash'),
     lastSyncedAt: integer('last_synced_at').notNull(),
     createdAt: createdAt(),

@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "aa26c77a-a15f-4cba-8324-a5a555693390",
+  "id": "b1a12a68-c565-4286-9257-74fbaec1cc94",
   "prevId": "bc4794d3-cc59-484d-9c14-044fb8a93c35",
   "tables": {
     "admin_rate_limits": {
@@ -8001,6 +8001,13 @@
           "notNull": true,
           "autoincrement": false,
           "default": 0
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
         },
         "last_sync_at": {
           "name": "last_sync_at",

@@ -1,21 +1,26 @@
 // Doppler inbound sync API for Secrets Manager (mo-fd4hu9).
-// Owners and admins with Secrets Manager access manage one-way Doppler (project, config) ->
-// Secrets Manager project pairs, trigger syncs and inspect conflict/divergence reports.
+// Confirmed organisation owners with Secrets Manager access configure sync pairs and credentials;
+// owners and admins with Secrets Manager access inspect status, edit non-credential settings,
+// trigger syncs and review conflict/divergence reports.
 import { and, eq } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { createDb, type Db, schema } from '../db'
-import type { Env } from '../env'
+import { createDb, type Db, runBatch, schema } from '../db'
+import type { Bindings, Env } from '../env'
 import { ApiError } from '../errors'
 import { isStandInUser } from '../federation/standin'
 import { isAdminRole, requireMember } from '../orgs/access'
+import { DopplerSyncEventType, Role } from '../orgs/constants'
+import { eventStatement } from '../orgs/events'
+import { assertDataEncryptionKey, MissingDataEncryptionKeyError } from '../orgs/sealed'
 import { authOnce } from '../orgs/util'
 import { overLimit, tooManyRequests } from '../ratelimit'
 import { isUuid } from '../sm/auth'
 import { list } from '../sm/data'
 import {
   configJson,
+  DopplerConfigDeletedError,
   DopplerSyncBusyError,
   dopplerServiceTokenSchema,
   dopplerSlugSchema,
@@ -27,7 +32,9 @@ import {
   scheduleCronSchema,
   sealDopplerSecrets,
   syncDopplerConfig,
+  verifyOrgKeyForProject,
 } from '../sm/doppler'
+import { parseOrgKey } from '../sm/encstring'
 import { parseBody } from '../validation'
 
 export const smDopplerSync = new Hono<Env>()
@@ -44,7 +51,7 @@ const uuidParam = (c: Ctx, name: string) => {
   return v.toLowerCase()
 }
 
-/** Owners and admins with Secrets Manager access; outsiders get 404, others get 403. */
+/** Confirmed owners and admins with Secrets Manager access; outsiders get 404, others get 403. */
 async function requireSmAdmin(c: Ctx) {
   if (isStandInUser(c.var.user)) {
     throw new ApiError(403, 'You do not have permission to do this.')
@@ -61,18 +68,57 @@ async function requireSmAdmin(c: Ctx) {
   return { orgUuid, member }
 }
 
-async function assertProjectInOrg(db: Db, orgUuid: string, projectId: string): Promise<string> {
+/** Confirmed organisation owners with Secrets Manager access (required for credential setup). */
+async function requireSmOwner(c: Ctx) {
+  const ctx = await requireSmAdmin(c)
+  if (ctx.member.atype !== Role.Owner) {
+    throw new ApiError(
+      403,
+      'Only organisation owners with Secrets Manager access can configure Doppler sync credentials.',
+    )
+  }
+  return ctx
+}
+
+function requireDek(env: Bindings) {
+  try {
+    assertDataEncryptionKey(env)
+  } catch (err) {
+    if (err instanceof MissingDataEncryptionKeyError) {
+      throw new ApiError(
+        503,
+        'Doppler sync requires DATA_ENCRYPTION_KEY (at least 32 characters) to be configured.',
+      )
+    }
+    throw err
+  }
+}
+
+async function assertProjectInOrg(
+  db: Db,
+  orgUuid: string,
+  projectId: string,
+): Promise<{ uuid: string; name: string }> {
   if (!isUuid(projectId)) {
     throw new ApiError(400, 'The request is invalid.', { projectId: ['Invalid project id.'] })
   }
   const uuid = projectId.toLowerCase()
   const [project] = await db
-    .select({ uuid: schema.smProjects.uuid })
+    .select({ uuid: schema.smProjects.uuid, name: schema.smProjects.name })
     .from(schema.smProjects)
     .where(and(eq(schema.smProjects.uuid, uuid), eq(schema.smProjects.organizationUuid, orgUuid)))
     .limit(1)
   if (!project) throw new ApiError(404, 'Project not found.')
-  return uuid
+  return project
+}
+
+async function assertValidOrgKeyForProject(projectNameEnc: string, orgKeyB64: string) {
+  const orgKey = parseOrgKey(orgKeyB64)
+  if (!orgKey || !(await verifyOrgKeyForProject(projectNameEnc, orgKey))) {
+    throw new ApiError(400, 'The request is invalid.', {
+      organizationKey: ['Organisation key does not match the target project.'],
+    })
+  }
 }
 
 async function loadConfig(db: Db, orgUuid: string, id: string) {
@@ -93,6 +139,13 @@ async function loadConfig(db: Db, orgUuid: string, id: string) {
 const optionalTrimmed = (schema_: z.ZodType<string>) =>
   z.preprocess((v) => (v === '' || v === null || v === undefined ? null : v), schema_.nullable())
 
+/** Preserves `undefined` for omitted fields on PUT, while mapping explicit `null` or `""` to `null`. */
+const nullableTrimmed = (schema_: z.ZodType<string>) =>
+  z.preprocess(
+    (v) => (v === undefined ? undefined : v === '' || v === null ? null : v),
+    schema_.nullable().optional(),
+  )
+
 const createSchema = z.object({
   name: z.string().trim().min(1).max(100),
   projectId: z.string().trim().min(1),
@@ -112,13 +165,13 @@ const updateSchema = z.object({
   projectId: z.string().trim().min(1).optional(),
   dopplerProject: dopplerSlugSchema,
   dopplerConfig: dopplerSlugSchema,
-  serviceToken: optionalTrimmed(dopplerServiceTokenSchema).optional(),
-  organizationKey: optionalTrimmed(organizationKeySchema).optional(),
-  keyAllowlist: z.array(z.string().trim().min(1).max(256)).max(500).nullish(),
-  keyPrefix: optionalTrimmed(z.string().trim().min(1).max(128)).optional(),
-  includeDopplerMeta: z.boolean().nullish(),
-  enabled: z.boolean().nullish(),
-  scheduleCron: optionalTrimmed(scheduleCronSchema).optional(),
+  serviceToken: nullableTrimmed(dopplerServiceTokenSchema),
+  organizationKey: nullableTrimmed(organizationKeySchema),
+  keyAllowlist: z.array(z.string().trim().min(1).max(256)).max(500).nullable().optional(),
+  keyPrefix: nullableTrimmed(z.string().trim().min(1).max(128)),
+  includeDopplerMeta: z.boolean().nullable().optional(),
+  enabled: z.boolean().nullable().optional(),
+  scheduleCron: nullableTrimmed(scheduleCronSchema),
 })
 
 const triggerSchema = z.object({
@@ -152,10 +205,12 @@ smDopplerSync.get(BASE, async (c) => {
 })
 
 smDopplerSync.post(BASE, async (c) => {
-  const { orgUuid } = await requireSmAdmin(c)
+  const { orgUuid, member } = await requireSmOwner(c)
+  requireDek(c.env)
   const body = await parseBody(c, createSchema)
   const db = createDb(c.env.DB)
-  const projectUuid = await assertProjectInOrg(db, orgUuid, body.projectId)
+  const project = await assertProjectInOrg(db, orgUuid, body.projectId)
+  await assertValidOrgKeyForProject(project.name, body.organizationKey)
 
   const uuid = crypto.randomUUID()
   const now = Date.now()
@@ -168,23 +223,32 @@ smDopplerSync.post(BASE, async (c) => {
   })
 
   try {
-    await db.insert(schema.smDopplerSyncConfigs).values({
-      uuid,
-      organizationUuid: orgUuid,
-      projectUuid,
-      name: body.name,
-      dopplerProject: body.dopplerProject,
-      dopplerConfig: body.dopplerConfig,
-      sealedSecrets,
-      keyAllowlist: normalizeAllowlist(body.keyAllowlist),
-      keyPrefix: body.keyPrefix ?? null,
-      includeDopplerMeta: body.includeDopplerMeta === true,
-      enabled,
-      scheduleCron,
-      nextSyncAt,
-      createdAt: now,
-      updatedAt: now,
-    })
+    await runBatch(db, [
+      db.insert(schema.smDopplerSyncConfigs).values({
+        uuid,
+        organizationUuid: orgUuid,
+        projectUuid: project.uuid,
+        name: body.name,
+        dopplerProject: body.dopplerProject,
+        dopplerConfig: body.dopplerConfig,
+        sealedSecrets,
+        keyAllowlist: normalizeAllowlist(body.keyAllowlist),
+        keyPrefix: body.keyPrefix ?? null,
+        includeDopplerMeta: body.includeDopplerMeta === true,
+        enabled,
+        scheduleCron,
+        nextSyncAt,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      eventStatement(db, c, {
+        type: DopplerSyncEventType.ConfigCreated,
+        organizationUuid: orgUuid,
+        projectUuid: project.uuid,
+        organizationUserUuid: member.uuid,
+        date: now,
+      }),
+    ])
   } catch (err) {
     if (isUniqueConflict(err)) {
       throw new ApiError(
@@ -205,15 +269,25 @@ smDopplerSync.get(`${BASE}/:id`, async (c) => {
 })
 
 smDopplerSync.put(`${BASE}/:id`, async (c) => {
-  const { orgUuid } = await requireSmAdmin(c)
+  const { orgUuid, member } = await requireSmAdmin(c)
+  requireDek(c.env)
   const body = await parseBody(c, updateSchema)
   const db = createDb(c.env.DB)
   const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
 
-  const targetProjectUuid = body.projectId
-    ? await assertProjectInOrg(db, orgUuid, body.projectId)
-    : row.projectUuid
-  if (targetProjectUuid !== row.projectUuid) {
+  const targetProject = await assertProjectInOrg(db, orgUuid, body.projectId ?? row.projectUuid)
+  const retargeted =
+    body.dopplerProject !== row.dopplerProject || body.dopplerConfig !== row.dopplerConfig
+  const credentialsReplaced = body.serviceToken != null || body.organizationKey != null
+
+  if ((credentialsReplaced || retargeted) && member.atype !== Role.Owner) {
+    throw new ApiError(
+      403,
+      'Only organisation owners with Secrets Manager access can change Doppler sync credentials or target.',
+    )
+  }
+
+  if (targetProject.uuid !== row.projectUuid) {
     const [tracked] = await db
       .select({ uuid: schema.smDopplerSyncItems.uuid })
       .from(schema.smDopplerSyncItems)
@@ -224,8 +298,6 @@ smDopplerSync.put(`${BASE}/:id`, async (c) => {
     }
   }
 
-  const retargeted =
-    body.dopplerProject !== row.dopplerProject || body.dopplerConfig !== row.dopplerConfig
   if (retargeted && !body.serviceToken) {
     throw new ApiError(400, 'The request is invalid.', {
       serviceToken: [
@@ -239,31 +311,62 @@ smDopplerSync.put(`${BASE}/:id`, async (c) => {
     serviceToken: body.serviceToken ?? stored.serviceToken,
     organizationKey: body.organizationKey ?? stored.organizationKey,
   }
+  await assertValidOrgKeyForProject(targetProject.name, nextSecrets.organizationKey)
+
   const now = Date.now()
-  const enabled = body.enabled !== false
-  const scheduleCron = body.scheduleCron ?? null
-  const nextSyncAt = nextScheduledSync(enabled, scheduleCron, now)
+  const enabled = body.enabled ?? row.enabled
+  const scheduleCron = body.scheduleCron === undefined ? row.scheduleCron : body.scheduleCron
+  const keyAllowlist =
+    body.keyAllowlist === undefined ? row.keyAllowlist : normalizeAllowlist(body.keyAllowlist)
+  const keyPrefix = body.keyPrefix === undefined ? row.keyPrefix : body.keyPrefix
+  const includeDopplerMeta = body.includeDopplerMeta ?? row.includeDopplerMeta
+
+  const scheduleChanged =
+    enabled !== row.enabled ||
+    scheduleCron !== row.scheduleCron ||
+    retargeted ||
+    credentialsReplaced
+  const nextSyncAt =
+    !enabled || !scheduleCron
+      ? null
+      : scheduleChanged || row.nextSyncAt === null
+        ? nextScheduledSync(enabled, scheduleCron, now)
+        : row.nextSyncAt
+
+  const sealedSecrets =
+    credentialsReplaced || stored.stale
+      ? await sealDopplerSecrets(c.env, row.uuid, nextSecrets)
+      : row.sealedSecrets
 
   try {
-    await db
-      .update(schema.smDopplerSyncConfigs)
-      .set({
-        projectUuid: targetProjectUuid,
-        name: body.name,
-        dopplerProject: body.dopplerProject,
-        dopplerConfig: body.dopplerConfig,
-        sealedSecrets: await sealDopplerSecrets(c.env, row.uuid, nextSecrets),
-        keyAllowlist: normalizeAllowlist(body.keyAllowlist),
-        keyPrefix: body.keyPrefix ?? null,
-        includeDopplerMeta: body.includeDopplerMeta === true,
-        enabled,
-        scheduleCron,
-        nextSyncAt,
-        failureCount: 0,
-        lastSyncError: null,
-        updatedAt: now,
-      })
-      .where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid))
+    await runBatch(db, [
+      db
+        .update(schema.smDopplerSyncConfigs)
+        .set({
+          projectUuid: targetProject.uuid,
+          name: body.name,
+          dopplerProject: body.dopplerProject,
+          dopplerConfig: body.dopplerConfig,
+          sealedSecrets,
+          keyAllowlist,
+          keyPrefix,
+          includeDopplerMeta,
+          enabled,
+          scheduleCron,
+          nextSyncAt,
+          failureCount: 0,
+          lastSyncError: null,
+          updatedAt: now,
+        })
+        .where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid)),
+      eventStatement(db, c, {
+        type: DopplerSyncEventType.ConfigUpdated,
+        organizationUuid: orgUuid,
+        projectUuid: targetProject.uuid,
+        organizationUserUuid: member.uuid,
+        date: now,
+      }),
+    ])
   } catch (err) {
     if (isUniqueConflict(err)) {
       throw new ApiError(
@@ -277,10 +380,20 @@ smDopplerSync.put(`${BASE}/:id`, async (c) => {
 })
 
 smDopplerSync.delete(`${BASE}/:id`, async (c) => {
-  const { orgUuid } = await requireSmAdmin(c)
+  const { orgUuid, member } = await requireSmAdmin(c)
   const db = createDb(c.env.DB)
   const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
-  await db.delete(schema.smDopplerSyncConfigs).where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid))
+  const now = Date.now()
+  await runBatch(db, [
+    db.delete(schema.smDopplerSyncConfigs).where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid)),
+    eventStatement(db, c, {
+      type: DopplerSyncEventType.ConfigDeleted,
+      organizationUuid: orgUuid,
+      projectUuid: row.projectUuid,
+      organizationUserUuid: member.uuid,
+      date: now,
+    }),
+  ])
   return c.body(null, 200)
 })
 
@@ -325,6 +438,9 @@ smDopplerSync.post(`${BASE}/:id/sync`, async (c) => {
     return c.json(result)
   } catch (err) {
     if (err instanceof DopplerSyncBusyError) throw new ApiError(409, err.message)
+    if (err instanceof DopplerConfigDeletedError) {
+      throw new ApiError(404, 'Doppler sync configuration not found.')
+    }
     throw err
   }
 })

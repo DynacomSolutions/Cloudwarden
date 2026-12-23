@@ -13,6 +13,7 @@ CREATE TABLE `sm_doppler_sync_configs` (
 	`schedule_cron` text,
 	`next_sync_at` integer,
 	`lease_until` integer DEFAULT 0 NOT NULL,
+	`lease_owner` text,
 	`last_sync_at` integer,
 	`last_sync_status` text DEFAULT 'never' NOT NULL,
 	`last_sync_error` text,

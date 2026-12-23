@@ -12,7 +12,7 @@ import { z } from 'zod'
 import { isAdminEmail } from '../admin/security'
 import { isEmailTakenError, sendEmailChangeNotices } from '../auth/email-change'
 import { stampRotationStatements } from '../auth/session'
-import { createDb, type Db, schema } from '../db'
+import { changes, createDb, type Db, schema } from '../db'
 import { later } from '../email/send'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
@@ -31,7 +31,7 @@ import {
 } from '../orgs/constants'
 import { importDirectory, importSchema } from '../orgs/directory-import'
 import { orgClaimsEmail } from '../orgs/domains'
-import { eventStatement, listEvents, publicEventRange } from '../orgs/events'
+import { eventStatement, eventStatementIf, listEvents, publicEventRange } from '../orgs/events'
 import {
   accessOf,
   assertCanAssign,
@@ -536,23 +536,31 @@ function registerMembers(r: Hono<Env>, p: string) {
     const target = await getTarget(db, orgUuid, c.req.param('id'))
     const actor = systemActor(orgUuid)
     const nextStatus = await prepareRestoreMember(db, actor, target, grantorOf(actor))
-    await batch(db, [
+    const guard = and(
+      eq(schema.usersOrganizations.uuid, target.uuid),
+      eq(schema.usersOrganizations.organizationUuid, orgUuid),
+      eq(schema.usersOrganizations.status, Status.Revoked),
+    ) as SQL
+    const results = await batch(db, [
+      eventStatementIf(
+        db,
+        c,
+        {
+          type: EventType.OrganizationUserRestored,
+          organizationUuid: orgUuid,
+          organizationUserUuid: target.uuid,
+          userUuid: target.userUuid,
+          systemUser: EventSystemUser.PublicApi,
+        },
+        guard,
+      ),
       db
         .update(schema.usersOrganizations)
         .set({ status: nextStatus, updatedAt: Date.now() })
-        .where(
-          and(
-            eq(schema.usersOrganizations.uuid, target.uuid),
-            eq(schema.usersOrganizations.status, Status.Revoked),
-          ),
-        ),
-      ev(db, c, {
-        type: EventType.OrganizationUserRestored,
-        organizationUserUuid: target.uuid,
-        userUuid: target.userUuid,
-      }),
+        .where(guard),
       bumpOrgRevision(db, orgUuid, Date.now()),
     ])
+    if (changes(results[1]) === 0) throw new ApiError(400, 'User is not revoked.')
     return c.body(null, 200)
   })
 }

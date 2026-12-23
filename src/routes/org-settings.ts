@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm'
+import { and, eq, isNull, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -10,7 +10,6 @@ import {
   bumpOrgRevision,
   can,
   collectionAccess,
-  getMember,
   isAdminRole,
   leaseRestricted,
   loadUserAccess,
@@ -519,7 +518,16 @@ async function checkJoin(
       `You're not allowed to join the ${org.name} vault with your email domain.`,
     )
   }
-  const existing = await getMember(db, user.uuid, org.uuid)
+  const [existing] = await db
+    .select()
+    .from(schema.usersOrganizations)
+    .where(
+      and(
+        eq(schema.usersOrganizations.organizationUuid, org.uuid),
+        sql`(${schema.usersOrganizations.userUuid} = ${user.uuid} or (${schema.usersOrganizations.userUuid} is null and lower(${schema.usersOrganizations.email}) = ${user.email.toLowerCase()}))`,
+      ),
+    )
+    .limit(1)
   if (existing?.status === Status.Revoked) {
     throw new ApiError(400, `Your access to the ${org.name} vault has been revoked.`)
   }

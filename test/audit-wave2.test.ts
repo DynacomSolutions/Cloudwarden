@@ -2,6 +2,7 @@ import { env } from 'cloudflare:workers'
 import { and, eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { createDb, schema } from '../src/db'
+import { acceptFederatedInvite } from '../src/federation/hosting'
 import { STAND_IN_HASH_PREFIX } from '../src/federation/standin'
 import { EventType, PolicyType, Role, Status } from '../src/orgs/constants'
 import { bearer, orgApiKey, orgToken, raw } from './org-api-helpers'
@@ -811,6 +812,558 @@ describe('Audit Wave 2 regressions', () => {
           ),
         )
       expect(events).toHaveLength(0)
+    })
+  })
+
+  describe('Security review regressions (PR #153)', () => {
+    function withBatchRace(realDb: D1Database, beforeBatch: () => Promise<void>) {
+      let ran = false
+      return new Proxy(realDb, {
+        get(target, prop, receiver) {
+          if (prop === 'batch') {
+            return async (stmts: D1PreparedStatement[]) => {
+              if (!ran) {
+                ran = true
+                await beforeBatch()
+              }
+              return target.batch(stmts)
+            }
+          }
+          const value = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    }
+
+    it('blocks revoked and pending invitees (userUuid null) from joining via invite link', async () => {
+      const mb = mailbox()
+      const owner = await actor(`${uid('sr1-o')}@example.com`, mb)
+      const revokedInvitee = await actor(`${uid('sr1-rev')}@example.com`, mb)
+      const pendingInvitee = await actor(`${uid('sr1-pen')}@example.com`, mb)
+      const org = await createOrg(owner, 'InviteLinkGuard')
+
+      const link = await owner.json(`/api/organizations/${org.id}/invite-link`, 'POST', {
+        allowedDomains: ['example.com'],
+        invite: 'opaque',
+        supportsConfirmation: false,
+      })
+      const code = link.code as string
+
+      // Invite and revoke via Public API while still Invited (userUuid stays null).
+      const revInv = await inviteMember(owner, org.id, revokedInvitee.email, mb)
+      const pub = await setupPublicApi(owner, org.id)
+      expect((await pub(`/members/${revInv.id}/revoke`, 'POST')).status).toBe(200)
+
+      // Invite pendingInvitee and leave as Invited (userUuid is null).
+      const penInv = await inviteMember(owner, org.id, pendingInvitee.email, mb)
+
+      const revJoin = await revokedInvitee.call(
+        '/api/organizations/users/invite-link/accept',
+        'POST',
+        { organizationId: org.id, code },
+      )
+      expect(revJoin.status).toBe(400)
+      expect(JSON.stringify(await revJoin.json())).toContain('revoked')
+
+      const penJoin = await pendingInvitee.call(
+        '/api/organizations/users/invite-link/accept',
+        'POST',
+        { organizationId: org.id, code },
+      )
+      expect(penJoin.status).toBe(400)
+
+      // Verify neither created a duplicate membership row.
+      const db = createDb(env.DB)
+      const revRows = await db
+        .select()
+        .from(schema.usersOrganizations)
+        .where(
+          and(
+            eq(schema.usersOrganizations.organizationUuid, org.id),
+            eq(schema.usersOrganizations.email, revokedInvitee.email),
+          ),
+        )
+      expect(revRows).toHaveLength(1)
+      expect(revRows[0]?.uuid).toBe(revInv.id)
+      expect(revRows[0]?.status).toBe(Status.Revoked)
+
+      const penRows = await db
+        .select()
+        .from(schema.usersOrganizations)
+        .where(
+          and(
+            eq(schema.usersOrganizations.organizationUuid, org.id),
+            eq(schema.usersOrganizations.email, pendingInvitee.email),
+          ),
+        )
+      expect(penRows).toHaveLength(1)
+      expect(penRows[0]?.uuid).toBe(penInv.id)
+      expect(penRows[0]?.status).toBe(Status.Invited)
+    })
+
+    it('guards concurrent revoke, revoke-self, leave, and demotion of the last confirmed owner', async () => {
+      const mb = mailbox()
+      const { default: app } = await import('../src/index')
+      const realDb = env.DB
+      const db = createDb(realDb)
+
+      // 1. Concurrent revoke: ownerA revokes ownerB while ownerA is revoked mid-flight.
+      {
+        const ownerA = await actor(`${uid('sr2-ra')}@example.com`, mb)
+        const ownerB = await actor(`${uid('sr2-rb')}@example.com`, mb)
+        const org = await createOrg(ownerA, 'RaceRevoke')
+        const ownerBId = await addMember(ownerA, org.id, ownerB, { type: Role.Owner }, mb)
+
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare(
+              'UPDATE users_organizations SET status = ?1 WHERE organization_uuid = ?2 AND user_uuid = ?3',
+            )
+            .bind(Status.Revoked, org.id, ownerA.uuid)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/api/organizations/${org.id}/users/${ownerBId}/revoke`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${ownerA.token}` },
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const [rowB] = await db
+          .select()
+          .from(schema.usersOrganizations)
+          .where(eq(schema.usersOrganizations.uuid, ownerBId))
+        expect(rowB?.status).toBe(Status.Confirmed)
+        const revEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, ownerBId),
+              eq(schema.events.eventType, EventType.OrganizationUserRevoked),
+            ),
+          )
+        expect(revEvents).toHaveLength(0)
+      }
+
+      // 2. Concurrent revoke-self: ownerB revokes self while ownerA is revoked mid-flight.
+      {
+        const ownerA = await actor(`${uid('sr2-sa')}@example.com`, mb)
+        const ownerB = await actor(`${uid('sr2-sb')}@example.com`, mb)
+        const org = await createOrg(ownerA, 'RaceRevokeSelf')
+        const ownerBId = await addMember(ownerA, org.id, ownerB, { type: Role.Owner }, mb)
+
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare(
+              'UPDATE users_organizations SET status = ?1 WHERE organization_uuid = ?2 AND user_uuid = ?3',
+            )
+            .bind(Status.Revoked, org.id, ownerA.uuid)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/api/organizations/${org.id}/users/revoke-self`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${ownerB.token}` },
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const [rowB] = await db
+          .select()
+          .from(schema.usersOrganizations)
+          .where(eq(schema.usersOrganizations.uuid, ownerBId))
+        expect(rowB?.status).toBe(Status.Confirmed)
+        const selfEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, ownerBId),
+              eq(schema.events.eventType, EventType.OrganizationUserSelfRevoked),
+            ),
+          )
+        expect(selfEvents).toHaveLength(0)
+      }
+
+      // 3. Concurrent leave: ownerB leaves while ownerA is deleted mid-flight.
+      {
+        const ownerA = await actor(`${uid('sr2-la')}@example.com`, mb)
+        const ownerB = await actor(`${uid('sr2-lb')}@example.com`, mb)
+        const org = await createOrg(ownerA, 'RaceLeave')
+        const ownerBId = await addMember(ownerA, org.id, ownerB, { type: Role.Owner }, mb)
+
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare(
+              'DELETE FROM users_organizations WHERE organization_uuid = ?1 AND user_uuid = ?2',
+            )
+            .bind(org.id, ownerA.uuid)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/api/organizations/${org.id}/leave`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${ownerB.token}` },
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const [rowB] = await db
+          .select()
+          .from(schema.usersOrganizations)
+          .where(eq(schema.usersOrganizations.uuid, ownerBId))
+        expect(rowB?.status).toBe(Status.Confirmed)
+        const leaveEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, ownerBId),
+              eq(schema.events.eventType, EventType.OrganizationUserLeft),
+            ),
+          )
+        expect(leaveEvents).toHaveLength(0)
+      }
+
+      // 4. Concurrent demotion: ownerA demotes ownerB while ownerA is demoted mid-flight.
+      {
+        const ownerA = await actor(`${uid('sr2-da')}@example.com`, mb)
+        const ownerB = await actor(`${uid('sr2-db')}@example.com`, mb)
+        const org = await createOrg(ownerA, 'RaceDemote')
+        const ownerBId = await addMember(ownerA, org.id, ownerB, { type: Role.Owner }, mb)
+
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare(
+              'UPDATE users_organizations SET atype = ?1 WHERE organization_uuid = ?2 AND user_uuid = ?3',
+            )
+            .bind(Role.User, org.id, ownerA.uuid)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/api/organizations/${org.id}/users/${ownerBId}`, {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${ownerA.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ type: Role.User, accessAll: false }),
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const [rowB] = await db
+          .select()
+          .from(schema.usersOrganizations)
+          .where(eq(schema.usersOrganizations.uuid, ownerBId))
+        expect(rowB?.atype).toBe(Role.Owner)
+        const updEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, ownerBId),
+              eq(schema.events.eventType, EventType.OrganizationUserUpdated),
+            ),
+          )
+        expect(updEvents).toHaveLength(0)
+      }
+    })
+
+    it('rejects federated or stand-in accounts on Owner accept and confirm', async () => {
+      const mb = mailbox()
+      const owner = await actor(`${uid('sr3-o')}@example.com`, mb)
+      const fedUser = await actor(`${uid('sr3-s')}@example.com`, mb)
+      const org = await createOrg(owner, 'FedOwnerAcceptConfirm')
+      const db = createDb(env.DB)
+      const now = Date.now()
+      const peerUuid = crypto.randomUUID()
+
+      await db.insert(schema.federationPeers).values({
+        uuid: peerUuid,
+        instanceId: `inst-${peerUuid}`,
+        domain: `${uid('peer-own')}.example.com`,
+        publicKey: 'peer-pub-key',
+        fingerprint: '1'.repeat(64),
+        protocolVersion: 1,
+        status: 'active',
+        localApproved: true,
+        remoteApproved: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      // Invite fedUser as Owner and link the membership row as a federated member.
+      const inv = await inviteMember(owner, org.id, fedUser.email, mb, Role.Owner)
+      await db.insert(schema.federationMembers).values({
+        organizationUserUuid: inv.id,
+        peerUuid,
+        remoteEmail: fedUser.email,
+        remoteUserUuid: null,
+        createdViaShare: false,
+        createdAt: now,
+      })
+
+      const acc = await fedUser.call(
+        `/api/organizations/${org.id}/users/${inv.id}/accept`,
+        'POST',
+        {
+          token: inv.token,
+        },
+      )
+      expect(acc.status).toBe(400)
+      expect(JSON.stringify(await acc.json())).toContain('another server')
+
+      // Even if a federated member is somehow already Accepted as Owner, confirm rejects it.
+      await db
+        .update(schema.usersOrganizations)
+        .set({ userUuid: fedUser.uuid, status: Status.Accepted })
+        .where(eq(schema.usersOrganizations.uuid, inv.id))
+      const conf = await owner.call(
+        `/api/organizations/${org.id}/users/${inv.id}/confirm`,
+        'POST',
+        { key: '4.ownerKey' },
+      )
+      expect(conf.status).toBe(400)
+      expect(JSON.stringify(await conf.json())).toContain('another server')
+    })
+
+    it('enforces single-organisation policy in acceptFederatedInvite', async () => {
+      const mb = mailbox()
+      const ownerA = await actor(`${uid('sr4-oa')}@example.com`, mb)
+      const ownerB = await actor(`${uid('sr4-ob')}@example.com`, mb)
+      const orgA = await createOrg(ownerA, 'FedSingleA')
+      const orgB = await createOrg(ownerB, 'FedSingleB')
+      await setPolicy(ownerA, orgA.id, PolicyType.SingleOrg, true)
+
+      const db = createDb(env.DB)
+      const now = Date.now()
+      const peerUuid = crypto.randomUUID()
+      const remoteEmail = `${uid('sr4-fed')}@peer.example.com`
+      const shadowUserUuid = crypto.randomUUID()
+      const memberAUuid = crypto.randomUUID()
+      const memberBUuid = crypto.randomUUID()
+
+      await db.insert(schema.federationPeers).values({
+        uuid: peerUuid,
+        instanceId: `inst-${peerUuid}`,
+        domain: `${uid('peer')}.example.com`,
+        publicKey: 'peer-pub-key',
+        fingerprint: '0'.repeat(64),
+        protocolVersion: 1,
+        status: 'active',
+        localApproved: true,
+        remoteApproved: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await db.insert(schema.users).values({
+        uuid: shadowUserUuid,
+        email: remoteEmail,
+        name: 'Shadow User',
+        passwordHash: `${STAND_IN_HASH_PREFIX}shadow`,
+        salt: 'salt',
+        passwordIterations: 100_000,
+        akey: '',
+        publicKey: 'remote-public-key-1234567890',
+        securityStamp: crypto.randomUUID(),
+        verifiedAt: now,
+        verifyDevices: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await db.insert(schema.federationShadowUsers).values({
+        userUuid: shadowUserUuid,
+        peerUuid,
+        remoteEmail,
+        createdAt: now,
+      })
+      await db.insert(schema.usersOrganizations).values([
+        {
+          uuid: memberAUuid,
+          userUuid: shadowUserUuid,
+          organizationUuid: orgA.id,
+          email: remoteEmail,
+          akey: '4.orgAKey',
+          status: Status.Confirmed,
+          atype: Role.User,
+          accessAll: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          uuid: memberBUuid,
+          userUuid: null,
+          organizationUuid: orgB.id,
+          email: remoteEmail,
+          akey: '',
+          status: Status.Invited,
+          atype: Role.User,
+          accessAll: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+      await db.insert(schema.federationMembers).values({
+        organizationUserUuid: memberBUuid,
+        peerUuid,
+        remoteEmail,
+        remoteUserUuid: null,
+        createdViaShare: false,
+        createdAt: now,
+      })
+
+      const [peer] = await db
+        .select()
+        .from(schema.federationPeers)
+        .where(eq(schema.federationPeers.uuid, peerUuid))
+      expect(peer).toBeDefined()
+      if (!peer) return
+      await expect(
+        acceptFederatedInvite(env, peer, memberBUuid, {
+          userId: shadowUserUuid,
+          email: remoteEmail,
+          name: 'Shadow User',
+          publicKey: 'remote-public-key-1234567890',
+        }),
+      ).rejects.toThrow(/another organization which forbids it/i)
+    })
+
+    it('guards restore writes and restored audit events across Web, Public API, and SCIM', async () => {
+      const mb = mailbox()
+      const { default: app } = await import('../src/index')
+      const owner = await actor(`${uid('sr5-o')}@example.com`, mb)
+      const org = await createOrg(owner, 'RestoreRace')
+      const realDb = env.DB
+      const db = createDb(realDb)
+
+      // 1. Web restore race
+      {
+        const member = await actor(`${uid('sr5-w')}@example.com`, mb)
+        const mId = await addMember(owner, org.id, member, { type: Role.User }, mb)
+        expect(
+          (await owner.call(`/api/organizations/${org.id}/users/${mId}/revoke`, 'PUT')).status,
+        ).toBe(200)
+
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare('UPDATE users_organizations SET status = ?1 WHERE uuid = ?2')
+            .bind(Status.Confirmed, mId)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/api/organizations/${org.id}/users/${mId}/restore`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${owner.token}` },
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const restoredEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, mId),
+              eq(schema.events.eventType, EventType.OrganizationUserRestored),
+            ),
+          )
+        expect(restoredEvents).toHaveLength(0)
+      }
+
+      // 2. Public API restore race
+      {
+        const member = await actor(`${uid('sr5-p')}@example.com`, mb)
+        const mId = await addMember(owner, org.id, member, { type: Role.User }, mb)
+        expect(
+          (await owner.call(`/api/organizations/${org.id}/users/${mId}/revoke`, 'PUT')).status,
+        ).toBe(200)
+
+        const key = await orgApiKey(owner, org.id)
+        const tok = await orgToken(org.id, key)
+        const apiToken = tok.body.access_token as string
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare('UPDATE users_organizations SET status = ?1 WHERE uuid = ?2')
+            .bind(Status.Confirmed, mId)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/public/members/${mId}/restore`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiToken}` },
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(400)
+        const restoredEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, mId),
+              eq(schema.events.eventType, EventType.OrganizationUserRestored),
+            ),
+          )
+        expect(restoredEvents).toHaveLength(0)
+      }
+
+      // 3. SCIM restore race
+      {
+        const member = await actor(`${uid('sr5-s')}@example.com`, mb)
+        const mId = await addMember(owner, org.id, member, { type: Role.User }, mb)
+        expect(
+          (await owner.call(`/api/organizations/${org.id}/users/${mId}/revoke`, 'PUT')).status,
+        ).toBe(200)
+
+        const scimKey = await orgApiKey(owner, org.id, 2)
+        expect(
+          (
+            await owner.call(`/api/organizations/${org.id}/scim-config`, 'PUT', {
+              enabled: true,
+              provider: 1,
+            })
+          ).status,
+        ).toBe(200)
+        const racingDb = withBatchRace(realDb, async () => {
+          await realDb
+            .prepare('UPDATE users_organizations SET status = ?1, external_id = ?2 WHERE uuid = ?3')
+            .bind(Status.Confirmed, 'already-restored', mId)
+            .run()
+        })
+        const res = await app.fetch(
+          new Request(`https://example.com/scim/v2/${org.id}/Users/${mId}`, {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${scimKey}`,
+              'Content-Type': 'application/scim+json',
+            },
+            body: JSON.stringify({
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+              Operations: [{ op: 'replace', path: 'active', value: true }],
+            }),
+          }),
+          { ...env, DB: racingDb, EMAIL: mb.EMAIL, MAIL_FROM: mb.MAIL_FROM },
+        )
+        expect(res.status).toBe(200)
+        const [row] = await db
+          .select()
+          .from(schema.usersOrganizations)
+          .where(eq(schema.usersOrganizations.uuid, mId))
+        expect(row?.externalId).toBe('already-restored')
+        const restoredEvents = await db
+          .select()
+          .from(schema.events)
+          .where(
+            and(
+              eq(schema.events.organizationUserUuid, mId),
+              eq(schema.events.eventType, EventType.OrganizationUserRestored),
+            ),
+          )
+        expect(restoredEvents).toHaveLength(0)
+      }
     })
   })
 })

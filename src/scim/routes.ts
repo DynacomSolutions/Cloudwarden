@@ -6,7 +6,7 @@
 // Users map to organisation members: creating one invites the address, `active: false` revokes
 // the member and `active: true` restores them, deleting removes them. Groups map to organisation
 // groups and their `members` to group membership.
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, type SQL } from 'drizzle-orm'
 import type { Context, MiddlewareHandler } from 'hono'
 import { Hono } from 'hono'
 import { normalizeEmail } from '../auth/users'
@@ -18,7 +18,7 @@ import { bumpOrgRevision, type Member, requireOrg } from '../orgs/access'
 import { ApiKeyType, apiKeyMatches, loadApiKey, organizationActive } from '../orgs/api-keys'
 import { dropMemberStateFor } from '../orgs/ciphers'
 import { EventSystemUser, EventType, Status } from '../orgs/constants'
-import { eventStatement } from '../orgs/events'
+import { eventStatement, eventStatementIf } from '../orgs/events'
 import { assertCanAssign, assertNotLastOwner, prepareRestoreMember } from '../orgs/members'
 import {
   insertMemberStatements,
@@ -314,6 +314,7 @@ async function updateUser(c: Ctx, db: Db, current: UserRow, desired: Json) {
     set.email = email
   }
   const active = scimBool(prop(desired, 'active'))
+  let restoring = false
   if (active === false && m.status !== Status.Revoked) {
     assertCanAssign(systemActor(orgUuid), m.atype)
     set.status = Status.Revoked
@@ -328,15 +329,36 @@ async function updateUser(c: Ctx, db: Db, current: UserRow, desired: Json) {
   } else if (active === true && m.status === Status.Revoked) {
     // Shared restore check: role authority, seats, two-step login, SingleOrg and PAM grants.
     set.status = await prepareRestoreMember(db, systemActor(orgUuid), m, SCIM_GRANTOR)
-    statements.push(
-      ev(db, c, {
-        type: EventType.OrganizationUserRestored,
-        organizationUserUuid: m.uuid,
-        userUuid: m.userUuid,
-      }),
-    )
+    restoring = true
   }
   if (Object.keys(set).length === 0) return
+  if (restoring) {
+    const guard = and(
+      eq(schema.usersOrganizations.uuid, m.uuid),
+      eq(schema.usersOrganizations.organizationUuid, orgUuid),
+      eq(schema.usersOrganizations.status, Status.Revoked),
+    ) as SQL
+    await batch(db, [
+      eventStatementIf(
+        db,
+        c,
+        {
+          type: EventType.OrganizationUserRestored,
+          organizationUuid: orgUuid,
+          organizationUserUuid: m.uuid,
+          userUuid: m.userUuid,
+          systemUser: EventSystemUser.Scim,
+        },
+        guard,
+      ),
+      db
+        .update(schema.usersOrganizations)
+        .set({ ...set, updatedAt: now })
+        .where(guard),
+      bumpOrgRevision(db, orgUuid, now),
+    ])
+    return
+  }
   await batch(db, [
     db
       .update(schema.usersOrganizations)

@@ -99,15 +99,17 @@ export async function assertNotLastOwner(
 }
 
 /**
- * Guard for deleting a member row atomically: matches the row only when it is not the last
- * confirmed owner of its organisation.
+ * Guard for removing, revoking, or demoting a member row atomically: matches the row only when
+ * it is not the last confirmed owner of its organisation.
  */
-export const deleteMemberGuard = (target: Pick<Member, 'uuid' | 'organizationUuid'>): SQL =>
+export const notLastOwnerGuard = (target: Pick<Member, 'uuid' | 'organizationUuid'>): SQL =>
   and(
     eq(schema.usersOrganizations.uuid, target.uuid),
     eq(schema.usersOrganizations.organizationUuid, target.organizationUuid),
     sql`(not (${schema.usersOrganizations.atype} = ${Role.Owner} and ${schema.usersOrganizations.status} = ${Status.Confirmed}) or exists (select 1 from users_organizations o2 where o2.organization_uuid = ${target.organizationUuid} and o2.atype = ${Role.Owner} and o2.status = ${Status.Confirmed} and o2.uuid != ${target.uuid}))`,
   ) as SQL
+
+export const deleteMemberGuard = notLastOwnerGuard
 
 /** Refuses assigning the Owner role to a federated member or stand-in account. */
 export async function assertNotFederatedOwner(

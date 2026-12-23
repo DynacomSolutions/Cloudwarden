@@ -1,10 +1,10 @@
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { canCreateOrganizations } from '../admin/security'
 import { verifyMasterPassword } from '../auth/passwords'
-import { createDb, runBatch, schema } from '../db'
+import { changes, createDb, runBatch, schema } from '../db'
 import { later } from '../email/send'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
@@ -16,14 +16,14 @@ import {
   requireOrg,
   requireOwner,
 } from '../orgs/access'
-import { dropMemberStateFor } from '../orgs/ciphers'
+import { dropMemberStateStatements } from '../orgs/ciphers'
 import { EventType, Role, Status } from '../orgs/constants'
 import { assertNotClaimed } from '../orgs/domains'
-import { eventStatement } from '../orgs/events'
-import { assertNotLastOwner } from '../orgs/members'
+import { eventStatement, eventStatementIf } from '../orgs/events'
+import { assertNotLastOwner, notLastOwnerGuard } from '../orgs/members'
 import { assertSingleOrgCompliant } from '../orgs/policies'
 import { loadSubscription } from '../orgs/subscription'
-import { authOnce } from '../orgs/util'
+import { authOnce, batch } from '../orgs/util'
 import { orgJson, profileOrganizations } from '../orgs/views'
 import { parseBody } from '../validation'
 import { deleteBlobs } from '../vault/blobs'
@@ -336,23 +336,35 @@ organizations.post('/api/organizations/:id/leave', async (c) => {
     'Your account is claimed by this organization; you cannot leave it.',
     id,
   )
-  await runBatch(db, [
-    ...dropMemberStateFor(db, c.var.user.uuid, id),
-    db
-      .delete(schema.usersOrganizations)
-      .where(
-        and(
-          eq(schema.usersOrganizations.uuid, m.uuid),
-          eq(schema.usersOrganizations.organizationUuid, id),
-        ),
-      ),
-    eventStatement(db, c, {
-      type: EventType.OrganizationUserLeft,
-      organizationUuid: id,
-      organizationUserUuid: m.uuid,
-      userUuid: m.userUuid,
-    }),
+  const guard = notLastOwnerGuard(m)
+  const isConfirmedOwner = m.atype === Role.Owner && m.status === Status.Confirmed
+  const results = await batch(db, [
+    eventStatementIf(
+      db,
+      c,
+      {
+        type: EventType.OrganizationUserLeft,
+        organizationUuid: id,
+        organizationUserUuid: m.uuid,
+        userUuid: m.userUuid,
+      },
+      guard,
+    ),
+    db.delete(schema.usersOrganizations).where(guard),
+    ...dropMemberStateStatements(
+      db,
+      c.var.user.uuid,
+      sql`(select ${id} where not exists (select 1 from users_organizations where uuid = ${m.uuid}))`,
+    ),
     bumpRevision(db, c.var.user.uuid, Date.now()),
   ])
+  if (changes(results[1]) === 0) {
+    throw new ApiError(
+      isConfirmedOwner ? 400 : 404,
+      isConfirmedOwner
+        ? 'Organization must have at least one confirmed owner.'
+        : 'Organization not found.',
+    )
+  }
   return c.body(null, 200)
 })

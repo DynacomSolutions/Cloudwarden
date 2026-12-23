@@ -1,7 +1,7 @@
 // Admin API for outbound GitHub Actions secret and variable sync (mo-5pc8yw).
 // Owners and admins with Secrets Manager access configure sync targets, trigger manual syncs,
-// and inspect sync audit runs. Credentials are stored sealed and never returned.
-import { and, desc, eq } from 'drizzle-orm'
+// and inspect sync audit runs. Credentials are stored sealed under DATA_ENCRYPTION_KEY and never returned.
+import { and, desc, eq, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { createDb, type Db, runBatch, schema } from '../db'
@@ -10,10 +10,14 @@ import { ApiError } from '../errors'
 import { isStandInUser } from '../federation/standin'
 import {
   configAuditStatement,
+  destinationAudit,
   executeTargetSync,
   openTargetCredentials,
   parseMappings,
   parseSelectedRepoIds,
+  pruneTargetRunsStatement,
+  requireDataEncryptionKey,
+  type SyncDestinationAudit,
   type SyncItemOutcome,
   type SyncRunRow,
   type SyncTargetRow,
@@ -22,8 +26,10 @@ import {
 import { SmDecryptError, verifySmAccessToken } from '../github-sync/sm-decrypt'
 import {
   createTargetSchema,
-  isApiBaseRetargeted,
+  isGithubTargetRetargeted,
+  type TargetCredentials,
   updateTargetSchema,
+  type ValidatedTargetConfig,
   validateCredentials,
   validateTargetConfig,
 } from '../github-sync/validation'
@@ -38,7 +44,62 @@ githubActionsSync.use('/api/organizations/*', authOnce)
 
 type Ctx = Context<Env>
 const org = (c: Ctx) => c.req.param('orgId') ?? ''
-const iso = (ms: number | null) => (ms ? new Date(ms).toISOString() : null)
+const iso = (ms: number | null) => (ms !== null ? new Date(ms).toISOString() : null)
+
+const SYNC_AFFECTING_FIELDS = new Set([
+  'enabled',
+  'scope',
+  'owner',
+  'repo',
+  'apiBaseUrl',
+  'defaultVisibility',
+  'defaultSelectedRepositoryIds',
+  'mappings',
+  'syncOnChange',
+  'credentials.githubToken',
+  'credentials.smAccessToken',
+])
+
+function createdFieldNames(cfg: ValidatedTargetConfig): string[] {
+  const fields = ['name', 'enabled', 'scope', 'owner']
+  if (cfg.repo) fields.push('repo')
+  fields.push('apiBaseUrl')
+  if (cfg.defaultVisibility) fields.push('defaultVisibility')
+  if (cfg.defaultSelectedRepositoryIds) fields.push('defaultSelectedRepositoryIds')
+  fields.push('mappings')
+  if (cfg.scheduleCron) fields.push('scheduleCron')
+  fields.push('syncOnChange', 'credentials.githubToken', 'credentials.smAccessToken')
+  return fields
+}
+
+function diffTargetFields(
+  prev: SyncTargetRow,
+  next: ValidatedTargetConfig,
+  nextSelectedJson: string | null,
+  nextMappingsJson: string,
+  rotatedGithub: boolean,
+  rotatedSm: boolean,
+): string[] {
+  const changed: string[] = []
+  if (prev.name !== next.name) changed.push('name')
+  if (prev.enabled !== next.enabled) changed.push('enabled')
+  if (prev.scope !== next.scope) changed.push('scope')
+  if (prev.owner !== next.owner) changed.push('owner')
+  if ((prev.repo ?? null) !== (next.repo ?? null)) changed.push('repo')
+  if (prev.apiBaseUrl !== next.apiBaseUrl) changed.push('apiBaseUrl')
+  if ((prev.defaultVisibility ?? null) !== (next.defaultVisibility ?? null)) {
+    changed.push('defaultVisibility')
+  }
+  if ((prev.defaultSelectedRepositoryIds ?? null) !== nextSelectedJson) {
+    changed.push('defaultSelectedRepositoryIds')
+  }
+  if (prev.mappings !== nextMappingsJson) changed.push('mappings')
+  if ((prev.scheduleCron ?? null) !== (next.scheduleCron ?? null)) changed.push('scheduleCron')
+  if (prev.syncOnChange !== next.syncOnChange) changed.push('syncOnChange')
+  if (rotatedGithub) changed.push('credentials.githubToken')
+  if (rotatedSm) changed.push('credentials.smAccessToken')
+  return changed
+}
 
 /** Owners and admins with Secrets Manager access may manage GitHub Actions sync targets. */
 async function requireSyncAdmin(c: Ctx) {
@@ -115,9 +176,11 @@ function runJson(row: SyncRunRow) {
     variablesSynced: row.variablesSynced,
     failedCount: row.failedCount,
     items: row.items ? (JSON.parse(row.items) as SyncItemOutcome[]) : [],
+    destination: row.destination ? (JSON.parse(row.destination) as SyncDestinationAudit) : null,
+    changedFields: row.changedFields ? (JSON.parse(row.changedFields) as string[]) : null,
     error: row.error,
     startedDate: new Date(row.startedAt).toISOString(),
-    finishedDate: new Date(row.finishedAt).toISOString(),
+    finishedDate: iso(row.finishedAt),
   }
 }
 
@@ -161,6 +224,7 @@ githubActionsSync.get('/api/organizations/:orgId/github-actions-sync', async (c)
 githubActionsSync.post('/api/organizations/:orgId/github-actions-sync', async (c) => {
   const body = await parseBody(c, createTargetSchema)
   const { db } = await requireSyncAdmin(c)
+  requireDataEncryptionKey(c.env)
   const cfg = validateTargetConfig(body)
   const creds = validateCredentials(body.credentials)
   const now = Date.now()
@@ -190,10 +254,21 @@ githubActionsSync.post('/api/organizations/:orgId/github-actions-sync', async (c
       syncOnChange: cfg.syncOnChange,
       nextRunAt: scheduledNext,
       leaseUntil: 0,
+      leaseToken: null,
+      configRevision: 1,
       createdAt: now,
       updatedAt: now,
     }),
-    configAuditStatement(db, org(c), uuid, 'config_created', c.var.user.uuid, now),
+    configAuditStatement(
+      db,
+      org(c),
+      uuid,
+      'config_created',
+      c.var.user.uuid,
+      now,
+      destinationAudit(cfg),
+      createdFieldNames(cfg),
+    ),
   ] as never)
 
   return c.json(targetJson(await loadTarget(db, org(c), uuid)))
@@ -225,19 +300,50 @@ githubActionsSync.get('/api/organizations/:orgId/github-actions-sync/:id', async
 githubActionsSync.put('/api/organizations/:orgId/github-actions-sync/:id', async (c) => {
   const body = await parseBody(c, updateTargetSchema)
   const { db } = await requireSyncAdmin(c)
+  requireDataEncryptionKey(c.env)
   const row = await loadTarget(db, org(c), c.req.param('id'))
   const cfg = validateTargetConfig(body)
   const now = Date.now()
 
-  const stored = await openTargetCredentials(c.env, row)
-  const retargeted = isApiBaseRetargeted(row.apiBaseUrl, cfg.apiBaseUrl)
+  const retargeted = isGithubTargetRetargeted(row, cfg)
   const givenGithub = body.credentials?.githubToken?.trim()
   const givenSm = body.credentials?.smAccessToken?.trim()
 
-  // Changing apiBaseUrl drops the stored GitHub token so it cannot be redirected to another host.
+  const needsStoredGithub = !givenGithub && !retargeted
+  const needsStoredSm = !givenSm
+
+  // Only unseal existing credentials when the caller relies on them; supplying replacement
+  // credentials repairs a target even if the previously sealed blob is unreadable.
+  let stored: TargetCredentials | null = null
+  if (needsStoredGithub || needsStoredSm) {
+    try {
+      stored = await openTargetCredentials(c.env, row)
+    } catch (err) {
+      if (err instanceof ApiError) throw err
+      const missingFields: Record<string, string[]> = {}
+      if (needsStoredGithub) {
+        missingFields['credentials.githubToken'] = [
+          'Stored credentials could not be decrypted; supply a replacement GitHub token.',
+        ]
+      }
+      if (needsStoredSm) {
+        missingFields['credentials.smAccessToken'] = [
+          'Stored credentials could not be decrypted; supply a replacement Secrets Manager access token.',
+        ]
+      }
+      throw new ApiError(
+        400,
+        'Stored credentials could not be decrypted. Provide replacement credentials to repair this target.',
+        missingFields,
+      )
+    }
+  }
+
+  // Changing apiBaseUrl, scope, owner or repo drops the stored GitHub token so it cannot be
+  // reused against a different destination.
   const merged = validateCredentials({
-    githubToken: givenGithub || (retargeted ? '' : stored.githubToken),
-    smAccessToken: givenSm || stored.smAccessToken,
+    githubToken: givenGithub || (retargeted ? '' : stored?.githubToken),
+    smAccessToken: givenSm || stored?.smAccessToken,
   })
 
   if (givenSm) {
@@ -246,6 +352,19 @@ githubActionsSync.put('/api/organizations/:orgId/github-actions-sync/:id', async
 
   const sealed = await sealTargetCredentials(c.env, row.uuid, merged)
   const scheduledNext = cfg.enabled && cfg.scheduleCron ? nextRun(cfg.scheduleCron, now) : null
+  const nextSelectedJson = cfg.defaultSelectedRepositoryIds
+    ? JSON.stringify(cfg.defaultSelectedRepositoryIds)
+    : null
+  const nextMappingsJson = JSON.stringify(cfg.mappings)
+  const changedFields = diffTargetFields(
+    row,
+    cfg,
+    nextSelectedJson,
+    nextMappingsJson,
+    Boolean(givenGithub),
+    Boolean(givenSm),
+  )
+  const resetLastSynced = changedFields.some((f) => SYNC_AFFECTING_FIELDS.has(f))
 
   await runBatch(db, [
     db
@@ -258,20 +377,30 @@ githubActionsSync.put('/api/organizations/:orgId/github-actions-sync/:id', async
         repo: cfg.repo,
         apiBaseUrl: cfg.apiBaseUrl,
         defaultVisibility: cfg.defaultVisibility,
-        defaultSelectedRepositoryIds: cfg.defaultSelectedRepositoryIds
-          ? JSON.stringify(cfg.defaultSelectedRepositoryIds)
-          : null,
-        mappings: JSON.stringify(cfg.mappings),
+        defaultSelectedRepositoryIds: nextSelectedJson,
+        mappings: nextMappingsJson,
         sealedCredentials: sealed,
         scheduleCron: cfg.scheduleCron,
         syncOnChange: cfg.syncOnChange,
         nextRunAt: scheduledNext,
+        ...(resetLastSynced ? { lastSyncedRevision: null } : {}),
+        configRevision: sql`${schema.ghActionsSyncTargets.configRevision} + 1`,
         failureCount: 0,
         lastError: null,
         updatedAt: now,
       })
       .where(eq(schema.ghActionsSyncTargets.uuid, row.uuid)),
-    configAuditStatement(db, org(c), row.uuid, 'config_updated', c.var.user.uuid, now),
+    configAuditStatement(
+      db,
+      org(c),
+      row.uuid,
+      'config_updated',
+      c.var.user.uuid,
+      now,
+      destinationAudit(cfg),
+      changedFields,
+    ),
+    pruneTargetRunsStatement(db, row.uuid),
   ] as never)
 
   return c.json(targetJson(await loadTarget(db, org(c), row.uuid)))
@@ -283,13 +412,23 @@ githubActionsSync.delete('/api/organizations/:orgId/github-actions-sync/:id', as
   const now = Date.now()
   await runBatch(db, [
     db.delete(schema.ghActionsSyncTargets).where(eq(schema.ghActionsSyncTargets.uuid, row.uuid)),
-    configAuditStatement(db, org(c), row.uuid, 'config_deleted', c.var.user.uuid, now),
+    configAuditStatement(
+      db,
+      org(c),
+      row.uuid,
+      'config_deleted',
+      c.var.user.uuid,
+      now,
+      destinationAudit(row),
+      null,
+    ),
   ] as never)
   return c.body(null, 200)
 })
 
 githubActionsSync.post('/api/organizations/:orgId/github-actions-sync/:id/sync', async (c) => {
   const { db } = await requireSyncAdmin(c)
+  requireDataEncryptionKey(c.env)
   if (await overLimit(c, 'gh-actions-sync', `${c.var.user.uuid}:${org(c)}`)) {
     return tooManyRequests(c)
   }

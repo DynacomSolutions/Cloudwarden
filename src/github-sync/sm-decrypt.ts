@@ -1,14 +1,18 @@
 // Secrets Manager access token verification and Type 2 EncString decryption (mo-5pc8yw).
-// Uses standard Bitwarden Secrets Manager access tokens (`0.<tokenId>.<clientSecret>:<seed>`) so
-// outbound sync obeys per-machine-account access policies, instant token revocation, and never
-// requires storing an organisation key outside the opt-in sync target's sealed credentials.
-import { and, eq, isNull } from 'drizzle-orm'
+// Trust boundary: storing the full machine access token (including its 16-byte decryption seed)
+// allows Cloudwarden to unwrap `sm_access_tokens.encrypted_payload` and recover the organisation
+// symmetric key. This feature uses server-side decryption, not zero-knowledge storage.
+// Per-machine-account access policies (`sm_access_policies`) and token revocation or expiry are
+// enforced on every run; operators should use a dedicated, expiring machine access token scoped
+// only to the required projects or secrets.
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { safeEqualStrings, sha256B64u, timingSafeEqual, utf8 } from '../auth/crypto'
 import type { Db } from '../db'
 import { schema } from '../db'
 import { loadContext, secretAccess } from '../sm/access'
 import { isUuid } from '../sm/auth'
 import { projectsOfSecrets } from '../sm/data'
+import type { SyncMapping } from './validation'
 
 const DUMMY_HASH = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 
@@ -218,15 +222,36 @@ export interface DecryptedSmSecret {
   projectUuids: string[]
 }
 
+export interface ResolvedMappingSecret {
+  mapping: SyncMapping
+  secret?: DecryptedSmSecret
+  error?: string
+}
+
+interface ReadableSecretEntry {
+  row: typeof schema.smSecrets.$inferSelect
+  projectUuids: string[]
+}
+
 /**
- * Loads and decrypts all non-deleted Secrets Manager secrets readable by `session`'s machine
- * account inside `organizationUuid`, honouring Secrets Manager access policies.
+ * Resolves and decrypts only the Secrets Manager entries needed by `mappings`, honouring
+ * `sm_access_policies` for `session`'s machine account.
+ *
+ * - For `secretId` mappings, only the mapped secret rows are fetched (when no `sourceKey`
+ *   mappings are present) and only their values are decrypted.
+ * - For `sourceKey` mappings, keys are decrypted first and values are decrypted only for the
+ *   unique matching secret.
+ * - Decryption errors are isolated per secret so one malformed secret never aborts unrelated
+ *   mappings.
  */
-export async function loadReadableSmSecrets(
+export async function resolveMappedSmSecrets(
   db: Db,
   organizationUuid: string,
   session: VerifiedSmSession,
-): Promise<DecryptedSmSecret[]> {
+  mappings: SyncMapping[],
+): Promise<ResolvedMappingSecret[]> {
+  if (mappings.length === 0) return []
+
   const smCtx = await loadContext(
     db,
     {
@@ -238,31 +263,133 @@ export async function loadReadableSmSecrets(
     organizationUuid,
   )
 
-  const rows = await db
-    .select()
-    .from(schema.smSecrets)
-    .where(
-      and(
-        eq(schema.smSecrets.organizationUuid, organizationUuid),
-        isNull(schema.smSecrets.deletedAt),
-      ),
-    )
+  const hasSourceKeyMappings = mappings.some((m) => Boolean(m.sourceKey))
+  const mappedSecretIds = [
+    ...new Set(mappings.filter((m) => m.secretId).map((m) => m.secretId as string)),
+  ]
 
-  if (rows.length === 0) return []
-  const projectMap = await projectsOfSecrets(
-    db,
-    rows.map((r) => r.uuid),
-  )
+  const whereClause =
+    !hasSourceKeyMappings && mappedSecretIds.length > 0
+      ? and(
+          eq(schema.smSecrets.organizationUuid, organizationUuid),
+          isNull(schema.smSecrets.deletedAt),
+          inArray(schema.smSecrets.uuid, mappedSecretIds),
+        )
+      : and(
+          eq(schema.smSecrets.organizationUuid, organizationUuid),
+          isNull(schema.smSecrets.deletedAt),
+        )
 
-  const out: DecryptedSmSecret[] = []
+  const rows = await db.select().from(schema.smSecrets).where(whereClause)
+  const projectMap =
+    rows.length > 0
+      ? await projectsOfSecrets(
+          db,
+          rows.map((r) => r.uuid),
+        )
+      : new Map<string, { id: string }[]>()
+
+  const readableEntries: ReadableSecretEntry[] = []
+  const readableById = new Map<string, ReadableSecretEntry>()
   for (const row of rows) {
     const projectUuids = (projectMap.get(row.uuid) ?? []).map((p) => p.id)
     if (!secretAccess(smCtx, row.uuid, projectUuids).read) continue
-    const [key, value] = await Promise.all([
-      decryptEncStringType2(row.key, session.orgKey),
-      decryptEncStringType2(row.value, session.orgKey),
-    ])
-    out.push({ uuid: row.uuid, key, value, projectUuids })
+    const entry = { row, projectUuids }
+    readableEntries.push(entry)
+    readableById.set(row.uuid, entry)
   }
+
+  const keyCache = new Map<string, { ok: true; key: string } | { ok: false }>()
+  const valueCache = new Map<string, { ok: true; value: string } | { ok: false }>()
+
+  const decryptKey = async (entry: ReadableSecretEntry): Promise<string | null> => {
+    const cached = keyCache.get(entry.row.uuid)
+    if (cached) return cached.ok ? cached.key : null
+    try {
+      const key = await decryptEncStringType2(entry.row.key, session.orgKey)
+      keyCache.set(entry.row.uuid, { ok: true, key })
+      return key
+    } catch {
+      keyCache.set(entry.row.uuid, { ok: false })
+      return null
+    }
+  }
+
+  const decryptValue = async (entry: ReadableSecretEntry): Promise<string | null> => {
+    const cached = valueCache.get(entry.row.uuid)
+    if (cached) return cached.ok ? cached.value : null
+    try {
+      const value = await decryptEncStringType2(entry.row.value, session.orgKey)
+      valueCache.set(entry.row.uuid, { ok: true, value })
+      return value
+    } catch {
+      valueCache.set(entry.row.uuid, { ok: false })
+      return null
+    }
+  }
+
+  const out: ResolvedMappingSecret[] = []
+  for (const mapping of mappings) {
+    if (mapping.secretId) {
+      const entry = readableById.get(mapping.secretId)
+      if (!entry) {
+        out.push({ mapping, error: 'Secrets Manager secret not found or not readable.' })
+        continue
+      }
+      const value = await decryptValue(entry)
+      if (value === null) {
+        out.push({ mapping, error: 'Secrets Manager secret could not be decrypted.' })
+        continue
+      }
+      out.push({
+        mapping,
+        secret: {
+          uuid: entry.row.uuid,
+          key: '',
+          value,
+          projectUuids: entry.projectUuids,
+        },
+      })
+      continue
+    }
+
+    const matches: ReadableSecretEntry[] = []
+    for (const entry of readableEntries) {
+      if (mapping.projectId && !entry.projectUuids.includes(mapping.projectId)) continue
+      const key = await decryptKey(entry)
+      if (key === mapping.sourceKey) {
+        matches.push(entry)
+      }
+    }
+
+    if (matches.length === 0) {
+      out.push({ mapping, error: 'Secrets Manager key not found or not readable.' })
+      continue
+    }
+    if (matches.length > 1) {
+      out.push({
+        mapping,
+        error: 'Multiple Secrets Manager secrets match this key; specify projectId or secretId.',
+      })
+      continue
+    }
+
+    const match = matches[0] as ReadableSecretEntry
+    const value = await decryptValue(match)
+    if (value === null) {
+      out.push({ mapping, error: 'Secrets Manager secret could not be decrypted.' })
+      continue
+    }
+    out.push({
+      mapping,
+      secret: {
+        uuid: match.row.uuid,
+        key: mapping.sourceKey ?? '',
+        value,
+        projectUuids: match.projectUuids,
+      },
+    })
+  }
+
   return out
 }

@@ -1,7 +1,8 @@
 // Outbound GitHub Actions sync engine and minute-cron sweep (mo-5pc8yw).
-// Uses atomic `db.batch()` writes, concurrency leases, exponential backoff, Secrets Manager
-// access-policy enforcement, and `Secret_Retrieved` (2100) event recording.
-import { and, eq, lte } from 'drizzle-orm'
+// Uses atomic `db.batch()` writes, token-owned concurrency leases with optimistic config
+// revisions, per-run deadlines, exponential backoff, Secrets Manager access-policy enforcement,
+// pre-push `started` run and `Secret_Retrieved` (2100) audit records, and run-history pruning.
+import { and, desc, eq, gt, lt, lte, notInArray } from 'drizzle-orm'
 import { createDb, type Db, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
@@ -22,12 +23,7 @@ import {
   upsertActionsSecret,
   upsertActionsVariable,
 } from './client'
-import {
-  type DecryptedSmSecret,
-  loadReadableSmSecrets,
-  SmDecryptError,
-  verifySmAccessToken,
-} from './sm-decrypt'
+import { resolveMappedSmSecrets, SmDecryptError, verifySmAccessToken } from './sm-decrypt'
 import type { OrgVisibility, SyncMapping, SyncScope, TargetCredentials } from './validation'
 
 export type SyncTargetRow = typeof schema.ghActionsSyncTargets.$inferSelect
@@ -41,7 +37,7 @@ export type SyncTrigger =
   | 'config_updated'
   | 'config_deleted'
 
-export type SyncStatus = 'succeeded' | 'partial' | 'failed'
+export type SyncStatus = 'started' | 'succeeded' | 'partial' | 'failed'
 
 export interface SyncItemOutcome {
   targetName: string
@@ -50,26 +46,60 @@ export interface SyncItemOutcome {
   error?: string
 }
 
-const LEASE_MS = 5 * 60_000
+export interface SyncDestinationAudit {
+  host: string
+  scope: SyncScope
+  owner: string
+  repo: string | null
+}
+
+export const LEASE_MS = 5 * 60_000
 const BACKOFF_BASE_MS = 30_000
 const BACKOFF_MAX_MS = 6 * 3600_000
 const MAX_TARGETS_PER_RUN = 25
 const CONCURRENCY = 4
 const RUN_BUDGET_MS = 25_000
 const EVENT_SM_SECRET_RETRIEVED = 2100
+export const MAX_RUNS_PER_TARGET = 200
+export const RUN_RETENTION_MS = 90 * 24 * 3600_000
+
+const MISSING_DEK_MESSAGE =
+  'GitHub Actions sync requires DATA_ENCRYPTION_KEY (at least 32 characters) to be configured.'
+const LEASE_LOST_MESSAGE = 'Sync aborted because the lease expired or target configuration changed.'
+const RUN_TIMEOUT_MESSAGE = 'GitHub Actions sync timed out.'
 
 export const credentialsPurpose = (uuid: string) => `gh-actions-sync:${uuid}`
 
 export const syncBackoffMs = (failures: number) =>
   Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1))
 
-export const sealTargetCredentials = (env: Bindings, uuid: string, creds: TargetCredentials) =>
-  seal(env, credentialsPurpose(uuid), JSON.stringify(creds))
+/**
+ * Requires a dedicated `DATA_ENCRYPTION_KEY` (at least 32 characters) for GitHub Actions sync
+ * credential sealing rather than falling back to `JWT_SECRET`.
+ */
+export function requireDataEncryptionKey(env: Bindings): void {
+  if (!env.DATA_ENCRYPTION_KEY || env.DATA_ENCRYPTION_KEY.length < 32) {
+    throw new ApiError(503, MISSING_DEK_MESSAGE)
+  }
+}
+
+export async function sealTargetCredentials(
+  env: Bindings,
+  uuid: string,
+  creds: TargetCredentials,
+): Promise<string> {
+  requireDataEncryptionKey(env)
+  return seal(env, credentialsPurpose(uuid), JSON.stringify(creds))
+}
 
 export async function openTargetCredentials(
   env: Bindings,
   row: SyncTargetRow,
 ): Promise<TargetCredentials> {
+  requireDataEncryptionKey(env)
+  if (!row.sealedCredentials.startsWith('v1.d.')) {
+    throw new Error('Stored credentials were not sealed with DATA_ENCRYPTION_KEY.')
+  }
   return JSON.parse(
     await unseal(env, credentialsPurpose(row.uuid), row.sealedCredentials),
   ) as TargetCredentials
@@ -81,6 +111,27 @@ export function parseMappings(raw: string): SyncMapping[] {
 
 export function parseSelectedRepoIds(raw: string | null): number[] | null {
   return raw ? (JSON.parse(raw) as number[]) : null
+}
+
+/** Builds safe destination metadata (host, scope, owner, repo) for run and config audit rows. */
+export function destinationAudit(dest: {
+  apiBaseUrl: string
+  scope: string
+  owner: string
+  repo: string | null
+}): SyncDestinationAudit {
+  let host = dest.apiBaseUrl
+  try {
+    host = new URL(dest.apiBaseUrl).host
+  } catch {
+    // Keep stored value if URL parsing fails unexpectedly.
+  }
+  return {
+    host,
+    scope: dest.scope as SyncScope,
+    owner: dest.owner,
+    repo: dest.repo,
+  }
 }
 
 function buildFetcher(env: Bindings, options: { fetcher?: Fetcher; resolve?: Resolver }): Fetcher {
@@ -98,33 +149,9 @@ function safeErrorMessage(err: unknown): string {
   if (err instanceof GithubSyncError) return err.message
   if (err instanceof SmDecryptError) return err.message
   if (err instanceof DeliveryError) return err.message
+  if (err instanceof ApiError && err.status === 503) return err.message
   if (err instanceof TypeError) return 'GitHub API could not be reached.'
   return 'GitHub Actions sync failed.'
-}
-
-function resolveMapping(
-  mapping: SyncMapping,
-  secrets: DecryptedSmSecret[],
-): { secret?: DecryptedSmSecret; error?: string } {
-  if (mapping.secretId) {
-    const found = secrets.find((s) => s.uuid === mapping.secretId)
-    if (!found) return { error: 'Secrets Manager secret not found or not readable.' }
-    return { secret: found }
-  }
-  const matches = secrets.filter(
-    (s) =>
-      s.key === mapping.sourceKey &&
-      (!mapping.projectId || s.projectUuids.includes(mapping.projectId)),
-  )
-  if (matches.length === 0) {
-    return { error: 'Secrets Manager key not found or not readable.' }
-  }
-  if (matches.length > 1) {
-    return {
-      error: 'Multiple Secrets Manager secrets match this key; specify projectId or secretId.',
-    }
-  }
-  return { secret: matches[0] }
 }
 
 /** Audit row insert statement; include in `runBatch` with config writes. */
@@ -135,6 +162,8 @@ export function configAuditStatement(
   trigger: 'config_created' | 'config_updated' | 'config_deleted',
   actorUuid: string,
   now: number,
+  destination: SyncDestinationAudit,
+  changedFields: string[] | null,
 ) {
   return db.insert(schema.ghActionsSyncRuns).values({
     uuid: crypto.randomUUID(),
@@ -147,24 +176,65 @@ export function configAuditStatement(
     variablesSynced: 0,
     failedCount: 0,
     items: null,
+    destination: JSON.stringify(destination),
+    changedFields: changedFields ? JSON.stringify(changedFields) : null,
     error: null,
     startedAt: now,
     finishedAt: now,
   })
 }
 
+/** Prunes old rows in `gh_actions_sync_runs` for one target beyond the latest `keep` entries. */
+export function pruneTargetRunsStatement(db: Db, targetUuid: string, keep = MAX_RUNS_PER_TARGET) {
+  const kept = db
+    .select({ uuid: schema.ghActionsSyncRuns.uuid })
+    .from(schema.ghActionsSyncRuns)
+    .where(eq(schema.ghActionsSyncRuns.targetUuid, targetUuid))
+    .orderBy(desc(schema.ghActionsSyncRuns.startedAt), desc(schema.ghActionsSyncRuns.uuid))
+    .limit(keep)
+  return db
+    .delete(schema.ghActionsSyncRuns)
+    .where(
+      and(
+        eq(schema.ghActionsSyncRuns.targetUuid, targetUuid),
+        notInArray(schema.ghActionsSyncRuns.uuid, kept),
+      ),
+    )
+}
+
+/** Deletes `gh_actions_sync_runs` rows older than `retentionMs` (covers deleted targets too). */
+export async function pruneExpiredGithubActionsSyncRuns(
+  env: Bindings,
+  now = Date.now(),
+  retentionMs = RUN_RETENTION_MS,
+): Promise<number> {
+  const db = createDb(env.DB_PRIMARY ?? env.DB)
+  const cutoff = now - retentionMs
+  const res = await db
+    .delete(schema.ghActionsSyncRuns)
+    .where(lt(schema.ghActionsSyncRuns.startedAt, cutoff))
+  return res.meta.changes ?? 0
+}
+
 export interface SyncExecutionOptions {
   fetcher?: Fetcher
   resolve?: Resolver
   now?: number
+  clock?: () => number
+  runBudgetMs?: number
+  requestTimeoutMs?: number
+  maxResponseBytes?: number
+  maxRunsPerTarget?: number
   /** When true (manual trigger), throws ApiError 409 if another sync holds the lease. */
   conflictOnLease?: boolean
 }
 
 /**
- * Runs an outbound sync for one target. Acquires an atomic concurrency lease, loads and decrypts
- * authorised Secrets Manager secrets, pushes secrets and variables to GitHub Actions, and writes
- * the target status, run audit row and SM `Secret_Retrieved` events atomically via `db.batch()`.
+ * Runs an outbound sync for one target. Acquires an atomic token-owned lease conditionally on
+ * `config_revision` (and `enabled = 1` for scheduled/change runs), records a `started` run row
+ * and Secrets Manager `Secret_Retrieved` (`2100`) events before the first outbound GitHub call,
+ * re-verifies and renews the lease before each push, enforces a per-run deadline, and writes
+ * the final status conditionally on the same lease token and config revision.
  */
 export async function executeTargetSync(
   env: Bindings,
@@ -174,89 +244,205 @@ export async function executeTargetSync(
   options: SyncExecutionOptions = {},
 ): Promise<SyncRunRow | null> {
   const db = createDb(env.DB_PRIMARY ?? env.DB)
-  const startedAt = options.now ?? Date.now()
+  const clock =
+    options.clock ?? (options.now !== undefined ? () => options.now as number : Date.now)
+  const startedAt = clock()
+  const runDeadline = startedAt + (options.runBudgetMs ?? RUN_BUDGET_MS)
+  const leaseToken = crypto.randomUUID()
+  const requireEnabled = trigger !== 'manual'
 
-  // Acquire the lease atomically; concurrent runners lose here.
-  const lease = await db
+  // Acquire the lease atomically on matching config revision (and enabled=1 for scheduled runs),
+  // then use only the returned row so stale snapshots cannot overwrite concurrent edits.
+  const [claimedTarget] = await db
     .update(schema.ghActionsSyncTargets)
-    .set({ leaseUntil: startedAt + LEASE_MS })
+    .set({ leaseUntil: startedAt + LEASE_MS, leaseToken })
     .where(
       and(
         eq(schema.ghActionsSyncTargets.uuid, target.uuid),
         lte(schema.ghActionsSyncTargets.leaseUntil, startedAt),
+        eq(schema.ghActionsSyncTargets.configRevision, target.configRevision),
+        ...(requireEnabled ? [eq(schema.ghActionsSyncTargets.enabled, true)] : []),
       ),
     )
-  if (lease.meta.changes === 0) {
+    .returning()
+
+  if (!claimedTarget) {
     if (options.conflictOnLease) {
       throw new ApiError(409, 'A sync is already running for this target.')
     }
     return null
   }
 
-  const mappings = parseMappings(target.mappings)
-  const defaultSelectedIds = parseSelectedRepoIds(target.defaultSelectedRepositoryIds)
+  const mappings = parseMappings(claimedTarget.mappings)
+  const defaultSelectedIds = parseSelectedRepoIds(claimedTarget.defaultSelectedRepositoryIds)
   const fetcher = buildFetcher(env, options)
+  const dest = {
+    scope: claimedTarget.scope as SyncScope,
+    owner: claimedTarget.owner,
+    repo: claimedTarget.repo,
+    apiBaseUrl: claimedTarget.apiBaseUrl,
+  }
+  const destAuditJson = JSON.stringify(destinationAudit(dest))
+  const runUuid = crypto.randomUUID()
+
+  // Persist the `started` run row before decrypting secrets or making any outbound GitHub call.
+  await db.insert(schema.ghActionsSyncRuns).values({
+    uuid: runUuid,
+    organizationUuid: claimedTarget.organizationUuid,
+    targetUuid: claimedTarget.uuid,
+    trigger,
+    actorUuid,
+    status: 'started',
+    secretsSynced: 0,
+    variablesSynced: 0,
+    failedCount: 0,
+    items: null,
+    destination: destAuditJson,
+    changedFields: null,
+    error: null,
+    startedAt,
+    finishedAt: null,
+  })
+
+  const verifyAndRenewLease = async (): Promise<boolean> => {
+    const now = clock()
+    const renewed = await db
+      .update(schema.ghActionsSyncTargets)
+      .set({ leaseUntil: now + LEASE_MS })
+      .where(
+        and(
+          eq(schema.ghActionsSyncTargets.uuid, claimedTarget.uuid),
+          eq(schema.ghActionsSyncTargets.leaseToken, leaseToken),
+          eq(schema.ghActionsSyncTargets.configRevision, claimedTarget.configRevision),
+          gt(schema.ghActionsSyncTargets.leaseUntil, now),
+          ...(requireEnabled ? [eq(schema.ghActionsSyncTargets.enabled, true)] : []),
+        ),
+      )
+    return renewed.meta.changes > 0
+  }
 
   const [orgRow] = await db
     .select({ secretsRevisionDate: schema.organizations.secretsRevisionDate })
     .from(schema.organizations)
-    .where(eq(schema.organizations.uuid, target.organizationUuid))
+    .where(eq(schema.organizations.uuid, claimedTarget.organizationUuid))
     .limit(1)
   const currentRevision = orgRow?.secretsRevisionDate ?? null
 
   const items: SyncItemOutcome[] = []
-  const retrievedSecretUuids = new Set<string>()
-  let serviceAccountUuid: string | null = null
   let secretsSynced = 0
   let variablesSynced = 0
   let failedCount = 0
   let topError: string | null = null
 
+  const requestOpts = {
+    deadlineMs: runDeadline,
+    clock,
+    timeoutMs: options.requestTimeoutMs,
+    maxResponseBytes: options.maxResponseBytes,
+  }
+
   try {
-    const creds = await openTargetCredentials(env, target)
+    const creds = await openTargetCredentials(env, claimedTarget)
     const smSession = await verifySmAccessToken(
       db,
-      target.organizationUuid,
+      claimedTarget.organizationUuid,
       creds.smAccessToken,
       startedAt,
     )
-    serviceAccountUuid = smSession.serviceAccountUuid
-    const readableSecrets = await loadReadableSmSecrets(db, target.organizationUuid, smSession)
+    const resolved = await resolveMappedSmSecrets(
+      db,
+      claimedTarget.organizationUuid,
+      smSession,
+      mappings,
+    )
 
-    const dest = {
-      scope: target.scope as SyncScope,
-      owner: target.owner,
-      repo: target.repo,
-      apiBaseUrl: target.apiBaseUrl,
+    // Record SM Secret_Retrieved (2100) audit events BEFORE any outbound call to GitHub.
+    const retrievedSecretUuids = new Set<string>()
+    for (const r of resolved) {
+      if (r.secret) retrievedSecretUuids.add(r.secret.uuid)
+    }
+    if (retrievedSecretUuids.size > 0) {
+      const eventDate = clock()
+      await runBatch(
+        db,
+        [...retrievedSecretUuids].map((secretUuid) =>
+          db.insert(schema.events).values({
+            uuid: crypto.randomUUID(),
+            eventType: EVENT_SM_SECRET_RETRIEVED,
+            organizationUuid: claimedTarget.organizationUuid,
+            secretUuid,
+            serviceAccountUuid: smSession.serviceAccountUuid,
+            actingUserUuid: null,
+            eventDate,
+          }),
+        ) as never,
+      )
     }
 
-    const resolved = mappings.map((mapping) => ({
-      mapping,
-      result: resolveMapping(mapping, readableSecrets),
-    }))
-
-    const needsPublicKey = resolved.some((r) => r.mapping.kind === 'secret' && r.result.secret)
+    const needsPublicKey = resolved.some((r) => r.mapping.kind === 'secret' && r.secret)
     let publicKey: ActionsPublicKey | null = null
     if (needsPublicKey) {
-      publicKey = await fetchActionsPublicKey(fetcher, dest, creds.githubToken)
+      if (clock() >= runDeadline) {
+        throw new GithubSyncError(RUN_TIMEOUT_MESSAGE)
+      }
+      if (!(await verifyAndRenewLease())) {
+        throw new GithubSyncError(LEASE_LOST_MESSAGE)
+      }
+      publicKey = await fetchActionsPublicKey(fetcher, dest, creds.githubToken, requestOpts)
     }
 
-    for (const { mapping, result } of resolved) {
-      if (!result.secret) {
+    for (let idx = 0; idx < resolved.length; idx++) {
+      const entry = resolved[idx]
+      if (!entry) continue
+      const { mapping, secret, error } = entry
+      if (!secret) {
         failedCount++
         items.push({
           targetName: mapping.targetName,
           kind: mapping.kind,
           action: 'failed',
-          error: result.error ?? 'Secrets Manager secret could not be resolved.',
+          error: error ?? 'Secrets Manager secret could not be resolved.',
         })
         continue
       }
 
-      retrievedSecretUuids.add(result.secret.uuid)
+      if (clock() >= runDeadline) {
+        for (let rest = idx; rest < resolved.length; rest++) {
+          const rem = resolved[rest]
+          if (!rem) continue
+          failedCount++
+          items.push({
+            targetName: rem.mapping.targetName,
+            kind: rem.mapping.kind,
+            action: 'failed',
+            error: rem.secret
+              ? RUN_TIMEOUT_MESSAGE
+              : (rem.error ?? 'Secrets Manager secret could not be resolved.'),
+          })
+        }
+        break
+      }
+
+      if (!(await verifyAndRenewLease())) {
+        for (let rest = idx; rest < resolved.length; rest++) {
+          const rem = resolved[rest]
+          if (!rem) continue
+          failedCount++
+          items.push({
+            targetName: rem.mapping.targetName,
+            kind: rem.mapping.kind,
+            action: 'failed',
+            error: rem.secret
+              ? LEASE_LOST_MESSAGE
+              : (rem.error ?? 'Secrets Manager secret could not be resolved.'),
+          })
+        }
+        break
+      }
+
       const visibility =
         dest.scope === 'organization'
-          ? ((mapping.visibility ?? target.defaultVisibility ?? 'private') as OrgVisibility)
+          ? ((mapping.visibility ?? claimedTarget.defaultVisibility ?? 'private') as OrgVisibility)
           : null
       const selectedRepositoryIds =
         dest.scope === 'organization' && visibility === 'selected'
@@ -266,20 +452,33 @@ export async function executeTargetSync(
       try {
         if (mapping.kind === 'secret') {
           if (!publicKey) throw new GithubSyncError('GitHub public key was not loaded.')
-          await upsertActionsSecret(fetcher, dest, creds.githubToken, publicKey, {
-            name: mapping.targetName,
-            value: result.secret.value,
-            visibility,
-            selectedRepositoryIds,
-          })
+          await upsertActionsSecret(
+            fetcher,
+            dest,
+            creds.githubToken,
+            publicKey,
+            {
+              name: mapping.targetName,
+              value: secret.value,
+              visibility,
+              selectedRepositoryIds,
+            },
+            requestOpts,
+          )
           secretsSynced++
         } else {
-          await upsertActionsVariable(fetcher, dest, creds.githubToken, {
-            name: mapping.targetName,
-            value: result.secret.value,
-            visibility,
-            selectedRepositoryIds,
-          })
+          await upsertActionsVariable(
+            fetcher,
+            dest,
+            creds.githubToken,
+            {
+              name: mapping.targetName,
+              value: secret.value,
+              visibility,
+              selectedRepositoryIds,
+            },
+            requestOpts,
+          )
           variablesSynced++
         }
         items.push({
@@ -302,7 +501,7 @@ export async function executeTargetSync(
     failedCount = mappings.length
   }
 
-  const finishedAt = options.now ?? Date.now()
+  const finishedAt = clock()
   const syncedTotal = secretsSynced + variablesSynced
   const status: SyncStatus =
     topError !== null || (failedCount > 0 && syncedTotal === 0)
@@ -318,37 +517,42 @@ export async function executeTargetSync(
         `${failedCount} item(s) failed to sync.`)
       : null)
 
-  const nextFailures = status === 'succeeded' ? 0 : target.failureCount + 1
+  const nextFailures = status === 'succeeded' ? 0 : claimedTarget.failureCount + 1
   const nextRunAt =
     status === 'succeeded'
-      ? target.scheduleCron
-        ? nextRun(target.scheduleCron, finishedAt)
+      ? claimedTarget.scheduleCron
+        ? nextRun(claimedTarget.scheduleCron, finishedAt)
         : null
-      : target.scheduleCron || target.syncOnChange
+      : claimedTarget.scheduleCron || claimedTarget.syncOnChange
         ? finishedAt + syncBackoffMs(nextFailures)
         : null
 
+  const itemsJson = items.length > 0 ? JSON.stringify(items) : null
   const runRow: SyncRunRow = {
-    uuid: crypto.randomUUID(),
-    organizationUuid: target.organizationUuid,
-    targetUuid: target.uuid,
+    uuid: runUuid,
+    organizationUuid: claimedTarget.organizationUuid,
+    targetUuid: claimedTarget.uuid,
     trigger,
     actorUuid,
     status,
     secretsSynced,
     variablesSynced,
     failedCount,
-    items: items.length > 0 ? JSON.stringify(items) : null,
+    items: itemsJson,
+    destination: destAuditJson,
+    changedFields: null,
     error: summaryError,
     startedAt,
     finishedAt,
   }
 
   const statements = [
+    // Update target status and release lease ONLY when both leaseToken and configRevision match.
     db
       .update(schema.ghActionsSyncTargets)
       .set({
         leaseUntil: 0,
+        leaseToken: null,
         lastRunAt: finishedAt,
         lastStatus: status,
         lastError: summaryError,
@@ -359,19 +563,39 @@ export async function executeTargetSync(
           : {}),
         updatedAt: finishedAt,
       })
-      .where(eq(schema.ghActionsSyncTargets.uuid, target.uuid)),
-    db.insert(schema.ghActionsSyncRuns).values(runRow),
-    ...[...retrievedSecretUuids].map((secretUuid) =>
-      db.insert(schema.events).values({
-        uuid: crypto.randomUUID(),
-        eventType: EVENT_SM_SECRET_RETRIEVED,
-        organizationUuid: target.organizationUuid,
-        secretUuid,
-        serviceAccountUuid,
-        actingUserUuid: null,
-        eventDate: finishedAt,
-      }),
-    ),
+      .where(
+        and(
+          eq(schema.ghActionsSyncTargets.uuid, claimedTarget.uuid),
+          eq(schema.ghActionsSyncTargets.leaseToken, leaseToken),
+          eq(schema.ghActionsSyncTargets.configRevision, claimedTarget.configRevision),
+        ),
+      ),
+    // If a concurrent PUT bumped configRevision while this run still held leaseToken, release the
+    // lease without overwriting the updated target fields. Never touches another runner's lease.
+    db
+      .update(schema.ghActionsSyncTargets)
+      .set({ leaseUntil: 0, leaseToken: null })
+      .where(
+        and(
+          eq(schema.ghActionsSyncTargets.uuid, claimedTarget.uuid),
+          eq(schema.ghActionsSyncTargets.leaseToken, leaseToken),
+        ),
+      ),
+    // Finalize the pre-written `started` run audit row.
+    db
+      .update(schema.ghActionsSyncRuns)
+      .set({
+        status,
+        secretsSynced,
+        variablesSynced,
+        failedCount,
+        items: itemsJson,
+        error: summaryError,
+        finishedAt,
+      })
+      .where(eq(schema.ghActionsSyncRuns.uuid, runUuid)),
+    // Bound run history per target so `gh_actions_sync_runs` cannot grow unbounded.
+    pruneTargetRunsStatement(db, claimedTarget.uuid, options.maxRunsPerTarget),
   ]
 
   await runBatch(db, statements as never)
@@ -381,7 +605,7 @@ export async function executeTargetSync(
       'warn',
       'gh_actions_sync.run_failed',
       {
-        target: target.uuid,
+        target: claimedTarget.uuid,
         trigger,
         status,
         failures: nextFailures,
@@ -400,10 +624,12 @@ export async function executeTargetSync(
  */
 export async function sweepGithubActionsSync(
   env: Bindings,
-  options: { fetcher?: Fetcher; resolve?: Resolver; now?: number } = {},
+  options: { fetcher?: Fetcher; resolve?: Resolver; now?: number; clock?: () => number } = {},
 ): Promise<number> {
-  const now = options.now ?? Date.now()
-  const deadline = Date.now() + RUN_BUDGET_MS
+  const clock =
+    options.clock ?? (options.now !== undefined ? () => options.now as number : Date.now)
+  const now = clock()
+  const deadline = clock() + RUN_BUDGET_MS
   const db = createDb(env.DB_PRIMARY ?? env.DB)
 
   const candidates = await db
@@ -448,12 +674,15 @@ export async function sweepGithubActionsSync(
   const queue = [...due]
   const worker = async () => {
     for (let next = queue.shift(); next; next = queue.shift()) {
-      if (Date.now() >= deadline) return
+      const remainingMs = deadline - clock()
+      if (remainingMs <= 0) return
       try {
         const res = await executeTargetSync(env, next.target, next.trigger, null, {
           fetcher: options.fetcher,
           resolve: options.resolve,
           now: options.now,
+          clock: options.clock,
+          runBudgetMs: remainingMs,
         })
         if (res) processed++
       } catch (err) {

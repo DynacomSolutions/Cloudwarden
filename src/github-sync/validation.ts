@@ -286,3 +286,27 @@ export function isApiBaseRetargeted(prevApiBaseUrl: string, nextApiBaseUrl: stri
     normalizeApiBaseUrl(nextApiBaseUrl).toLowerCase()
   )
 }
+
+export interface GithubDestinationRef {
+  apiBaseUrl: string
+  scope: string
+  owner: string
+  repo: string | null
+}
+
+/**
+ * True when an update changes the outbound GitHub destination (`apiBaseUrl`, `scope`, `owner` or
+ * `repo`). Callers must supply a fresh GitHub token on any destination change so a stored token
+ * cannot be reused against a different host, scope, owner or repository.
+ */
+export function isGithubTargetRetargeted(
+  prev: GithubDestinationRef,
+  next: GithubDestinationRef,
+): boolean {
+  return (
+    isApiBaseRetargeted(prev.apiBaseUrl, next.apiBaseUrl) ||
+    prev.scope !== next.scope ||
+    prev.owner !== next.owner ||
+    (prev.repo ?? null) !== (next.repo ?? null)
+  )
+}

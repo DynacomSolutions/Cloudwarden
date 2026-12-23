@@ -7,6 +7,9 @@ import type { OrgVisibility, SyncScope } from './validation'
 const GITHUB_API_VERSION = '2022-11-28'
 const USER_AGENT = 'Cloudwarden-GitHub-Sync/1'
 
+export const GITHUB_REQUEST_TIMEOUT_MS = 10_000
+export const MAX_GITHUB_RESPONSE_BYTES = 16 * 1024
+
 export class GithubSyncError extends Error {
   constructor(
     message: string,
@@ -26,6 +29,14 @@ export interface GithubTargetDestination {
 export interface ActionsPublicKey {
   keyId: string
   key: string
+}
+
+export interface GithubRequestOptions {
+  timeoutMs?: number
+  maxResponseBytes?: number
+  deadlineMs?: number
+  clock?: () => number
+  signal?: AbortSignal
 }
 
 function baseHeaders(token: string, jsonBody = false): Record<string, string> {
@@ -48,39 +59,168 @@ function actionsPrefix(dest: GithubTargetDestination): string {
   return `${base}/orgs/${owner}/actions`
 }
 
+function resolveTimeoutMs(options?: GithubRequestOptions): number {
+  const base = options?.timeoutMs ?? GITHUB_REQUEST_TIMEOUT_MS
+  if (options?.deadlineMs === undefined) return base
+  const now = (options.clock ?? Date.now)()
+  const remaining = options.deadlineMs - now
+  if (remaining <= 0) {
+    throw new GithubSyncError('GitHub Actions sync timed out.')
+  }
+  return Math.min(base, remaining)
+}
+
+/**
+ * Runs a single outbound request with an `AbortController` timer that remains active until
+ * `consume(res, signal)` finishes reading or cancelling the response body.
+ */
+async function withBoundedRequest<T>(
+  fetcher: Fetcher,
+  url: string,
+  init: Omit<RequestInit, 'signal'>,
+  options: GithubRequestOptions | undefined,
+  consume: (res: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const timeoutMs = resolveTimeoutMs(options)
+  const ctl = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    ctl.abort()
+  }, timeoutMs)
+
+  const onExternalAbort = () => ctl.abort()
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timer)
+      throw new GithubSyncError('GitHub Actions sync timed out.')
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
+  let res: Response | null = null
+  try {
+    res = await fetcher(url, { ...init, signal: ctl.signal })
+    return await consume(res, ctl.signal)
+  } catch (err) {
+    if (timedOut || ctl.signal.aborted) {
+      throw new GithubSyncError('GitHub API request timed out.')
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    options?.signal?.removeEventListener('abort', onExternalAbort)
+    if (res?.body && !res.bodyUsed) {
+      await res.body.cancel().catch(() => {})
+    }
+  }
+}
+
+/** Reads a response body as UTF-8 while enforcing `maxBytes` and `signal` abort/timeout. */
+export async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const declared = res.headers.get('content-length')
+  if (declared !== null) {
+    const parsedLen = Number(declared)
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel().catch(() => {})
+      throw new GithubSyncError('GitHub API response exceeded the maximum allowed size.')
+    }
+  }
+  if (!res.body) return ''
+
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+
+  let abortReject: ((err: Error) => void) | null = null
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    abortReject = reject
+  })
+  const onAbort = () => {
+    void reader.cancel().catch(() => {})
+    abortReject?.(new GithubSyncError('GitHub API request timed out.'))
+  }
+  if (signal.aborted) {
+    await reader.cancel().catch(() => {})
+    throw new GithubSyncError('GitHub API request timed out.')
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), abortPromise])
+      if (next.done) break
+      const chunk = next.value
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new GithubSyncError('GitHub API response exceeded the maximum allowed size.')
+      }
+      chunks.push(chunk)
+    }
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    reader.releaseLock()
+  }
+
+  const combined = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    combined.set(c, offset)
+    offset += c.byteLength
+  }
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(combined)
+}
+
 /** Fetches the X25519 public key used to seal Actions secrets for a repository or organisation. */
 export async function fetchActionsPublicKey(
   fetcher: Fetcher,
   dest: GithubTargetDestination,
   githubToken: string,
+  options?: GithubRequestOptions,
 ): Promise<ActionsPublicKey> {
   const url = `${actionsPrefix(dest)}/secrets/public-key`
-  const res = await fetcher(url, {
-    method: 'GET',
-    headers: baseHeaders(githubToken),
-    redirect: 'manual',
-  })
-  if (!res.ok) {
-    throw new GithubSyncError(
-      `GitHub public key request failed with HTTP ${res.status}.`,
-      res.status,
-    )
-  }
-  let body: { key_id?: unknown; key?: unknown }
-  try {
-    body = (await res.json()) as { key_id?: unknown; key?: unknown }
-  } catch {
-    throw new GithubSyncError('GitHub returned an invalid public key response.')
-  }
-  if (
-    typeof body.key_id !== 'string' ||
-    !body.key_id ||
-    typeof body.key !== 'string' ||
-    !body.key
-  ) {
-    throw new GithubSyncError('GitHub public key response is missing key_id or key.')
-  }
-  return { keyId: body.key_id, key: body.key }
+  const maxBytes = options?.maxResponseBytes ?? MAX_GITHUB_RESPONSE_BYTES
+
+  return withBoundedRequest(
+    fetcher,
+    url,
+    {
+      method: 'GET',
+      headers: baseHeaders(githubToken),
+      redirect: 'manual',
+    },
+    options,
+    async (res, signal) => {
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new GithubSyncError(
+          `GitHub public key request failed with HTTP ${res.status}.`,
+          res.status,
+        )
+      }
+      const rawText = await readBoundedResponseText(res, maxBytes, signal)
+      let body: { key_id?: unknown; key?: unknown }
+      try {
+        body = JSON.parse(rawText) as { key_id?: unknown; key?: unknown }
+      } catch {
+        throw new GithubSyncError('GitHub returned an invalid public key response.')
+      }
+      if (
+        typeof body.key_id !== 'string' ||
+        !body.key_id ||
+        typeof body.key !== 'string' ||
+        !body.key
+      ) {
+        throw new GithubSyncError('GitHub public key response is missing key_id or key.')
+      }
+      return { keyId: body.key_id, key: body.key }
+    },
+  )
 }
 
 export interface UpsertSecretInput {
@@ -97,6 +237,7 @@ export async function upsertActionsSecret(
   githubToken: string,
   publicKey: ActionsPublicKey,
   item: UpsertSecretInput,
+  options?: GithubRequestOptions,
 ): Promise<void> {
   const encryptedValue = sealForGithubActions(item.value, publicKey.key)
   const payload: Record<string, unknown> = {
@@ -111,15 +252,23 @@ export async function upsertActionsSecret(
     }
   }
   const url = `${actionsPrefix(dest)}/secrets/${encodeURIComponent(item.name)}`
-  const res = await fetcher(url, {
-    method: 'PUT',
-    headers: baseHeaders(githubToken, true),
-    body: JSON.stringify(payload),
-    redirect: 'manual',
-  })
-  if (!res.ok) {
-    throw new GithubSyncError(`GitHub secret sync failed with HTTP ${res.status}.`, res.status)
-  }
+  await withBoundedRequest(
+    fetcher,
+    url,
+    {
+      method: 'PUT',
+      headers: baseHeaders(githubToken, true),
+      body: JSON.stringify(payload),
+      redirect: 'manual',
+    },
+    options,
+    async (res) => {
+      await res.body?.cancel().catch(() => {})
+      if (!res.ok) {
+        throw new GithubSyncError(`GitHub secret sync failed with HTTP ${res.status}.`, res.status)
+      }
+    },
+  )
 }
 
 export interface UpsertVariableInput {
@@ -138,6 +287,7 @@ export async function upsertActionsVariable(
   dest: GithubTargetDestination,
   githubToken: string,
   item: UpsertVariableInput,
+  options?: GithubRequestOptions,
 ): Promise<void> {
   const payload: Record<string, unknown> = {
     name: item.name,
@@ -155,42 +305,69 @@ export async function upsertActionsVariable(
   const patchUrl = `${prefix}/variables/${encodeURIComponent(item.name)}`
   const postUrl = `${prefix}/variables`
 
-  const patchRes = await fetcher(patchUrl, {
-    method: 'PATCH',
-    headers: baseHeaders(githubToken, true),
-    body,
-    redirect: 'manual',
-  })
-  if (patchRes.ok) return
-  if (patchRes.status !== 404) {
-    throw new GithubSyncError(
-      `GitHub variable update failed with HTTP ${patchRes.status}.`,
-      patchRes.status,
-    )
-  }
-
-  const postRes = await fetcher(postUrl, {
-    method: 'POST',
-    headers: baseHeaders(githubToken, true),
-    body,
-    redirect: 'manual',
-  })
-  if (postRes.ok) return
-  if (postRes.status === 409) {
-    const retryRes = await fetcher(patchUrl, {
+  const patchStatus = await withBoundedRequest(
+    fetcher,
+    patchUrl,
+    {
       method: 'PATCH',
       headers: baseHeaders(githubToken, true),
       body,
       redirect: 'manual',
-    })
-    if (retryRes.ok) return
+    },
+    options,
+    async (res) => {
+      await res.body?.cancel().catch(() => {})
+      return { ok: res.ok, status: res.status }
+    },
+  )
+  if (patchStatus.ok) return
+  if (patchStatus.status !== 404) {
     throw new GithubSyncError(
-      `GitHub variable update failed with HTTP ${retryRes.status}.`,
-      retryRes.status,
+      `GitHub variable update failed with HTTP ${patchStatus.status}.`,
+      patchStatus.status,
+    )
+  }
+
+  const postStatus = await withBoundedRequest(
+    fetcher,
+    postUrl,
+    {
+      method: 'POST',
+      headers: baseHeaders(githubToken, true),
+      body,
+      redirect: 'manual',
+    },
+    options,
+    async (res) => {
+      await res.body?.cancel().catch(() => {})
+      return { ok: res.ok, status: res.status }
+    },
+  )
+  if (postStatus.ok) return
+  if (postStatus.status === 409) {
+    const retryStatus = await withBoundedRequest(
+      fetcher,
+      patchUrl,
+      {
+        method: 'PATCH',
+        headers: baseHeaders(githubToken, true),
+        body,
+        redirect: 'manual',
+      },
+      options,
+      async (res) => {
+        await res.body?.cancel().catch(() => {})
+        return { ok: res.ok, status: res.status }
+      },
+    )
+    if (retryStatus.ok) return
+    throw new GithubSyncError(
+      `GitHub variable update failed with HTTP ${retryStatus.status}.`,
+      retryStatus.status,
     )
   }
   throw new GithubSyncError(
-    `GitHub variable creation failed with HTTP ${postRes.status}.`,
-    postRes.status,
+    `GitHub variable creation failed with HTTP ${postStatus.status}.`,
+    postStatus.status,
   )
 }

@@ -90,6 +90,8 @@ export default defineConfig({
       }),
       // Applied per client address to prelogin, token and register (TASKS #29).
       LOGIN_LIMITER: bindings.rateLimit({ namespace: '1001', simple: { limit: 20, period: 60 } }),
+      // Applied per client address to icon cache misses (120 per minute).
+      ICON_LIMITER: bindings.rateLimit({ namespace: '1002', simple: { limit: 120, period: 60 } }),
       ATTACHMENTS: bindings.r2({
         name: 'cloudwarden-attachments',
       }),
@@ -98,9 +100,10 @@ export default defineConfig({
         exportName: 'NotificationHub',
       }),
     },
-    // Hourly purge of expired Sends and orphaned blobs (TASKS #84) and a daily D1 export to R2 at
-    // 03:17 UTC (TASKS #162, see docs/backup.md). src/scheduled.ts dispatches on the cron string, so
-    // the daily expression must equal BACKUP_CRON in src/backup.ts.
+    // Hourly purge of trashed items older than 30 days, expired Sends and orphaned blobs
+    // (TASKS #84) and a daily D1 export to R2 at 03:17 UTC (TASKS #162, see docs/backup.md).
+    // src/scheduled.ts dispatches on the cron string, so the daily expression must equal
+    // BACKUP_CRON in src/backup.ts.
     triggers: [
       triggers.scheduled({ schedule: '17 * * * *' }),
       triggers.scheduled({ schedule: '17 3 * * *' }),

@@ -288,6 +288,13 @@
       "when": 1798013390382,
       "tag": "0040_sm_doppler_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1798029199986,
+      "tag": "0041_fk_purge_event_indexes",
+      "breakpoints": true
     }
   ]
 }

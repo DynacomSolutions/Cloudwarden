@@ -241,6 +241,27 @@ describe('fetchIcon', () => {
       'https://example.com/dir/a.png',
     ])
   })
+
+  it('stops at </head> and ignores links past 64 KB', () => {
+    const afterHead = parseIconLinks(
+      `<html><head><link rel="icon" href="/in-head.png"></head><body><link rel="icon" href="/in-body.png"></body></html>`,
+      new URL('https://example.com/'),
+    )
+    expect(afterHead.map(String)).toEqual(['https://example.com/in-head.png'])
+
+    const pastCap = `${' '.repeat(65 * 1024)}<link rel="icon" href="/too-late.png">`
+    expect(parseIconLinks(pastCap, new URL('https://example.com/'))).toEqual([])
+  })
+
+  it('parses 64 KB+ hostile unclosed <link input in linear time (< 50 ms)', () => {
+    const base = new URL('https://example.com/')
+    const hostile1 = '<link '.repeat(12_000)
+    const hostile2 = `${'<link '.repeat(12_000)}>`
+    const t0 = performance.now()
+    expect(parseIconLinks(hostile1, base)).toEqual([])
+    expect(parseIconLinks(hostile2, base)).toEqual([])
+    expect(performance.now() - t0).toBeLessThan(50)
+  })
 })
 
 describe('GET /icons/:domain/icon.png', () => {
@@ -323,9 +344,10 @@ describe('GET /icons/:domain/icon.png', () => {
     expect(cached?.headers.get('Cache-Control')).toBe('public, max-age=3600')
   })
 
-  it('rate limits cache misses per client but not cache hits', async () => {
-    let allow = true
-    const limiter = { limit: async () => ({ success: allow }) } as unknown as RateLimit
+  it('rate limits cache misses using ICON_LIMITER and ignores LOGIN_LIMITER', async () => {
+    let allowIcons = true
+    const iconLimiter = { limit: async () => ({ success: allowIcons }) } as unknown as RateLimit
+    const blockedLoginLimiter = { limit: async () => ({ success: false }) } as unknown as RateLimit
     const { fetcher, calls } = recorder(() => png())
     const r = new Hono<Env>().route('/', createIcons(fetcher))
     const pending: Promise<unknown>[] = []
@@ -333,11 +355,12 @@ describe('GET /icons/:domain/icon.png', () => {
       waitUntil: (p: Promise<unknown>) => void pending.push(p),
       passThroughOnException() {},
     } as unknown as ExecutionContext
-    const e = { ...env, LOGIN_LIMITER: limiter }
+    const e = { ...env, LOGIN_LIMITER: blockedLoginLimiter, ICON_LIMITER: iconLimiter }
     const cached = `rl-cached-${crypto.randomUUID().slice(0, 8)}.example.com`
-    await r.request(`/icons/${cached}/icon.png`, {}, e, c2)
+    const first = await r.request(`/icons/${cached}/icon.png`, {}, e, c2)
+    expect(first.status).toBe(200)
     await Promise.all(pending)
-    allow = false
+    allowIcons = false
     const hit = await r.request(`/icons/${cached}/icon.png`, {}, e, c2)
     expect(hit.status).toBe(200)
     const before = calls.length
@@ -349,6 +372,14 @@ describe('GET /icons/:domain/icon.png', () => {
     )
     expect(miss.status).toBe(429)
     expect(calls.length).toBe(before)
+
+    const cpRes = await r.request(
+      `/icons/change-password-uri?uri=rl-cp-${crypto.randomUUID().slice(0, 8)}.example.com`,
+      {},
+      e,
+      c2,
+    )
+    expect(cpRes.status).toBe(429)
   })
 
   it('is disabled when ICONS_ENABLED is false', async () => {

@@ -1,7 +1,7 @@
 // Notification centre (TASKS #231): end user notifications with per user read and deleted state.
 // Wire shapes follow `NotificationViewResponse` in the web client
 // (libs/common/src/vault/notifications/models/notification-view.response.ts).
-import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, or, type SQL } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { createDb, type Db, schema } from '../db'
 import type { Env } from '../env'
@@ -46,27 +46,17 @@ const pushPayload = (n: Notification, s: NotificationState) => {
   }
 }
 
-/** Organisations where the user is a confirmed member. */
-async function confirmedOrgs(db: Db, userUuid: string) {
+/** Condition for the notifications addressed to a user: their own, their organisations', global. */
+function visibleTo(db: Db, userUuid: string) {
+  const n = schema.notifications
   const uo = schema.usersOrganizations
-  const rows = await db
+  const orgs = db
     .select({ id: uo.organizationUuid })
     .from(uo)
     .where(and(eq(uo.userUuid, userUuid), eq(uo.status, Status.Confirmed)))
-  return rows.map((r) => r.id)
-}
-
-/** Condition for the notifications addressed to a user: their own, their organisations', global. */
-async function visibleTo(db: Db, userUuid: string) {
-  const n = schema.notifications
-  const orgs = await confirmedOrgs(db, userUuid)
   return or(
     eq(n.userUuid, userUuid),
-    and(
-      isNull(n.userUuid),
-      orgs.length ? or(isNull(n.organizationUuid), inArray(n.organizationUuid, orgs)) : undefined,
-      orgs.length ? undefined : isNull(n.organizationUuid),
-    ),
+    and(isNull(n.userUuid), or(isNull(n.organizationUuid), inArray(n.organizationUuid, orgs))),
   )
 }
 
@@ -81,23 +71,28 @@ export interface ListOptions {
 export async function listNotifications(db: Db, userUuid: string, o: ListOptions) {
   const n = schema.notifications
   const s = schema.notificationStatus
+  const conditions: (SQL | undefined)[] = [
+    visibleTo(db, userUuid),
+    o.deleted ? isNotNull(s.deletedAt) : isNull(s.deletedAt),
+  ]
+  if (o.read !== undefined) {
+    conditions.push(o.read ? isNotNull(s.readAt) : isNull(s.readAt))
+  }
+  const start = (o.page - 1) * o.pageSize
   const rows = await db
     .select({ n, readAt: s.readAt, deletedAt: s.deletedAt })
     .from(n)
     .leftJoin(s, and(eq(s.notificationUuid, n.uuid), eq(s.userUuid, userUuid)))
-    .where(await visibleTo(db, userUuid))
+    .where(and(...conditions))
     .orderBy(desc(n.priority), desc(n.createdAt), desc(n.uuid))
-  const filtered = rows.filter(
-    (r) =>
-      (o.read === undefined || (r.readAt != null) === o.read) &&
-      (r.deletedAt != null) === (o.deleted ?? false),
-  )
-  const start = (o.page - 1) * o.pageSize
-  const page = filtered.slice(start, start + o.pageSize)
+    .limit(o.pageSize + 1)
+    .offset(start)
+  const hasMore = rows.length > o.pageSize
+  const page = hasMore ? rows.slice(0, o.pageSize) : rows
   return {
     object: 'list',
     data: page.map((r) => notificationJson(r.n, r)),
-    continuationToken: filtered.length > start + o.pageSize ? String(o.page + 1) : null,
+    continuationToken: hasMore ? String(o.page + 1) : null,
   }
 }
 
@@ -109,7 +104,7 @@ export async function findNotification(db: Db, userUuid: string, id: string) {
     .select({ n, readAt: s.readAt, deletedAt: s.deletedAt })
     .from(n)
     .leftJoin(s, and(eq(s.notificationUuid, n.uuid), eq(s.userUuid, userUuid)))
-    .where(and(eq(n.uuid, id), await visibleTo(db, userUuid)))
+    .where(and(eq(n.uuid, id), visibleTo(db, userUuid)))
     .limit(1)
   return row
 }

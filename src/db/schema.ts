@@ -143,7 +143,10 @@ export const authRequests = sqliteTable(
     authenticatedAt: integer('authenticated_at'),
     createdAt: createdAt(),
   },
-  (t) => [index('auth_requests_user_idx').on(t.userUuid)],
+  (t) => [
+    index('auth_requests_user_idx').on(t.userUuid),
+    index('auth_requests_created_idx').on(t.createdAt),
+  ],
 )
 
 export const folders = sqliteTable(
@@ -242,6 +245,7 @@ export const ciphers = sqliteTable(
   (t) => [
     index('ciphers_user_idx').on(t.userUuid),
     index('ciphers_organization_idx').on(t.organizationUuid),
+    index('ciphers_deleted_idx').on(t.deletedAt),
   ],
 )
 
@@ -539,6 +543,7 @@ export const events = sqliteTable(
   },
   (t) => [
     index('events_organization_idx').on(t.organizationUuid),
+    index('events_org_date_idx').on(t.organizationUuid, t.eventDate),
     index('events_user_idx').on(t.userUuid),
     index('events_date_idx').on(t.eventDate),
     index('events_send_idx').on(t.sendUuid),
@@ -772,7 +777,11 @@ export const smSecretVersions = sqliteTable(
       { onDelete: 'set null' },
     ),
   },
-  (t) => [index('sm_secret_versions_secret_idx').on(t.secretUuid, t.versionDate)],
+  (t) => [
+    index('sm_secret_versions_secret_idx').on(t.secretUuid, t.versionDate),
+    index('sm_secret_versions_editor_org_user_idx').on(t.editorOrganizationUserUuid),
+    index('sm_secret_versions_editor_sa_idx').on(t.editorServiceAccountUuid),
+  ],
 )
 
 /** Machine accounts (`service-accounts` on the wire). */
@@ -847,6 +856,8 @@ export const smAccessPolicies = sqliteTable(
   },
   (t) => [
     index('sm_access_policies_organization_idx').on(t.organizationUuid),
+    index('sm_access_policies_org_user_idx').on(t.organizationUserUuid),
+    index('sm_access_policies_group_idx').on(t.groupUuid),
     index('sm_access_policies_project_idx').on(t.grantedProjectUuid),
     index('sm_access_policies_secret_idx').on(t.grantedSecretUuid),
     index('sm_access_policies_granted_sa_idx').on(t.grantedServiceAccountUuid),
@@ -960,6 +971,7 @@ export const notifications = sqliteTable(
   (t) => [
     index('notifications_user_idx').on(t.userUuid),
     index('notifications_organization_idx').on(t.organizationUuid),
+    index('notifications_task_idx').on(t.taskUuid),
   ],
 )
 
@@ -1112,7 +1124,10 @@ export const ssoFlows = sqliteTable(
     consumedAt: integer('consumed_at'),
     createdAt: createdAt(),
   },
-  (t) => [index('sso_flows_created_idx').on(t.createdAt)],
+  (t) => [
+    index('sso_flows_created_idx').on(t.createdAt),
+    index('sso_flows_org_idx').on(t.organizationUuid),
+  ],
 )
 
 /** Authorization codes issued to the client after SSO, redeemed once at the token endpoint. */
@@ -1133,7 +1148,11 @@ export const ssoCodes = sqliteTable(
     usedAt: integer('used_at'),
     createdAt: createdAt(),
   },
-  (t) => [index('sso_codes_created_idx').on(t.createdAt)],
+  (t) => [
+    index('sso_codes_created_idx').on(t.createdAt),
+    index('sso_codes_org_idx').on(t.organizationUuid),
+    index('sso_codes_user_idx').on(t.userUuid),
+  ],
 )
 
 /** SAML assertion IDs already accepted, kept until the assertion would have expired anyway. */

@@ -104,6 +104,7 @@ export const smDopplerSyncItems = sqliteTable(
   },
   (t) => [
     uniqueIndex('sm_doppler_sync_items_config_key_unique').on(t.syncConfigUuid, t.dopplerKey),
+    index('sm_doppler_sync_items_org_idx').on(t.organizationUuid),
     index('sm_doppler_sync_items_secret_idx').on(t.secretUuid),
   ],
 )
@@ -138,5 +139,8 @@ export const smDopplerSyncRuns = sqliteTable(
     startedAt: integer('started_at').notNull(),
     finishedAt: integer('finished_at').notNull(),
   },
-  (t) => [index('sm_doppler_sync_runs_config_idx').on(t.syncConfigUuid, t.startedAt)],
+  (t) => [
+    index('sm_doppler_sync_runs_config_idx').on(t.syncConfigUuid, t.startedAt),
+    index('sm_doppler_sync_runs_org_idx').on(t.organizationUuid),
+  ],
 )

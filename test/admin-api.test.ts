@@ -604,4 +604,93 @@ describe('admin API organisations', () => {
       ),
     ).toBe(true)
   })
+
+  it('erases org events, federation rows, report blobs and bumps member revision on admin delete', async () => {
+    const a = await person('delorgfull', true)
+    const owner = await actor(unique('orgownerfull'))
+    const org = await createOrg(owner, 'Doomed Full')
+    const now = Date.now()
+    // Seed an older org event, a report blob, and a federation invitation row
+    await env.DB.prepare(
+      'INSERT INTO events (uuid, event_type, organization_uuid, event_date) VALUES (?1, ?2, ?3, ?4)',
+    )
+      .bind(crypto.randomUUID(), 1600, org.id, now - 1000)
+      .run()
+    const peerId = crypto.randomUUID()
+    await env.DB.prepare(
+      'INSERT INTO federation_peers (uuid, instance_id, domain, public_key, fingerprint, protocol_version, status, local_approved, remote_approved, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 1, 1, ?7, ?7)',
+    )
+      .bind(peerId, peerId, `peer-${peerId.slice(0, 8)}.example.com`, 'pub', 'fp-1', 'active', now)
+      .run()
+    await env.DB.prepare(
+      'INSERT INTO federation_invitations (uuid, peer_uuid, remote_member_uuid, organization_uuid, organization_name, user_uuid, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)',
+    )
+      .bind(
+        crypto.randomUUID(),
+        peerId,
+        crypto.randomUUID(),
+        org.id,
+        'Doomed Full',
+        owner.uuid,
+        'pending',
+        now,
+      )
+      .run()
+    const reportKey = `org-reports/${org.id}/report-1.bin`
+    await env.ATTACHMENTS.put(reportKey, new Uint8Array([9, 8, 7]))
+    const beforeRev = await env.DB.prepare('SELECT updated_at FROM users WHERE uuid = ?1')
+      .bind(owner.uuid)
+      .first<{ updated_at: number }>()
+    // Make sure member revision is slightly in the past so bump is observable
+    await env.DB.prepare('UPDATE users SET updated_at = ?1 WHERE uuid = ?2')
+      .bind((beforeRev?.updated_at ?? now) - 5000, owner.uuid)
+      .run()
+
+    expect((await a.call(`${P}/organizations/${org.id}`, 'DELETE')).status).toBe(204)
+
+    // Old org event removed; only the AdminEventType.OrganizationDeleted event remains
+    const remainingEvents = (
+      await env.DB.prepare('SELECT event_type FROM events WHERE organization_uuid = ?1')
+        .bind(org.id)
+        .all<{ event_type: number }>()
+    ).results
+    expect(remainingEvents.map((e) => e.event_type)).toEqual([AdminEventType.OrganizationDeleted])
+
+    // Federation invitation removed
+    const fedInv = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM federation_invitations WHERE organization_uuid = ?1',
+    )
+      .bind(org.id)
+      .first<{ n: number }>()
+    expect(fedInv?.n).toBe(0)
+
+    // Member revision bumped
+    const afterRev = await env.DB.prepare('SELECT updated_at FROM users WHERE uuid = ?1')
+      .bind(owner.uuid)
+      .first<{ updated_at: number }>()
+    expect(afterRev?.updated_at).toBeGreaterThan((beforeRev?.updated_at ?? now) - 5000)
+
+    // Report blob deleted
+    expect(await env.ATTACHMENTS.head(reportKey)).toBeNull()
+  })
+
+  it('protects granted instance admins from disable, deauthorize, remove-2fa and delete', async () => {
+    const owner = await person('guardowner', true)
+    const granted = await person('guardadmin', false)
+    await env.DB.prepare(
+      "UPDATE users SET verified_at = ?1, instance_role = 'admin' WHERE uuid = ?2",
+    )
+      .bind(Date.now(), granted.id)
+      .run()
+
+    for (const [method, path] of [
+      ['POST', `${P}/users/${granted.id}/disable`],
+      ['POST', `${P}/users/${granted.id}/deauthorize`],
+      ['POST', `${P}/users/${granted.id}/remove-2fa`],
+      ['DELETE', `${P}/users/${granted.id}`],
+    ] as const) {
+      const res = await owner.call(path, method)
+      expect(res.status, `${method} ${path}`).toBe(400)
+    }
+  })
 })

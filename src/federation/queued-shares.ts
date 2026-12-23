@@ -1,7 +1,7 @@
 // Shares queued behind a workspace that awaits an instance admin's approval (TASKS #382). This
 // module holds the data side: counts, cancellation when the request is declined or expires, the
 // admin summary and the notices. Sending happens in `sharing.ts` once the workspace is active.
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
 import { isAdminUser } from '../admin/security'
 import { createDb, schema } from '../db'
 import { genericEmail } from '../email'
@@ -134,7 +134,25 @@ export const queuedJson = (r: QueuedRow, peerState: string | null) => ({
 
 /** Instance admins that can be told about a new request (verified, holding an instance role). */
 async function instanceAdminEmails(env: Bindings): Promise<string[]> {
-  const rows = await createDb(env.DB).select().from(schema.users)
+  if (env.ADMIN_ENABLED !== 'true') return []
+  const ownerEmails = (env.ADMIN_EMAILS ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+  const roleCond = ownerEmails.length
+    ? or(
+        eq(schema.users.instanceRole, 'admin'),
+        inArray(sql`lower(${schema.users.email})`, ownerEmails),
+      )
+    : eq(schema.users.instanceRole, 'admin')
+  const rows = await createDb(env.DB)
+    .select({
+      email: schema.users.email,
+      verifiedAt: schema.users.verifiedAt,
+      instanceRole: schema.users.instanceRole,
+    })
+    .from(schema.users)
+    .where(and(isNotNull(schema.users.verifiedAt), roleCond))
   return rows.filter((u) => isAdminUser(env, u)).map((u) => u.email)
 }
 

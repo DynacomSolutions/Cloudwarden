@@ -37,8 +37,11 @@ const LEASE_MS = 5 * 60_000
 const MAX_SECRET_VERSIONS = 50
 const MAX_RUNS_PER_CONFIG = 50
 const MAX_CONFIGS_PER_SWEEP = 50
-const SWEEP_CONCURRENCY = 4
+/** Bounded to 2 so the three concurrent minute-cron outbound sweeps stay within Workers' 6-connection cap (2 + 2 + 2). */
+const SWEEP_CONCURRENCY = 2
 const SWEEP_BUDGET_MS = 25_000
+/** Minimum remaining cron budget required to start a new outbound Doppler sync request. */
+export const MIN_SYNC_BUDGET_MS = 2_000
 const BATCH_STATEMENT_LIMIT = 100
 const BACKOFF_BASE_MS = 60_000
 const BACKOFF_MAX_MS = 6 * 3_600_000
@@ -2048,10 +2051,17 @@ export async function syncDopplerConfig(
 /** Cron entry: runs every enabled, due Doppler sync pair within the per-invocation budget. */
 export async function sweepDopplerSyncs(
   env: Bindings,
-  options: { fetcher?: DopplerFetcher; now?: number } = {},
+  options: {
+    fetcher?: DopplerFetcher
+    now?: number
+    clock?: () => number
+    deadline?: number
+  } = {},
 ): Promise<number> {
-  const sweepNow = options.now ?? Date.now()
-  const deadline = Date.now() + SWEEP_BUDGET_MS
+  const clock = options.clock ?? Date.now
+  const sweepNow = options.now ?? clock()
+  const deadline = options.deadline ?? clock() + SWEEP_BUDGET_MS
+  if (deadline - clock() < MIN_SYNC_BUDGET_MS) return 0
   const db = createDb(env.DB)
   const due = await db
     .select()
@@ -2070,11 +2080,13 @@ export async function sweepDopplerSyncs(
   const queue = [...due]
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
-      if (Date.now() >= deadline) return
+      const remainingMs = deadline - clock()
+      if (remainingMs < MIN_SYNC_BUDGET_MS) return
       try {
         await syncDopplerConfig(env, row, {
           trigger: 'scheduled',
           fetcher: options.fetcher,
+          timeoutMs: Math.min(REQUEST_TIMEOUT_MS, remainingMs),
           ...(options.now !== undefined ? { now: options.now } : {}),
         })
         ran++

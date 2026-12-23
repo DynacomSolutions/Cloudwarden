@@ -7,16 +7,115 @@
  *
  * <backup-dir> holds manifest.json and the <table>.NNNN.jsonl part files downloaded from R2. Files are verified
  * against the manifest SHA-256 first. Without --out-dir the SQL goes to stdout; with it, numbered
- * part files are written so each stays small enough for one `cf d1 query --sql` call. Run the parts
- * in order against an empty database that already has the schema migrations applied.
+ * part files are written so each stays small enough for one `cf d1 query --sql @part.sql` call.
+ * Tables are ordered by foreign key dependency and every part starts with `PRAGMA defer_foreign_keys = on;`.
+ * Run the parts in order against an empty database that already has the schema migrations applied.
  */
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
+export const DEFER_FK_PRAGMA = 'PRAGMA defer_foreign_keys = on;'
+export const RESET_INTEGRATION_CURSORS_SQL =
+  'UPDATE "org_integrations" SET "cursor" = COALESCE((SELECT MAX(rowid) FROM "events" WHERE "events"."organization_uuid" = "org_integrations"."organization_uuid"), 0);'
+const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url))
+
+/** Parse table -> Set<parentTable> foreign key edges from Drizzle/SQL migration files. */
+export function parseForeignKeys(migrationsDir = DEFAULT_MIGRATIONS_DIR) {
+  const deps = new Map()
+  if (!migrationsDir || !existsSync(migrationsDir)) return deps
+  const files = readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort()
+  for (const file of files) {
+    const raw = readFileSync(join(migrationsDir, file), 'utf8').replaceAll(/--[^\n]*/g, '')
+    for (const stmt of raw.split(/--> statement-breakpoint|;/)) {
+      const s = stmt.trim()
+      if (!s) continue
+      let m = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/i.exec(s)
+      if (m) {
+        deps.delete(m[1])
+        continue
+      }
+      m =
+        /^ALTER\s+TABLE\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s+RENAME\s+TO\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/i.exec(
+          s,
+        )
+      if (m) {
+        const prev = deps.get(m[1]) ?? new Set()
+        deps.delete(m[1])
+        deps.set(m[2], prev)
+        continue
+      }
+      m = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/i.exec(s)
+      if (m) {
+        const table = m[1]
+        const parents = new Set()
+        for (const ref of s.matchAll(/REFERENCES\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/gi)) {
+          if (ref[1] !== table) parents.add(ref[1])
+        }
+        deps.set(table, parents)
+        continue
+      }
+      m = /^ALTER\s+TABLE\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s+ADD\b/i.exec(s)
+      if (m) {
+        const table = m[1]
+        const parents = deps.get(table) ?? new Set()
+        for (const ref of s.matchAll(/REFERENCES\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/gi)) {
+          if (ref[1] !== table) parents.add(ref[1])
+        }
+        deps.set(table, parents)
+      }
+    }
+  }
+  return deps
+}
+
+/** Topologically sort manifest tables so parent rows are inserted before child rows. */
+export function orderTablesByFk(tables, fkDeps) {
+  const byName = new Map(tables.map((t) => [t.name, t]))
+  const names = [...byName.keys()].sort()
+  const inDegree = new Map()
+  const children = new Map(names.map((n) => [n, []]))
+
+  for (const name of names) {
+    let count = 0
+    for (const parent of fkDeps.get(name) ?? []) {
+      if (byName.has(parent) && parent !== name) {
+        count++
+        children.get(parent).push(name)
+      }
+    }
+    inDegree.set(name, count)
+  }
+
+  const ready = names.filter((n) => inDegree.get(n) === 0)
+  const ordered = []
+  while (ready.length > 0) {
+    const cur = ready.shift()
+    ordered.push(byName.get(cur))
+    for (const child of children.get(cur)) {
+      const next = inDegree.get(child) - 1
+      inDegree.set(child, next)
+      if (next === 0) {
+        ready.push(child)
+        ready.sort()
+      }
+    }
+  }
+
+  // Fallback for any tables involved in a cycle: append deterministically.
+  if (ordered.length < tables.length) {
+    const seen = new Set(ordered.map((t) => t.name))
+    for (const name of names) {
+      if (!seen.has(name)) ordered.push(byName.get(name))
+    }
+  }
+  return ordered
+}
 
 export function sqlValue(v) {
   if (v === null || v === undefined) return 'NULL'
@@ -47,11 +146,13 @@ export function tableStatements(table, jsonl) {
 }
 
 /** Read and verify a backup directory; returns an ordered list of SQL statements. */
-export function buildStatements(dir) {
+export function buildStatements(dir, options = {}) {
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
   if (manifest.version !== 2) throw new Error(`unsupported manifest version ${manifest.version}`)
-  const statements = ['PRAGMA defer_foreign_keys = on;']
-  for (const t of manifest.tables) {
+  const fkDeps = options.fkDeps ?? parseForeignKeys(options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR)
+  const orderedTables = orderTablesByFk(manifest.tables, fkDeps)
+  const statements = [DEFER_FK_PRAGMA]
+  for (const t of orderedTables) {
     if (!IDENT.test(t.name)) throw new Error('invalid table name in manifest')
     let rows = 0
     for (const part of t.parts) {
@@ -69,43 +170,58 @@ export function buildStatements(dir) {
   }
   // Pending and approved login-with-device requests must not survive a restore (older backups held them).
   statements.push('DELETE FROM "auth_requests";')
+  // Reset integration delivery cursors to the restored event rowids so new events are not skipped.
+  statements.push(RESET_INTEGRATION_CURSORS_SQL)
   return statements
 }
 
 export function chunk(statements, maxBytes) {
+  const hasDeferPragma = statements[0] === DEFER_FK_PRAGMA
+  const body = hasDeferPragma ? statements.slice(1) : statements
+  const prefixSize = hasDeferPragma ? DEFER_FK_PRAGMA.length + 1 : 0
   const parts = []
-  let cur = []
-  let size = 0
-  for (const s of statements) {
-    if (cur.length && size + s.length > maxBytes) {
+  let cur = hasDeferPragma ? [DEFER_FK_PRAGMA] : []
+  let size = prefixSize
+  for (const s of body) {
+    const hasBody = cur.length > (hasDeferPragma ? 1 : 0)
+    if (hasBody && size + s.length > maxBytes) {
       parts.push(cur)
-      cur = []
-      size = 0
+      cur = hasDeferPragma ? [DEFER_FK_PRAGMA] : []
+      size = prefixSize
     }
     cur.push(s)
     size += s.length + 1
   }
-  if (cur.length) parts.push(cur)
+  if (cur.length > (hasDeferPragma ? 1 : 0) || (hasDeferPragma && parts.length === 0)) {
+    parts.push(cur)
+  }
   return parts
 }
 
 function main(argv) {
   const args = argv.slice(2)
   const dir = args.find(
-    (a) =>
+    (a, i) =>
       !a.startsWith('--') &&
-      args[args.indexOf(a) - 1] !== '--out-dir' &&
-      args[args.indexOf(a) - 1] !== '--chunk-bytes',
+      args[i - 1] !== '--out-dir' &&
+      args[i - 1] !== '--chunk-bytes' &&
+      args[i - 1] !== '--migrations-dir',
   )
   const opt = (name) => {
     const i = args.indexOf(name)
     return i >= 0 ? args[i + 1] : undefined
   }
   if (!dir) {
-    console.error('usage: restore-backup.mjs <backup-dir> [--out-dir <dir>] [--chunk-bytes <n>]')
+    console.error(
+      'usage: restore-backup.mjs <backup-dir> [--out-dir <dir>] [--chunk-bytes <n>] [--migrations-dir <dir>]',
+    )
     process.exit(2)
   }
-  const statements = buildStatements(resolve(dir))
+  const migrationsDir = opt('--migrations-dir')
+  const statements = buildStatements(
+    resolve(dir),
+    migrationsDir ? { migrationsDir: resolve(migrationsDir) } : undefined,
+  )
   const outDir = opt('--out-dir')
   if (!outDir) {
     process.stdout.write(`${statements.join('\n')}\n`)

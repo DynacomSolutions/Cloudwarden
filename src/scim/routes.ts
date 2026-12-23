@@ -37,6 +37,7 @@ import {
 import { clientKey, overLimit } from '../ratelimit'
 import { sendInvite } from '../routes/org-users'
 import { isUuid } from '../sm/auth'
+import { chunk } from '../vault/ciphers'
 import { matches, parseFilter, ScimError } from './filter'
 import { applyPatch, PATCH_SCHEMA, type PatchOp, scimBool } from './patch'
 
@@ -183,17 +184,15 @@ async function loadGroups(db: Db, orgUuid: string, id?: string) {
     )
   const users = await loadUsers(db, orgUuid)
   const byId = new Map(users.map((u) => [u.m.uuid, u]))
-  const links = groups.length
-    ? await db
+  const links: (typeof schema.groupsUsers.$inferSelect)[] = []
+  for (const part of chunk(groups.map((x) => x.uuid))) {
+    links.push(
+      ...(await db
         .select()
         .from(schema.groupsUsers)
-        .where(
-          inArray(
-            schema.groupsUsers.groupUuid,
-            groups.map((x) => x.uuid),
-          ),
-        )
-    : []
+        .where(inArray(schema.groupsUsers.groupUuid, part))),
+    )
+  }
   return groups.map((group) => ({
     group,
     members: links

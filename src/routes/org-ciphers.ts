@@ -730,16 +730,16 @@ orgCiphers.post('/api/ciphers/bulk-collections', async (c) => {
   await batch(db, [
     ...rows.flatMap((row): unknown[] =>
       body.removeCollections
-        ? [
+        ? chunk(collections).map((part) =>
             db
               .delete(schema.ciphersCollections)
               .where(
                 and(
                   eq(schema.ciphersCollections.cipherUuid, row.uuid),
-                  inArray(schema.ciphersCollections.collectionUuid, collections),
+                  inArray(schema.ciphersCollections.collectionUuid, part),
                 ),
               ),
-          ]
+          )
         : collections.map((collectionUuid) =>
             db
               .insert(schema.ciphersCollections)
@@ -754,15 +754,9 @@ orgCiphers.post('/api/ciphers/bulk-collections', async (c) => {
         cipherUuid: row.uuid,
       }),
     ),
-    db
-      .update(schema.ciphers)
-      .set({ updatedAt: now })
-      .where(
-        inArray(
-          schema.ciphers.uuid,
-          rows.map((r) => r.uuid),
-        ),
-      ),
+    ...chunk(rows.map((r) => r.uuid)).map((part) =>
+      db.update(schema.ciphers).set({ updatedAt: now }).where(inArray(schema.ciphers.uuid, part)),
+    ),
     bumpOrgRevision(db, body.organizationId, now),
   ])
   notifyCiphersChanged(c, await activeMemberIds(db, body.organizationId), now)

@@ -46,6 +46,7 @@ import {
   serviceAccountJson,
 } from '../sm/data'
 import { parseBody } from '../validation'
+import { chunk } from '../vault/ciphers'
 
 export const secretsManager = new Hono<Env>()
 type Ctx = Context<Env>
@@ -274,9 +275,9 @@ const secretSchema = z.object({
 async function writableProjects(db: Db, ctx: SmContext, ids: string[]) {
   const uuids = [...new Set(ids.map((s) => s.toLowerCase()))]
   if (!uuids.every(isUuid)) throw new ApiError(400, 'Invalid project id.')
-  const rows = uuids.length
-    ? await db.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, uuids))
-    : []
+  const rows = await inChunks(uuids, (part) =>
+    db.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, part)),
+  )
   if (rows.length !== uuids.length || rows.some((p) => p.organizationUuid !== ctx.orgUuid)) {
     throw notFound('Project')
   }
@@ -296,34 +297,40 @@ async function validateGrantees(db: Db, ctx: SmContext, kind: Grantee, ids: stri
   let found: { uuid: string }[]
   if (kind === 'user') {
     const uo = schema.usersOrganizations
-    found = await db
-      .select({ uuid: uo.uuid })
-      .from(uo)
-      .where(
-        and(
-          inArray(uo.uuid, uuids),
-          eq(uo.organizationUuid, ctx.orgUuid),
-          eq(uo.accessSecretsManager, true),
-          eq(uo.status, Status.Confirmed),
+    found = await inChunks(uuids, (part) =>
+      db
+        .select({ uuid: uo.uuid })
+        .from(uo)
+        .where(
+          and(
+            inArray(uo.uuid, part),
+            eq(uo.organizationUuid, ctx.orgUuid),
+            eq(uo.accessSecretsManager, true),
+            eq(uo.status, Status.Confirmed),
+          ),
         ),
-      )
+    )
   } else if (kind === 'group') {
-    found = await db
-      .select({ uuid: schema.groups.uuid })
-      .from(schema.groups)
-      .where(
-        and(inArray(schema.groups.uuid, uuids), eq(schema.groups.organizationUuid, ctx.orgUuid)),
-      )
-  } else {
-    found = await db
-      .select({ uuid: schema.smServiceAccounts.uuid })
-      .from(schema.smServiceAccounts)
-      .where(
-        and(
-          inArray(schema.smServiceAccounts.uuid, uuids),
-          eq(schema.smServiceAccounts.organizationUuid, ctx.orgUuid),
+    found = await inChunks(uuids, (part) =>
+      db
+        .select({ uuid: schema.groups.uuid })
+        .from(schema.groups)
+        .where(
+          and(inArray(schema.groups.uuid, part), eq(schema.groups.organizationUuid, ctx.orgUuid)),
         ),
-      )
+    )
+  } else {
+    found = await inChunks(uuids, (part) =>
+      db
+        .select({ uuid: schema.smServiceAccounts.uuid })
+        .from(schema.smServiceAccounts)
+        .where(
+          and(
+            inArray(schema.smServiceAccounts.uuid, part),
+            eq(schema.smServiceAccounts.organizationUuid, ctx.orgUuid),
+          ),
+        ),
+    )
     // Granting a machine account access needs access to that machine account.
     for (const id of uuids)
       if (!serviceAccountAccess(ctx, id).read) throw notFound('Service account')
@@ -359,16 +366,9 @@ async function replacePolicies(
       .from(schema.smAccessPolicies)
       .where(and(grantedColumn(granted), eq(schema.smAccessPolicies.organizationUuid, ctx.orgUuid)))
   ).filter((p) => granteeOf(p) !== null)
-  const statements: unknown[] = before.length
-    ? [
-        db.delete(schema.smAccessPolicies).where(
-          inArray(
-            schema.smAccessPolicies.uuid,
-            before.map((p) => p.uuid),
-          ),
-        ),
-      ]
-    : []
+  const statements: unknown[] = chunk(before.map((p) => p.uuid)).map((part) =>
+    db.delete(schema.smAccessPolicies).where(inArray(schema.smAccessPolicies.uuid, part)),
+  )
   for (const id of ids) {
     const r = byId.get(id) as z.infer<typeof policyRequest>
     if (!r.read && !r.write) continue
@@ -714,15 +714,17 @@ secretsManager.put('/api/secrets/:id', async (c) => {
 async function accessToSecrets(db: Db, orgUuid: string, saUuids: string[]) {
   const out = new Map<string, number>(saUuids.map((s) => [s, 0]))
   if (saUuids.length === 0) return out
-  const policies = await db
-    .select()
-    .from(schema.smAccessPolicies)
-    .where(
-      and(
-        eq(schema.smAccessPolicies.organizationUuid, orgUuid),
-        inArray(schema.smAccessPolicies.serviceAccountUuid, saUuids),
+  const policies = await inChunks(saUuids, (part) =>
+    db
+      .select()
+      .from(schema.smAccessPolicies)
+      .where(
+        and(
+          eq(schema.smAccessPolicies.organizationUuid, orgUuid),
+          inArray(schema.smAccessPolicies.serviceAccountUuid, part),
+        ),
       ),
-    )
+  )
   const links = await db
     .select({ s: schema.smSecretsProjects.secretUuid, p: schema.smSecretsProjects.projectUuid })
     .from(schema.smSecretsProjects)
@@ -946,16 +948,21 @@ secretsManager.post('/api/service-accounts/:id/access-tokens/revoke', async (c) 
   const { ids } = await parseBody(c, z.object({ ids: idList }))
   const db = db_(c)
   const { sa } = await serviceAccountFor(c, db, 'write')
-  const uuids = ids.filter(isUuid).map((s) => s.toLowerCase())
+  const uuids = [...new Set(ids.filter(isUuid).map((s) => s.toLowerCase()))]
   if (uuids.length) {
-    await db
-      .delete(schema.smAccessTokens)
-      .where(
-        and(
-          eq(schema.smAccessTokens.serviceAccountUuid, sa.uuid),
-          inArray(schema.smAccessTokens.uuid, uuids),
-        ),
-      )
+    await batch(
+      db,
+      chunk(uuids).map((part) =>
+        db
+          .delete(schema.smAccessTokens)
+          .where(
+            and(
+              eq(schema.smAccessTokens.serviceAccountUuid, sa.uuid),
+              inArray(schema.smAccessTokens.uuid, part),
+            ),
+          ),
+      ),
+    )
   }
   return c.body(null, 200)
 })
@@ -1228,9 +1235,9 @@ secretsManager.put('/api/service-accounts/:id/granted-policies', async (c) => {
   )
   const ids = [...requests.keys()]
   if (!ids.every(isUuid)) throw new ApiError(400, 'Invalid project id.')
-  const projects = ids.length
-    ? await db.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, ids))
-    : []
+  const projects = await inChunks(ids, (part) =>
+    db.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, part)),
+  )
   if (projects.length !== ids.length || projects.some((p) => p.organizationUuid !== ctx.orgUuid)) {
     throw notFound('Project')
   }
@@ -1666,10 +1673,10 @@ secretsManager.post('/api/secret-versions/delete', async (c) => {
   const ids = await parseBody(c, idList)
   const db = db_(c)
   const rows = await versionsByIds(c, db, ids, 'write')
-  await db.delete(schema.smSecretVersions).where(
-    inArray(
-      schema.smSecretVersions.uuid,
-      rows.map((r) => r.v.uuid),
+  await batch(
+    db,
+    chunk(rows.map((r) => r.v.uuid)).map((part) =>
+      db.delete(schema.smSecretVersions).where(inArray(schema.smSecretVersions.uuid, part)),
     ),
   )
   return c.body(null, 200)

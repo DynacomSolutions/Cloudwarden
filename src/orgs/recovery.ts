@@ -4,6 +4,7 @@ import type { Db } from '../db'
 import { schema } from '../db'
 import { ApiError } from '../errors'
 import { isStandInUser } from '../federation/standin'
+import { chunk } from '../vault/ciphers'
 import { can, type Member, requireMember } from './access'
 import { PolicyType, Role, Status } from './constants'
 import { parseData } from './policies'
@@ -108,30 +109,32 @@ export async function unrecoverableMembers(
   for (const { m, u } of rows) {
     if (isRecoveryExcluded(env, u)) blocked.add(m.uuid)
   }
-  const federated = await db
-    .select({ id: schema.federationMembers.organizationUserUuid })
-    .from(schema.federationMembers)
-    .where(
-      inArray(
-        schema.federationMembers.organizationUserUuid,
-        rows.map((r) => r.m.uuid),
-      ),
-    )
-  for (const f of federated) blocked.add(f.id)
+  for (const part of chunk(rows.map((r) => r.m.uuid))) {
+    const federated = await db
+      .select({ id: schema.federationMembers.organizationUserUuid })
+      .from(schema.federationMembers)
+      .where(inArray(schema.federationMembers.organizationUserUuid, part))
+    for (const f of federated) blocked.add(f.id)
+  }
   const userIds = [...new Set(rows.flatMap((r) => (r.m.userUuid ? [r.m.userUuid] : [])))]
   if (userIds.length) {
-    const others = await db
-      .select({
-        userUuid: schema.usersOrganizations.userUuid,
-        orgUuid: schema.usersOrganizations.organizationUuid,
-      })
-      .from(schema.usersOrganizations)
-      .where(
-        and(
-          inArray(schema.usersOrganizations.userUuid, userIds),
-          ne(schema.usersOrganizations.status, Status.Revoked),
-        ),
+    const others: { userUuid: string | null; orgUuid: string }[] = []
+    for (const part of chunk(userIds)) {
+      others.push(
+        ...(await db
+          .select({
+            userUuid: schema.usersOrganizations.userUuid,
+            orgUuid: schema.usersOrganizations.organizationUuid,
+          })
+          .from(schema.usersOrganizations)
+          .where(
+            and(
+              inArray(schema.usersOrganizations.userUuid, part),
+              ne(schema.usersOrganizations.status, Status.Revoked),
+            ),
+          )),
       )
+    }
     for (const { m } of rows) {
       if (others.some((o) => o.userUuid === m.userUuid && o.orgUuid !== m.organizationUuid)) {
         blocked.add(m.uuid)
@@ -181,18 +184,25 @@ export const recoveryDetailsJson = (
 
 /** Members of `orgUuid` enrolled in account recovery, joined to their accounts. */
 export async function enrolledMembers(db: Db, orgUuid: string, ids: string[]) {
-  if (ids.length === 0) return []
-  return db
-    .select({ m: schema.usersOrganizations, u: schema.users })
-    .from(schema.usersOrganizations)
-    .innerJoin(schema.users, eq(schema.users.uuid, schema.usersOrganizations.userUuid))
-    .where(
-      and(
-        eq(schema.usersOrganizations.organizationUuid, orgUuid),
-        inArray(schema.usersOrganizations.uuid, ids),
-        isNotNull(schema.usersOrganizations.resetPasswordKey),
-      ),
+  const unique = [...new Set(ids)]
+  if (unique.length === 0) return []
+  const out: { m: Member; u: UserRow }[] = []
+  for (const part of chunk(unique)) {
+    out.push(
+      ...(await db
+        .select({ m: schema.usersOrganizations, u: schema.users })
+        .from(schema.usersOrganizations)
+        .innerJoin(schema.users, eq(schema.users.uuid, schema.usersOrganizations.userUuid))
+        .where(
+          and(
+            eq(schema.usersOrganizations.organizationUuid, orgUuid),
+            inArray(schema.usersOrganizations.uuid, part),
+            isNotNull(schema.usersOrganizations.resetPasswordKey),
+          ),
+        )),
     )
+  }
+  return out
 }
 
 /** True when the account has a master password (TDE accounts created by SSO may not). */

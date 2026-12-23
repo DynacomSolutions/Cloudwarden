@@ -11,7 +11,7 @@ import type { Db } from '../db'
 import { schema } from '../db'
 import { loadContext, secretAccess } from '../sm/access'
 import { isUuid } from '../sm/auth'
-import { projectsOfSecrets } from '../sm/data'
+import { inChunks, projectsOfSecrets } from '../sm/data'
 import type { SyncMapping } from './validation'
 
 const DUMMY_HASH = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
@@ -268,19 +268,29 @@ export async function resolveMappedSmSecrets(
     ...new Set(mappings.filter((m) => m.secretId).map((m) => m.secretId as string)),
   ]
 
-  const whereClause =
+  const rows =
     !hasSourceKeyMappings && mappedSecretIds.length > 0
-      ? and(
-          eq(schema.smSecrets.organizationUuid, organizationUuid),
-          isNull(schema.smSecrets.deletedAt),
-          inArray(schema.smSecrets.uuid, mappedSecretIds),
+      ? await inChunks(mappedSecretIds, (part) =>
+          db
+            .select()
+            .from(schema.smSecrets)
+            .where(
+              and(
+                eq(schema.smSecrets.organizationUuid, organizationUuid),
+                isNull(schema.smSecrets.deletedAt),
+                inArray(schema.smSecrets.uuid, part),
+              ),
+            ),
         )
-      : and(
-          eq(schema.smSecrets.organizationUuid, organizationUuid),
-          isNull(schema.smSecrets.deletedAt),
-        )
-
-  const rows = await db.select().from(schema.smSecrets).where(whereClause)
+      : await db
+          .select()
+          .from(schema.smSecrets)
+          .where(
+            and(
+              eq(schema.smSecrets.organizationUuid, organizationUuid),
+              isNull(schema.smSecrets.deletedAt),
+            ),
+          )
   const projectMap =
     rows.length > 0
       ? await projectsOfSecrets(

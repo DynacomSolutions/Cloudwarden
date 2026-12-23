@@ -19,6 +19,7 @@ import {
 import { rateLimit } from '../ratelimit'
 import { hasMasterPassword, isTrustedDevice } from '../sso/decryption'
 import { parseBody } from '../validation'
+import { chunk } from '../vault/ciphers'
 
 export const devices = new Hono<Env>()
 
@@ -258,10 +259,19 @@ devices.post('/api/devices/lost-trust', requireAuth, async (c) => {
 devices.post('/api/devices/untrust', requireAuth, async (c) => {
   const { devices: ids } = await parseBody(c, z.object({ devices: z.array(z.string()).max(500) }))
   if (ids.length > 0) {
-    await createDb(c.env.DB)
-      .update(schema.devices)
-      .set({ ...clearKeys, updatedAt: Date.now() })
-      .where(and(eq(schema.devices.userUuid, c.var.user.uuid), inArray(schema.devices.uuid, ids)))
+    const db = createDb(c.env.DB)
+    const now = Date.now()
+    await runBatch(
+      db,
+      chunk([...new Set(ids)]).map((part) =>
+        db
+          .update(schema.devices)
+          .set({ ...clearKeys, updatedAt: now })
+          .where(
+            and(eq(schema.devices.userUuid, c.var.user.uuid), inArray(schema.devices.uuid, part)),
+          ),
+      ),
+    )
   }
   return c.body(null, 200)
 })

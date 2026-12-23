@@ -63,6 +63,7 @@ import {
 } from '../orgs/subscription'
 import { batch } from '../orgs/util'
 import { normalizeKeys } from '../validation'
+import { chunk } from '../vault/ciphers'
 import { sendInvite } from './org-users'
 
 type Ctx = Context<Env>
@@ -558,12 +559,15 @@ async function loadGroup(db: Db, orgUuid: string, id: string) {
 
 async function groupJson(db: Db, groups: GroupRow[]) {
   const ids = groups.map((g) => g.uuid)
-  const grants = ids.length
-    ? await db
+  const grants: (typeof schema.collectionsGroups.$inferSelect)[] = []
+  for (const part of chunk(ids)) {
+    grants.push(
+      ...(await db
         .select()
         .from(schema.collectionsGroups)
-        .where(inArray(schema.collectionsGroups.groupUuid, ids))
-    : []
+        .where(inArray(schema.collectionsGroups.groupUuid, part))),
+    )
+  }
   return groups.map((g) => ({
     object: 'group',
     id: g.uuid,
@@ -728,12 +732,15 @@ async function loadCollection(db: Db, orgUuid: string, id: string) {
 
 async function collectionJson(db: Db, cols: CollectionRow[]) {
   const ids = cols.map((x) => x.uuid)
-  const grants = ids.length
-    ? await db
+  const grants: (typeof schema.collectionsGroups.$inferSelect)[] = []
+  for (const part of chunk(ids)) {
+    grants.push(
+      ...(await db
         .select()
         .from(schema.collectionsGroups)
-        .where(inArray(schema.collectionsGroups.collectionUuid, ids))
-    : []
+        .where(inArray(schema.collectionsGroups.collectionUuid, part))),
+    )
+  }
   return cols.map((col) => ({
     object: 'collection',
     id: col.uuid,

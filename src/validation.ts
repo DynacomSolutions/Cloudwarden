@@ -16,9 +16,20 @@ export function normalizeKeys(value: unknown, depth = 2): unknown {
   return value
 }
 
+/** Default maximum size for JSON request bodies (1 MiB). */
+export const DEFAULT_MAX_JSON_BYTES = 1024 * 1024
+
+/** Minimum PBKDF2 iterations for new accounts and KDF changes (OWASP / Bitwarden floor). */
+export const MIN_PBKDF2_ITERATIONS = 600_000
+/** Lower PBKDF2 bound kept only for existing legacy accounts. */
+export const LEGACY_MIN_PBKDF2_ITERATIONS = 5000
+
+const measuredBodyBytes = new WeakMap<Request, number>()
+
 /**
  * Refuses a body over `max` bytes before it is read: by Content-Length, and for bodies without
- * one by counting a copy of the stream, which stops at the cap. Hono keeps the body for later reads.
+ * one by counting a copy of the stream, which stops at the cap. Hono keeps the body for later
+ * reads, and repeated checks on the same request reuse the measured byte count.
  */
 export async function assertBodyWithin(
   c: Context<Env>,
@@ -26,8 +37,20 @@ export async function assertBodyWithin(
   tooBig = () => new ApiError(400, 'You cannot import this much data at once.'),
 ) {
   const declared = c.req.header('Content-Length')
-  if (declared != null && Number(declared) > max) throw tooBig()
-  if (declared != null || !c.req.raw.body) return
+  if (declared != null) {
+    const trimmed = declared.trim()
+    if (/^\d+$/.test(trimmed)) {
+      if (Number(trimmed) > max) throw tooBig()
+      return
+    }
+  }
+  if (!c.req.raw.body) return
+  const cached = measuredBodyBytes.get(c.req.raw)
+  if (cached !== undefined) {
+    if (cached > max) throw tooBig()
+    return
+  }
+  if (c.req.raw.bodyUsed) return
   const reader = c.req.raw.clone().body?.getReader()
   let seen = 0
   while (reader) {
@@ -39,15 +62,22 @@ export async function assertBodyWithin(
       throw tooBig()
     }
   }
+  measuredBodyBytes.set(c.req.raw, seen)
 }
 
-/** Parses and validates a JSON body. Throws ApiError 400 with field errors. */
+const defaultTooLarge = () => new ApiError(413, 'Request body is too large.')
+
+/** Parses and validates a JSON body. Throws ApiError 400 with field errors or 413 if oversized. */
 export async function parseBody<S extends z.ZodType>(
   c: Context<Env>,
   schema: S,
   maxBytes?: number,
 ): Promise<z.infer<S>> {
-  if (maxBytes != null) await assertBodyWithin(c, maxBytes)
+  if (maxBytes != null) {
+    await assertBodyWithin(c, maxBytes)
+  } else {
+    await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, defaultTooLarge)
+  }
   const raw = await c.req.json().catch(() => null)
   const parsed = schema.safeParse(normalizeKeys(raw))
   if (!parsed.success) {
@@ -69,10 +99,11 @@ export interface KdfParams {
 }
 
 /** Returns an error message if the KDF settings are outside the accepted bounds. */
-export function kdfProblem(k: KdfParams): string | null {
+export function kdfProblem(k: KdfParams, opts?: { allowLegacy?: boolean }): string | null {
   if (k.kdf === 0) {
-    if (k.kdfIterations < 5000 || k.kdfIterations > 2_000_000) {
-      return 'KDF iterations must be between 5000 and 2000000.'
+    const min = opts?.allowLegacy ? LEGACY_MIN_PBKDF2_ITERATIONS : MIN_PBKDF2_ITERATIONS
+    if (k.kdfIterations < min || k.kdfIterations > 2_000_000) {
+      return `KDF iterations must be between ${min} and 2000000.`
     }
     return null
   }

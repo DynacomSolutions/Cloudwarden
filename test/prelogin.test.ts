@@ -21,11 +21,11 @@ it.each(['/api/accounts/prelogin', '/identity/accounts/prelogin'])(
 )
 
 it('returns the stored PBKDF2 settings', async () => {
-  await registerUser('pbkdf@example.com', { kdfIterations: 123456 })
+  await registerUser('pbkdf@example.com', { kdfIterations: 700000 })
   const res = await post('/identity/accounts/prelogin', { email: 'PBKDF@example.com' })
   expect(await res.json()).toEqual({
     kdf: 0,
-    kdfIterations: 123456,
+    kdfIterations: 700000,
     kdfMemory: null,
     kdfParallelism: null,
   })

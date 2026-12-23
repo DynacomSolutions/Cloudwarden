@@ -1,0 +1,346 @@
+// Doppler inbound sync API for Secrets Manager (mo-fd4hu9).
+// Owners and admins with Secrets Manager access manage one-way Doppler (project, config) ->
+// Secrets Manager project pairs, trigger syncs and inspect conflict/divergence reports.
+import { and, eq } from 'drizzle-orm'
+import type { Context } from 'hono'
+import { Hono } from 'hono'
+import { z } from 'zod'
+import { createDb, type Db, schema } from '../db'
+import type { Env } from '../env'
+import { ApiError } from '../errors'
+import { isStandInUser } from '../federation/standin'
+import { isAdminRole, requireMember } from '../orgs/access'
+import { authOnce } from '../orgs/util'
+import { overLimit, tooManyRequests } from '../ratelimit'
+import { isUuid } from '../sm/auth'
+import { list } from '../sm/data'
+import {
+  configJson,
+  DopplerSyncBusyError,
+  dopplerServiceTokenSchema,
+  dopplerSlugSchema,
+  listSyncItems,
+  listSyncRuns,
+  nextScheduledSync,
+  openDopplerSecrets,
+  organizationKeySchema,
+  scheduleCronSchema,
+  sealDopplerSecrets,
+  syncDopplerConfig,
+} from '../sm/doppler'
+import { parseBody } from '../validation'
+
+export const smDopplerSync = new Hono<Env>()
+
+const BASE = '/api/organizations/:orgId/sm/doppler-syncs'
+smDopplerSync.use(BASE, authOnce)
+smDopplerSync.use(`${BASE}/*`, authOnce)
+
+type Ctx = Context<Env>
+
+const uuidParam = (c: Ctx, name: string) => {
+  const v = c.req.param(name) ?? ''
+  if (!isUuid(v)) throw new ApiError(404, 'Not found.')
+  return v.toLowerCase()
+}
+
+/** Owners and admins with Secrets Manager access; outsiders get 404, others get 403. */
+async function requireSmAdmin(c: Ctx) {
+  if (isStandInUser(c.var.user)) {
+    throw new ApiError(403, 'You do not have permission to do this.')
+  }
+  const orgUuid = uuidParam(c, 'orgId')
+  const primaryDb = createDb(c.env.DB_PRIMARY ?? c.env.DB)
+  const member = await requireMember(primaryDb, c.var.user.uuid, orgUuid)
+  if (!isAdminRole(member) || !member.accessSecretsManager) {
+    throw new ApiError(
+      403,
+      'Only owners and admins with Secrets Manager access can manage Doppler sync.',
+    )
+  }
+  return { orgUuid, member }
+}
+
+async function assertProjectInOrg(db: Db, orgUuid: string, projectId: string): Promise<string> {
+  if (!isUuid(projectId)) {
+    throw new ApiError(400, 'The request is invalid.', { projectId: ['Invalid project id.'] })
+  }
+  const uuid = projectId.toLowerCase()
+  const [project] = await db
+    .select({ uuid: schema.smProjects.uuid })
+    .from(schema.smProjects)
+    .where(and(eq(schema.smProjects.uuid, uuid), eq(schema.smProjects.organizationUuid, orgUuid)))
+    .limit(1)
+  if (!project) throw new ApiError(404, 'Project not found.')
+  return uuid
+}
+
+async function loadConfig(db: Db, orgUuid: string, id: string) {
+  const [row] = await db
+    .select()
+    .from(schema.smDopplerSyncConfigs)
+    .where(
+      and(
+        eq(schema.smDopplerSyncConfigs.uuid, id),
+        eq(schema.smDopplerSyncConfigs.organizationUuid, orgUuid),
+      ),
+    )
+    .limit(1)
+  if (!row) throw new ApiError(404, 'Doppler sync configuration not found.')
+  return row
+}
+
+const optionalTrimmed = (schema_: z.ZodType<string>) =>
+  z.preprocess((v) => (v === '' || v === null || v === undefined ? null : v), schema_.nullable())
+
+const createSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  projectId: z.string().trim().min(1),
+  dopplerProject: dopplerSlugSchema,
+  dopplerConfig: dopplerSlugSchema,
+  serviceToken: dopplerServiceTokenSchema,
+  organizationKey: organizationKeySchema,
+  keyAllowlist: z.array(z.string().trim().min(1).max(256)).max(500).nullish(),
+  keyPrefix: optionalTrimmed(z.string().trim().min(1).max(128)).optional(),
+  includeDopplerMeta: z.boolean().nullish(),
+  enabled: z.boolean().nullish(),
+  scheduleCron: optionalTrimmed(scheduleCronSchema).optional(),
+})
+
+const updateSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  projectId: z.string().trim().min(1).optional(),
+  dopplerProject: dopplerSlugSchema,
+  dopplerConfig: dopplerSlugSchema,
+  serviceToken: optionalTrimmed(dopplerServiceTokenSchema).optional(),
+  organizationKey: optionalTrimmed(organizationKeySchema).optional(),
+  keyAllowlist: z.array(z.string().trim().min(1).max(256)).max(500).nullish(),
+  keyPrefix: optionalTrimmed(z.string().trim().min(1).max(128)).optional(),
+  includeDopplerMeta: z.boolean().nullish(),
+  enabled: z.boolean().nullish(),
+  scheduleCron: optionalTrimmed(scheduleCronSchema).optional(),
+})
+
+const triggerSchema = z.object({
+  forceOverwriteKeys: z.array(z.string().trim().min(1).max(256)).max(500).nullish(),
+  forceOverwriteAll: z.boolean().nullish(),
+})
+
+function normalizeAllowlist(items: string[] | null | undefined): string | null {
+  if (!items || items.length === 0) return null
+  return JSON.stringify([...new Set(items)].sort())
+}
+
+function isUniqueConflict(err: unknown): boolean {
+  for (let e: unknown = err, depth = 0; e && depth < 5; depth++) {
+    const text = e instanceof Error ? e.message : String(e)
+    if (/sm_doppler_sync_configs_unique|UNIQUE constraint failed/i.test(text)) return true
+    e = e instanceof Error ? e.cause : undefined
+  }
+  return false
+}
+
+smDopplerSync.get(BASE, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const db = createDb(c.env.DB)
+  const rows = await db
+    .select()
+    .from(schema.smDopplerSyncConfigs)
+    .where(eq(schema.smDopplerSyncConfigs.organizationUuid, orgUuid))
+    .orderBy(schema.smDopplerSyncConfigs.name)
+  return c.json(list(rows.map(configJson)))
+})
+
+smDopplerSync.post(BASE, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const body = await parseBody(c, createSchema)
+  const db = createDb(c.env.DB)
+  const projectUuid = await assertProjectInOrg(db, orgUuid, body.projectId)
+
+  const uuid = crypto.randomUUID()
+  const now = Date.now()
+  const enabled = body.enabled !== false
+  const scheduleCron = body.scheduleCron ?? null
+  const nextSyncAt = nextScheduledSync(enabled, scheduleCron, now)
+  const sealedSecrets = await sealDopplerSecrets(c.env, uuid, {
+    serviceToken: body.serviceToken,
+    organizationKey: body.organizationKey,
+  })
+
+  try {
+    await db.insert(schema.smDopplerSyncConfigs).values({
+      uuid,
+      organizationUuid: orgUuid,
+      projectUuid,
+      name: body.name,
+      dopplerProject: body.dopplerProject,
+      dopplerConfig: body.dopplerConfig,
+      sealedSecrets,
+      keyAllowlist: normalizeAllowlist(body.keyAllowlist),
+      keyPrefix: body.keyPrefix ?? null,
+      includeDopplerMeta: body.includeDopplerMeta === true,
+      enabled,
+      scheduleCron,
+      nextSyncAt,
+      createdAt: now,
+      updatedAt: now,
+    })
+  } catch (err) {
+    if (isUniqueConflict(err)) {
+      throw new ApiError(
+        409,
+        'A Doppler sync configuration for this project and Doppler config already exists.',
+      )
+    }
+    throw err
+  }
+  return c.json(configJson(await loadConfig(db, orgUuid, uuid)))
+})
+
+smDopplerSync.get(`${BASE}/:id`, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+  return c.json(configJson(row))
+})
+
+smDopplerSync.put(`${BASE}/:id`, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const body = await parseBody(c, updateSchema)
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+
+  const targetProjectUuid = body.projectId
+    ? await assertProjectInOrg(db, orgUuid, body.projectId)
+    : row.projectUuid
+  if (targetProjectUuid !== row.projectUuid) {
+    const [tracked] = await db
+      .select({ uuid: schema.smDopplerSyncItems.uuid })
+      .from(schema.smDopplerSyncItems)
+      .where(eq(schema.smDopplerSyncItems.syncConfigUuid, row.uuid))
+      .limit(1)
+    if (tracked) {
+      throw new ApiError(409, 'Cannot change the target project after secrets have been synced.')
+    }
+  }
+
+  const retargeted =
+    body.dopplerProject !== row.dopplerProject || body.dopplerConfig !== row.dopplerConfig
+  if (retargeted && !body.serviceToken) {
+    throw new ApiError(400, 'The request is invalid.', {
+      serviceToken: [
+        'Enter a Doppler service token again when changing the Doppler project or config.',
+      ],
+    })
+  }
+
+  const stored = await openDopplerSecrets(c.env, row.uuid, row.sealedSecrets)
+  const nextSecrets = {
+    serviceToken: body.serviceToken ?? stored.serviceToken,
+    organizationKey: body.organizationKey ?? stored.organizationKey,
+  }
+  const now = Date.now()
+  const enabled = body.enabled !== false
+  const scheduleCron = body.scheduleCron ?? null
+  const nextSyncAt = nextScheduledSync(enabled, scheduleCron, now)
+
+  try {
+    await db
+      .update(schema.smDopplerSyncConfigs)
+      .set({
+        projectUuid: targetProjectUuid,
+        name: body.name,
+        dopplerProject: body.dopplerProject,
+        dopplerConfig: body.dopplerConfig,
+        sealedSecrets: await sealDopplerSecrets(c.env, row.uuid, nextSecrets),
+        keyAllowlist: normalizeAllowlist(body.keyAllowlist),
+        keyPrefix: body.keyPrefix ?? null,
+        includeDopplerMeta: body.includeDopplerMeta === true,
+        enabled,
+        scheduleCron,
+        nextSyncAt,
+        failureCount: 0,
+        lastSyncError: null,
+        updatedAt: now,
+      })
+      .where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid))
+  } catch (err) {
+    if (isUniqueConflict(err)) {
+      throw new ApiError(
+        409,
+        'A Doppler sync configuration for this project and Doppler config already exists.',
+      )
+    }
+    throw err
+  }
+  return c.json(configJson(await loadConfig(db, orgUuid, row.uuid)))
+})
+
+smDopplerSync.delete(`${BASE}/:id`, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+  await db.delete(schema.smDopplerSyncConfigs).where(eq(schema.smDopplerSyncConfigs.uuid, row.uuid))
+  return c.body(null, 200)
+})
+
+smDopplerSync.post(`${BASE}/:id/sync`, async (c) => {
+  const { orgUuid, member } = await requireSmAdmin(c)
+  if (await overLimit(c, 'doppler-sync', `${c.var.user.uuid}:${orgUuid}`)) {
+    return tooManyRequests(c)
+  }
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+
+  // Allow an empty body (default safe sync without force-overwrite) or an explicit JSON body.
+  const text = await c.req.text()
+  let parsed: z.infer<typeof triggerSchema> = {}
+  if (text.trim().length > 0) {
+    let raw: unknown
+    try {
+      raw = JSON.parse(text)
+    } catch {
+      throw new ApiError(400, 'Invalid JSON body')
+    }
+    const res = triggerSchema.safeParse(raw)
+    if (!res.success) {
+      const errors: Record<string, string[]> = {}
+      for (const issue of res.error.issues) {
+        const key = issue.path.join('.') || 'body'
+        errors[key] = [...(errors[key] ?? []), issue.message]
+      }
+      throw new ApiError(400, 'The request is invalid.', errors)
+    }
+    parsed = res.data
+  }
+
+  try {
+    const result = await syncDopplerConfig(c.env, row, {
+      trigger: 'manual',
+      triggeredByUserUuid: c.var.user.uuid,
+      triggeredByMemberUuid: member.uuid,
+      forceOverwriteKeys: parsed.forceOverwriteKeys ?? [],
+      forceOverwriteAll: parsed.forceOverwriteAll === true,
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof DopplerSyncBusyError) throw new ApiError(409, err.message)
+    throw err
+  }
+})
+
+smDopplerSync.get(`${BASE}/:id/runs`, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+  const rawLimit = Number.parseInt(c.req.query('limit') ?? '20', 10)
+  const limit = Number.isFinite(rawLimit) ? rawLimit : 20
+  return c.json(list(await listSyncRuns(db, row.uuid, limit)))
+})
+
+smDopplerSync.get(`${BASE}/:id/items`, async (c) => {
+  const { orgUuid } = await requireSmAdmin(c)
+  const db = createDb(c.env.DB)
+  const row = await loadConfig(db, orgUuid, uuidParam(c, 'id'))
+  return c.json(list(await listSyncItems(db, row.uuid)))
+})

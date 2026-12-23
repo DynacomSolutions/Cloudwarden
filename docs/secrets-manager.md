@@ -247,6 +247,18 @@ Shapes come from `apis/secret_versions_api.rs`, `apis/secrets_manager_porting_ap
   `GET /sm/events/service-accounts/{id}` with paging. Specs: `sm-access-events.spec.ts`, `sm-import.spec.ts`,
   `sm-secret-versions-dialog.component.spec.ts`, `sm-secrets-page.spec.ts`.
 
+## Doppler inbound sync
+
+Owners and admins with Secrets Manager access can configure one-way sync pairs from Doppler into Secrets Manager projects (`src/sm/doppler.ts`, `src/routes/sm-doppler-sync.ts`, migration `0039`).
+
+- Each pair links a Doppler `(dopplerProject, dopplerConfig)` to one Secrets Manager project.
+- Cloudwarden stores the read-only Doppler service token (`dp.st.*`) and the 64 byte organisation symmetric key sealed at rest with AES-256-GCM (`src/orgs/sealed.ts`, under `DATA_ENCRYPTION_KEY`). Secrets are never returned or logged.
+- During a sync run, Cloudwarden pulls secrets from `https://api.doppler.com/v3/configs/config/secrets/download?format=json`, filters out Doppler metadata keys (`DOPPLER_PROJECT`, `DOPPLER_ENVIRONMENT`, `DOPPLER_CONFIG`) by default plus optional `keyPrefix` and `keyAllowlist` filters, encrypts each secret into Bitwarden Type 2 EncStrings (`src/sm/encstring.ts`), and writes changes atomically via `db.batch()`.
+- Sync runs on the one-minute Worker cron (`* * * * *`) according to each pair's optional five-field UTC `scheduleCron`, and can be triggered manually via `POST /api/organizations/{orgId}/sm/doppler-syncs/{id}/sync`.
+- **Conflict safety:** Cloudwarden tracks the last synced Doppler value hash, the last synced ciphertext hash and the synced secret revision timestamp for every key (`sm_doppler_sync_items`). If a secret is edited, trashed, deleted or moved locally in Cloudwarden, or if a pre-existing local secret shares the key name, sync skips overwriting that key by default and records a structured conflict report (`sm_doppler_sync_runs`). Manual triggers may explicitly pass `forceOverwriteKeys` or `forceOverwriteAll: true` to adopt Doppler's value while preserving the previous value in `sm_secret_versions`.
+- Keys removed from Doppler are never deleted automatically from Cloudwarden; they are marked `removed_upstream` and reported.
+- Sync writes bump `secrets_revision_date` and record Secrets Manager events (`2101`, `2102`, `2105`) with `systemUser: 4`.
+
 ## Not implemented (deferred)
 
 - Machine account token refresh: tokens are re-issued by logging in again, as the SDK does.

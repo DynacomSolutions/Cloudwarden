@@ -73,6 +73,8 @@ export default defineConfig({
       // D1 Sessions API wrapper, off by default; needs read replication (docs/d1-sessions.md).
       D1_SESSIONS: bindings.text(env.D1_SESSIONS || 'false'),
       ICONS_ENABLED: bindings.text(env.ICONS_ENABLED || 'true'),
+      // Audit event retention in days (default 365; set 0 to disable pruning; docs/events.md).
+      EVENT_RETENTION_DAYS: bindings.text(env.EVENT_RETENTION_DAYS || '365'),
       // Federated organisations, off by default (docs/federation.md).
       FEDERATION_ENABLED: bindings.text(env.FEDERATION_ENABLED || 'false'),
       MAIL_FROM: bindings.text(env.MAIL_FROM || 'Cloudwarden <noreply@example.com>'),
@@ -101,7 +103,8 @@ export default defineConfig({
       }),
     },
     // Hourly purge of trashed items older than 30 days, expired Sends and orphaned blobs
-    // (TASKS #84) and a daily D1 export to R2 at 03:17 UTC (TASKS #162, see docs/backup.md).
+    // (TASKS #84, plus resuming any checkpointed backup) and a daily event retention prune + D1
+    // export to R2 at 03:17 UTC (TASKS #162, see docs/backup.md and docs/events.md).
     // src/scheduled.ts dispatches on the cron string, so the daily expression must equal
     // BACKUP_CRON in src/backup.ts.
     triggers: [

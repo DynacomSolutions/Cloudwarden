@@ -5,18 +5,46 @@ import { errorKind, log } from './log'
 
 /**
  * Scheduled D1 export to R2 (TASKS #162). Each run writes JSONL part files (about 5 MB each, so memory
- * stays bounded) per table plus a manifest under `backups/<YYYY-MM-DD>/run-<epoch seconds>/`. The
- * manifest is written last, so a run directory without one is incomplete. Reads are paged and are
+ * stays bounded) per table plus a manifest under `backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/`.
+ * The manifest is written last, so a run directory without one is incomplete. Reads are paged and are
  * not a point-in-time snapshot. Backups hold encrypted vault data and password hashes: keep the
  * bucket private.
  */
 
 export const BACKUP_PREFIX = 'backups/'
+export const BACKUP_CHECKPOINT_KEY = `${BACKUP_PREFIX}.in-progress.json`
+export const BACKUP_LOCK_KEY = `${BACKUP_PREFIX}.lock`
 export const RETENTION_DAYS = 14
 /** Cron expression (see cloudflare.config.ts) that triggers the export; other crons skip it. */
 export const BACKUP_CRON = '17 3 * * *'
-export const PAGE_SIZE = 500
+export const PAGE_SIZE = 2000
+/** Smaller page size for tables with large encrypted payloads so a single page cannot OOM a Worker. */
+export const WIDE_TABLE_PAGE_SIZE = 200
+export const WIDE_TABLES = new Set([
+  'ciphers',
+  'sends',
+  'organizations',
+  'users',
+  'org_integrations',
+  'pam_rotations',
+  'sm_secrets',
+])
 export const PART_BYTES = 5 * 1024 * 1024
+/**
+ * Maximum D1 queries per daily invocation before saving a checkpoint to R2 and resuming on the next
+ * scheduled trigger. Leaves headroom below Cloudflare's 1,000 D1 queries/invocation paid cap.
+ */
+export const MAX_QUERIES_PER_RUN = 600
+/** Lower D1 query cap on hourly resumes to leave headroom for purge and federation resync. */
+export const MAX_QUERIES_PER_HOURLY_RESUME = 400
+/** Wall-clock budget per invocation before checkpointing to R2. */
+export const MAX_STEP_MS = 20_000
+/** Abandon and clean up an incomplete checkpoint older than 24 hours so backups never wedge. */
+export const CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000
+/** Stale R2 lease expiry so a crashed invocation cannot block subsequent backups. */
+export const LOCK_TTL_MS = 10 * 60 * 1000
+/** Strict format for backup run prefixes under `backups/`. */
+export const BACKUP_RUN_PREFIX_RE = /^backups\/\d{4}-\d{2}-\d{2}\/run-\d+(?:-[0-9a-f]+)?\/$/
 
 /**
  * Credentials that must not be copied into backups. The value written instead keeps NOT NULL
@@ -69,6 +97,65 @@ export interface BackupResult {
   tables: number
   rows: number
   deleted: number
+  completed: boolean
+}
+
+export interface BackupCheckpoint {
+  version: 2
+  prefix: string
+  startedAt: string
+  updatedAt: string
+  tableNames: string[]
+  tableIndex: number
+  afterRowid: number
+  completedTables: ManifestTable[]
+  currentParts: ManifestPart[]
+  currentRows: number
+}
+
+export interface ExportStepOptions {
+  pageSize?: number
+  partBytes?: number
+  /** When given, legacy plain user and 2FA secrets are encrypted first so no backup holds one. */
+  env?: Bindings
+  /** Maximum D1 queries to run in this invocation before checkpointing to R2. */
+  maxQueries?: number
+  /** Maximum wall-clock milliseconds to run in this invocation before checkpointing to R2. */
+  maxStepMs?: number
+  /** Clock function used for wall-clock step budget checks (defaults to `Date.now`). */
+  clock?: () => number
+  /** Maximum age of a saved checkpoint before it is discarded as stale. */
+  checkpointTtlMs?: number
+  /** Maximum age of an R2 backup lease before another invocation may take it over. */
+  lockTtlMs?: number
+  /** Whether to load/save checkpoints and acquire the R2 lease (`true` for scheduled runs). */
+  resume?: boolean
+}
+
+export type ExportStepResult =
+  | {
+      completed: true
+      prefix: string
+      manifest: Manifest
+      queriesUsed: number
+    }
+  | {
+      completed: false
+      prefix: string
+      manifest: null
+      checkpoint: BackupCheckpoint | null
+      queriesUsed: number
+      skipped?: boolean
+    }
+
+export interface RunBackupOptions {
+  pageSize?: number
+  partBytes?: number
+  maxQueries?: number
+  maxStepMs?: number
+  clock?: () => number
+  checkpointTtlMs?: number
+  lockTtlMs?: number
 }
 
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
@@ -126,8 +213,351 @@ export function backupDate(now: Date): string {
   return now.toISOString().slice(0, 10)
 }
 
+function randomHex(bytes = 4): string {
+  const buf = new Uint8Array(bytes)
+  crypto.getRandomValues(buf)
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 export function runPrefix(now: Date): string {
-  return `${BACKUP_PREFIX}${backupDate(now)}/run-${Math.floor(now.getTime() / 1000)}/`
+  return `${BACKUP_PREFIX}${backupDate(now)}/run-${Math.floor(now.getTime() / 1000)}-${randomHex(4)}/`
+}
+
+export function isValidBackupPrefix(prefix: string): boolean {
+  return BACKUP_RUN_PREFIX_RE.test(prefix)
+}
+
+export function pageSizeForTable(table: string, defaultPageSize = PAGE_SIZE): number {
+  return WIDE_TABLES.has(table) ? Math.min(defaultPageSize, WIDE_TABLE_PAGE_SIZE) : defaultPageSize
+}
+
+interface BackupLock {
+  token: string
+  acquiredAt: string
+}
+
+async function acquireLock(bucket: R2Bucket, now: Date, lockTtlMs: number): Promise<string | null> {
+  const token = randomHex(16)
+  const body = JSON.stringify({ token, acquiredAt: now.toISOString() } satisfies BackupLock)
+  const created = await bucket.put(BACKUP_LOCK_KEY, body, {
+    onlyIf: { etagDoesNotMatch: '*' },
+    httpMetadata: { contentType: 'application/json' },
+  })
+  if (created !== null) return token
+
+  const existing = await bucket.get(BACKUP_LOCK_KEY)
+  if (!existing) {
+    const retried = await bucket.put(BACKUP_LOCK_KEY, body, {
+      onlyIf: { etagDoesNotMatch: '*' },
+      httpMetadata: { contentType: 'application/json' },
+    })
+    return retried !== null ? token : null
+  }
+
+  let stale = false
+  try {
+    const parsed = JSON.parse(await existing.text()) as Partial<BackupLock>
+    const acquiredMs =
+      typeof parsed.acquiredAt === 'string' ? Date.parse(parsed.acquiredAt) : Number.NaN
+    stale = Number.isNaN(acquiredMs) || now.getTime() - acquiredMs > lockTtlMs
+  } catch {
+    stale = true
+  }
+  if (!stale) return null
+
+  const taken = await bucket.put(BACKUP_LOCK_KEY, body, {
+    onlyIf: { etagMatches: existing.etag },
+    httpMetadata: { contentType: 'application/json' },
+  })
+  return taken !== null ? token : null
+}
+
+async function releaseLock(bucket: R2Bucket, token: string): Promise<void> {
+  try {
+    const current = await bucket.get(BACKUP_LOCK_KEY)
+    if (!current) return
+    const parsed = JSON.parse(await current.text()) as Partial<BackupLock>
+    if (parsed.token === token) {
+      await bucket.delete(BACKUP_LOCK_KEY)
+    }
+  } catch {
+    // Best-effort release; stale locks expire after LOCK_TTL_MS.
+  }
+}
+
+function isValidCheckpoint(v: unknown): v is BackupCheckpoint {
+  if (!v || typeof v !== 'object') return false
+  const c = v as Record<string, unknown>
+  return (
+    c.version === 2 &&
+    typeof c.prefix === 'string' &&
+    isValidBackupPrefix(c.prefix) &&
+    typeof c.startedAt === 'string' &&
+    typeof c.updatedAt === 'string' &&
+    Array.isArray(c.tableNames) &&
+    c.tableNames.every((n) => typeof n === 'string') &&
+    typeof c.tableIndex === 'number' &&
+    Number.isInteger(c.tableIndex) &&
+    c.tableIndex >= 0 &&
+    c.tableIndex <= c.tableNames.length &&
+    typeof c.afterRowid === 'number' &&
+    Number.isInteger(c.afterRowid) &&
+    c.afterRowid >= -1 &&
+    Array.isArray(c.completedTables) &&
+    Array.isArray(c.currentParts) &&
+    typeof c.currentRows === 'number' &&
+    Number.isInteger(c.currentRows) &&
+    c.currentRows >= 0
+  )
+}
+
+async function deletePrefixObjects(bucket: R2Bucket, prefix: string): Promise<void> {
+  if (!isValidBackupPrefix(prefix)) {
+    throw new Error('refusing to delete objects outside a valid backup run prefix')
+  }
+  let cursor: string | undefined
+  for (;;) {
+    const page = await bucket.list({ prefix, cursor })
+    const keys = page.objects.map((o) => o.key)
+    for (let i = 0; i < keys.length; i += 1000) {
+      await bucket.delete(keys.slice(i, i + 1000)).catch(() => {})
+    }
+    if (!page.truncated) break
+    cursor = page.cursor
+  }
+}
+
+async function loadCheckpoint(
+  bucket: R2Bucket,
+  now: Date,
+  ttlMs: number,
+  env?: Bindings,
+): Promise<BackupCheckpoint | null> {
+  const obj = await bucket.get(BACKUP_CHECKPOINT_KEY)
+  if (!obj) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await obj.text())
+  } catch {
+    log('warn', 'backup.checkpoint_invalid', {}, env)
+    await bucket.delete(BACKUP_CHECKPOINT_KEY).catch(() => {})
+    return null
+  }
+  if (!isValidCheckpoint(parsed)) {
+    log('warn', 'backup.checkpoint_invalid', {}, env)
+    await bucket.delete(BACKUP_CHECKPOINT_KEY).catch(() => {})
+    return null
+  }
+  const updatedMs = Date.parse(parsed.updatedAt)
+  if (Number.isNaN(updatedMs) || now.getTime() - updatedMs > ttlMs) {
+    log('warn', 'backup.checkpoint_expired', { prefix: parsed.prefix }, env)
+    await bucket.delete(BACKUP_CHECKPOINT_KEY).catch(() => {})
+    const hasManifest = await bucket.head(`${parsed.prefix}manifest.json`)
+    if (!hasManifest) await deletePrefixObjects(bucket, parsed.prefix)
+    return null
+  }
+  return parsed
+}
+
+/**
+ * Exports D1 to R2, optionally checkpointing progress to R2 when approaching the per-invocation
+ * D1 query budget (`maxQueries`) so large databases complete across multiple cron invocations.
+ */
+export async function exportDatabaseStep(
+  db: D1Database,
+  bucket: R2Bucket,
+  now: Date,
+  options: ExportStepOptions = {},
+): Promise<ExportStepResult> {
+  const pageSize = options.pageSize ?? PAGE_SIZE
+  const partBytes = options.partBytes ?? PART_BYTES
+  const env = options.env
+  const maxQueries = options.maxQueries ?? MAX_QUERIES_PER_RUN
+  const maxStepMs = options.maxStepMs ?? MAX_STEP_MS
+  const clock = options.clock ?? Date.now
+  const checkpointTtlMs = options.checkpointTtlMs ?? CHECKPOINT_TTL_MS
+  const lockTtlMs = options.lockTtlMs ?? LOCK_TTL_MS
+  const resume = options.resume ?? true
+  const deadline = clock() + maxStepMs
+
+  let lockToken: string | null = null
+  if (resume) {
+    lockToken = await acquireLock(bucket, now, lockTtlMs)
+    if (lockToken === null) {
+      log('info', 'backup.locked', {}, env)
+      return {
+        completed: false,
+        prefix: '',
+        manifest: null,
+        checkpoint: null,
+        queriesUsed: 0,
+        skipped: true,
+      }
+    }
+  }
+
+  try {
+    const existing = resume ? await loadCheckpoint(bucket, now, checkpointTtlMs, env) : null
+    const resumed = existing !== null
+    const prefix = existing ? existing.prefix : runPrefix(now)
+    const startedAt = existing ? existing.startedAt : now.toISOString()
+    const encoder = new TextEncoder()
+    const written: string[] = []
+    let queriesUsed = 0
+
+    const budgetExhausted = () => resume && (queriesUsed >= maxQueries || clock() >= deadline)
+
+    if (!resumed) {
+      // A rerun with the same prefix must never leave an old manifest next to new parts.
+      await bucket.delete(`${prefix}manifest.json`)
+      if (env) {
+        await sealLegacyUserSecrets(env)
+        await sealLegacyTwoFactorSecrets(env)
+      }
+    }
+
+    try {
+      let tableNames: string[]
+      if (existing) {
+        tableNames = existing.tableNames
+      } else {
+        queriesUsed++
+        tableNames = await listTables(db)
+      }
+      const completedTables: ManifestTable[] = existing ? [...existing.completedTables] : []
+      let tableIndex = existing ? existing.tableIndex : 0
+      let afterRowid = existing ? existing.afterRowid : -1
+      let currentParts: ManifestPart[] = existing ? [...existing.currentParts] : []
+      let currentRows = existing ? existing.currentRows : 0
+
+      const persistCheckpoint = async (): Promise<BackupCheckpoint> => {
+        const checkpoint: BackupCheckpoint = {
+          version: 2,
+          prefix,
+          startedAt,
+          updatedAt: now.toISOString(),
+          tableNames,
+          tableIndex,
+          afterRowid,
+          completedTables,
+          currentParts,
+          currentRows,
+        }
+        await bucket.put(BACKUP_CHECKPOINT_KEY, JSON.stringify(checkpoint), {
+          httpMetadata: { contentType: 'application/json' },
+        })
+        // Any parts written so far are now durably referenced by the saved checkpoint.
+        written.length = 0
+        return checkpoint
+      }
+
+      const saveCheckpoint = async (): Promise<ExportStepResult> => {
+        const checkpoint = await persistCheckpoint()
+        return { completed: false, prefix, manifest: null, checkpoint, queriesUsed }
+      }
+
+      while (tableIndex < tableNames.length) {
+        if (budgetExhausted()) {
+          return await saveCheckpoint()
+        }
+
+        const name = tableNames[tableIndex] as string
+        const tablePageSize = pageSizeForTable(name, pageSize)
+        const redact = REDACTED_COLUMNS[name]
+        const parts = currentParts
+        let rows = currentRows
+        let lines: string[] = []
+        let size = 0
+        let partRows = 0
+
+        const flush = async (): Promise<boolean> => {
+          if (partRows === 0) return false
+          const bytes = encoder.encode(`${lines.join('\n')}\n`)
+          const key = `${prefix}${name}.${String(parts.length + 1).padStart(4, '0')}.jsonl`
+          await bucket.put(key, bytes, { httpMetadata: { contentType: 'application/x-ndjson' } })
+          written.push(key)
+          parts.push({ key, rows: partRows, bytes: bytes.length, sha256: await sha256Hex(bytes) })
+          lines = []
+          size = 0
+          partRows = 0
+          return true
+        }
+
+        let tableDone = false
+        for (;;) {
+          if (budgetExhausted()) {
+            await flush()
+            currentParts = parts
+            currentRows = rows
+            return await saveCheckpoint()
+          }
+          queriesUsed++
+          const { results } = await db
+            .prepare(
+              `SELECT rowid AS __rowid, * FROM ${quote(name)} WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+            )
+            .bind(afterRowid, tablePageSize)
+            .all<Record<string, unknown>>()
+          if (results.length === 0) {
+            tableDone = true
+            break
+          }
+          for (const rawRow of results) {
+            const rowid = rawRow.__rowid as number
+            const { __rowid: _rid, ...row } = rawRow
+            const line = encodeRow(redactRow(name, redact, row))
+            lines.push(line)
+            size += line.length + 1
+            partRows++
+            rows++
+            if (size >= partBytes) {
+              await flush()
+              if (resume) {
+                afterRowid = rowid
+                currentParts = parts
+                currentRows = rows
+                await persistCheckpoint()
+              }
+            }
+          }
+          afterRowid = results[results.length - 1]?.__rowid as number
+          if (results.length < tablePageSize) {
+            tableDone = true
+            break
+          }
+        }
+
+        if (tableDone) {
+          const flushed = await flush()
+          completedTables.push({ name, rows, parts })
+          tableIndex++
+          afterRowid = -1
+          currentParts = []
+          currentRows = 0
+          if (resume && flushed && tableIndex < tableNames.length) {
+            await persistCheckpoint()
+          }
+        }
+      }
+
+      const manifest: Manifest = { version: 2, createdAt: startedAt, tables: completedTables }
+      await bucket.put(`${prefix}manifest.json`, JSON.stringify(manifest, null, 2), {
+        httpMetadata: { contentType: 'application/json' },
+      })
+      if (resume) await bucket.delete(BACKUP_CHECKPOINT_KEY).catch(() => {})
+      return { completed: true, prefix, manifest, queriesUsed }
+    } catch (err) {
+      // Best effort: remove uncheckpointed parts written during this failed attempt. Previously
+      // checkpointed parts remain intact so the next invocation can retry from the saved checkpoint.
+      for (let i = 0; i < written.length; i += 1000)
+        await bucket.delete(written.slice(i, i + 1000)).catch(() => {})
+      throw err
+    }
+  } finally {
+    if (lockToken !== null) {
+      await releaseLock(bucket, lockToken)
+    }
+  }
 }
 
 export async function exportDatabase(
@@ -139,63 +569,16 @@ export async function exportDatabase(
   /** When given, legacy plain user and 2FA secrets are encrypted first so no backup holds one. */
   env?: Bindings,
 ): Promise<{ prefix: string; manifest: Manifest }> {
-  const prefix = runPrefix(now)
-  const encoder = new TextEncoder()
-  const written: string[] = []
-  // A rerun with the same timestamp must never leave an old manifest next to new parts.
-  await bucket.delete(`${prefix}manifest.json`)
-  if (env) {
-    await sealLegacyUserSecrets(env)
-    await sealLegacyTwoFactorSecrets(env)
-  }
-
-  try {
-    const tables: ManifestTable[] = []
-    for (const name of await listTables(db)) {
-      const redact = REDACTED_COLUMNS[name]
-      const parts: ManifestPart[] = []
-      let rows = 0
-      let lines: string[] = []
-      let size = 0
-      let partRows = 0
-
-      const flush = async () => {
-        if (partRows === 0) return
-        const bytes = encoder.encode(`${lines.join('\n')}\n`)
-        const key = `${prefix}${name}.${String(parts.length + 1).padStart(4, '0')}.jsonl`
-        await bucket.put(key, bytes, { httpMetadata: { contentType: 'application/x-ndjson' } })
-        written.push(key)
-        parts.push({ key, rows: partRows, bytes: bytes.length, sha256: await sha256Hex(bytes) })
-        lines = []
-        size = 0
-        partRows = 0
-      }
-
-      for await (const page of readTable(db, name, pageSize)) {
-        for (const row of page) {
-          const line = encodeRow(redactRow(name, redact, row))
-          lines.push(line)
-          size += line.length + 1
-          partRows++
-          rows++
-          if (size >= partBytes) await flush()
-        }
-      }
-      await flush()
-      tables.push({ name, rows, parts })
-    }
-
-    const manifest: Manifest = { version: 2, createdAt: now.toISOString(), tables }
-    await bucket.put(`${prefix}manifest.json`, JSON.stringify(manifest, null, 2), {
-      httpMetadata: { contentType: 'application/json' },
-    })
-    return { prefix, manifest }
-  } catch (err) {
-    // Best effort: do not leave a half-written run behind.
-    for (let i = 0; i < written.length; i += 1000)
-      await bucket.delete(written.slice(i, i + 1000)).catch(() => {})
-    throw err
-  }
+  const res = await exportDatabaseStep(db, bucket, now, {
+    pageSize,
+    partBytes,
+    env,
+    maxQueries: Number.POSITIVE_INFINITY,
+    maxStepMs: Number.POSITIVE_INFINITY,
+    resume: false,
+  })
+  if (!res.completed) throw new Error('exportDatabase did not complete')
+  return { prefix: res.prefix, manifest: res.manifest }
 }
 
 /** Replacement values for the redacted columns that exist on this row. */
@@ -258,22 +641,95 @@ export async function pruneBackups(
   return deleted
 }
 
-export async function runBackup(env: Bindings, now: Date): Promise<BackupResult> {
+export async function runBackup(
+  env: Bindings,
+  now: Date,
+  options: RunBackupOptions = {},
+): Promise<BackupResult> {
   try {
-    const { prefix, manifest } = await exportDatabase(
-      env.DB,
-      env.ATTACHMENTS,
-      now,
-      PAGE_SIZE,
-      PART_BYTES,
+    const res = await exportDatabaseStep(env.DB, env.ATTACHMENTS, now, {
+      pageSize: options.pageSize ?? PAGE_SIZE,
+      partBytes: options.partBytes ?? PART_BYTES,
+      env,
+      maxQueries: options.maxQueries ?? MAX_QUERIES_PER_RUN,
+      maxStepMs: options.maxStepMs ?? MAX_STEP_MS,
+      clock: options.clock,
+      checkpointTtlMs: options.checkpointTtlMs ?? CHECKPOINT_TTL_MS,
+      lockTtlMs: options.lockTtlMs ?? LOCK_TTL_MS,
+      resume: true,
+    })
+    if (!res.completed) {
+      if (res.skipped || !res.checkpoint) {
+        return {
+          prefix: res.prefix,
+          tables: 0,
+          rows: 0,
+          deleted: 0,
+          completed: false,
+        }
+      }
+      const rows =
+        res.checkpoint.completedTables.reduce((n, t) => n + t.rows, 0) + res.checkpoint.currentRows
+      log(
+        'info',
+        'backup.checkpointed',
+        {
+          prefix: res.prefix,
+          completedTables: res.checkpoint.completedTables.length,
+          remainingTables: res.checkpoint.tableNames.length - res.checkpoint.tableIndex,
+          rows,
+          queriesUsed: res.queriesUsed,
+        },
+        env,
+      )
+      return {
+        prefix: res.prefix,
+        tables: res.checkpoint.completedTables.length,
+        rows,
+        deleted: 0,
+        completed: false,
+      }
+    }
+    const deleted = await pruneBackups(env.ATTACHMENTS, now)
+    const rows = res.manifest.tables.reduce((n, t) => n + t.rows, 0)
+    log(
+      'info',
+      'backup.done',
+      {
+        prefix: res.prefix,
+        tables: res.manifest.tables.length,
+        rows,
+        deleted,
+        queriesUsed: res.queriesUsed,
+      },
       env,
     )
-    const deleted = await pruneBackups(env.ATTACHMENTS, now)
-    const rows = manifest.tables.reduce((n, t) => n + t.rows, 0)
-    log('info', 'backup.done', { prefix, tables: manifest.tables.length, rows, deleted })
-    return { prefix, tables: manifest.tables.length, rows, deleted }
+    return {
+      prefix: res.prefix,
+      tables: res.manifest.tables.length,
+      rows,
+      deleted,
+      completed: true,
+    }
   } catch (err) {
-    log('error', 'backup.failed', { errorKind: errorKind(err) })
+    log('error', 'backup.failed', { errorKind: errorKind(err) }, env)
     throw err
   }
+}
+
+/**
+ * Resumes an in-progress checkpointed backup if one exists in R2. Returns `null` without touching
+ * D1 when no checkpoint is present, so the hourly cron pays no D1 cost during normal operation.
+ */
+export async function resumeBackupIfPending(
+  env: Bindings,
+  now: Date,
+  options: RunBackupOptions = {},
+): Promise<BackupResult | null> {
+  const pending = await env.ATTACHMENTS.head(BACKUP_CHECKPOINT_KEY)
+  if (!pending) return null
+  return runBackup(env, now, {
+    ...options,
+    maxQueries: options.maxQueries ?? MAX_QUERIES_PER_HOURLY_RESUME,
+  })
 }

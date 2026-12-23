@@ -208,10 +208,19 @@ orgSettings.put('/api/organizations/:orgId/collection-management', async (c) => 
     ...(changed.length > 0 ? [EventType.OrganizationCollectionManagementUpdated] : []),
     ...changed.map(([key, on, off]) => (body[key] ? on : off)),
   ]
+  const patch =
+    actor.atype === Role.Owner
+      ? { ...body, updatedAt: now }
+      : {
+          limitCollectionCreation: body.limitCollectionCreation,
+          limitCollectionDeletion: body.limitCollectionDeletion,
+          limitItemDeletion: body.limitItemDeletion,
+          updatedAt: now,
+        }
   await runBatch(db, [
     db
       .update(schema.organizations)
-      .set({ ...body, updatedAt: now })
+      .set(patch)
       .where(eq(schema.organizations.uuid, org(c))),
     eventStatement(db, c, { type: EventType.OrganizationUpdated, organizationUuid: org(c) }),
     ...events.map((type) => eventStatement(db, c, { type, organizationUuid: org(c) })),

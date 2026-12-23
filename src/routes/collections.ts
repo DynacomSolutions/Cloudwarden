@@ -178,7 +178,9 @@ async function requireDelete(db: Db, c: Ctx, ids: string[]) {
     return
   }
   const o = await requireOrg(db, org(c))
-  if (o.limitCollectionDeletion) throw new ApiError(403, 'You do not have permission to do this.')
+  if (o.limitCollectionDeletion && !isAdminRole(actor)) {
+    throw new ApiError(403, 'You do not have permission to do this.')
+  }
   const load = accessLoader(db, actor)
   for (const id of ids) await requireManage(db, actor, org(c), id, load)
 }
@@ -316,6 +318,7 @@ async function accessDetails(c: Ctx, onlyId?: string) {
   const actor = await requireMember(db, c.var.user.uuid, orgUuid)
   const ua = await loadUserAccess(db, c.var.user.uuid)
   const all = await canEditAnyCollection(db, actor)
+  const canListAll = all || isAdminRole(actor)
   const cols = await db
     .select()
     .from(schema.collections)
@@ -325,8 +328,8 @@ async function accessDetails(c: Ctx, onlyId?: string) {
     .filter((col) => !onlyId || col.uuid === onlyId)
     .flatMap((col) => {
       const own = collectionAccess(ua, orgUuid, col.uuid)
-      if (!all && !own?.manage) return []
-      const a = own ?? FULL_ACCESS
+      if (!canListAll && !own?.manage) return []
+      const a = own ?? (all ? FULL_ACCESS : { readOnly: true, hidePasswords: true, manage: false })
       return [
         {
           ...collectionDetailsJson(col, a),
@@ -432,9 +435,9 @@ collectionsRouter.post('/api/organizations/:orgId/collections', async (c) => {
   let users = body.users ? dedupeSelections(body.users) : null
   const groups = body.groups ? dedupeSelections(body.groups) : null
   await checkGrants(db, org(c), users, groups)
-  // A creator without blanket access keeps the collection they just made.
+  // A creator without blanket collection edit access keeps the collection they just made.
   if (
-    !(await manageAll(db, actor)) &&
+    !(await canEditAnyCollection(db, actor)) &&
     !actor.accessAll &&
     !users?.some((u) => u.id === actor.uuid)
   ) {

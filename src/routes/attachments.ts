@@ -1,4 +1,4 @@
-import { and, count, eq, gt, isNull, lt, or } from 'drizzle-orm'
+import { and, count, eq, gt, isNull, lt, or, type SQL, sql } from 'drizzle-orm'
 import type { Context, Hono } from 'hono'
 import { z } from 'zod'
 import { changes, createDb, runBatch, schema } from '../db'
@@ -148,16 +148,17 @@ async function uploadData(c: Ctx, loaded: Loaded, attachmentId: string) {
 }
 
 /** Moves the cipher and revision dates forward; organisation items also move every member's. */
-function touchStatements(c: Ctx, loaded: Loaded, now: number) {
+function touchStatements(c: Ctx, loaded: Loaded, now: number, guard?: SQL) {
   const db = createDb(c.env.DB)
   const orgUuid = loaded.cipher.organizationUuid
+  const cipherWhere = eq(schema.ciphers.uuid, loaded.cipher.uuid)
   return [
     db
       .update(schema.ciphers)
       .set({ updatedAt: now })
-      .where(eq(schema.ciphers.uuid, loaded.cipher.uuid)),
-    bumpRevision(db, c.var.user.uuid, now),
-    ...(orgUuid ? [bumpOrgRevision(db, orgUuid, now)] : []),
+      .where(guard ? and(cipherWhere, guard) : cipherWhere),
+    bumpRevision(db, c.var.user.uuid, now, guard),
+    ...(orgUuid ? [bumpOrgRevision(db, orgUuid, now, guard)] : []),
   ]
 }
 
@@ -355,6 +356,8 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
       throw new ApiError(400, 'The request is invalid.')
     }
     const now = Date.now()
+    const swapped = sql`exists (select 1 from ${schema.attachments} where ${schema.attachments.id} = ${att.id} and ${schema.attachments.r2Key} = ${newR2Key})`
+    let committed = false
     try {
       const results = await runBatch(db, [
         db
@@ -366,14 +369,26 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
             ...(uploaded.key ? { key: uploaded.key } : {}),
           })
           .where(and(eq(schema.attachments.id, att.id), eq(schema.attachments.r2Key, att.r2Key))),
-        ...touchStatements(c, loaded, now),
+        ...touchStatements(c, loaded, now, swapped),
       ])
       if (changes(results[0]) === 0) {
         await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
         throw new ApiError(409, 'The attachment was modified concurrently.')
       }
+      committed = true
     } catch (e) {
-      await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
+      if (!committed && !(e instanceof ApiError && e.status === 409)) {
+        // Re-read the row before deleting: on an ambiguous D1 error the batch may have committed.
+        const row = await db
+          .select({ r2Key: schema.attachments.r2Key })
+          .from(schema.attachments)
+          .where(eq(schema.attachments.id, att.id))
+          .limit(1)
+          .catch(() => null)
+        if (row !== null && row[0]?.r2Key !== newR2Key) {
+          await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
+        }
+      }
       throw e
     }
     deleteBlobs(c, [att.r2Key])

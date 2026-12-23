@@ -262,6 +262,369 @@ describe('Audit Wave 3: F-08 strict admin access hardening', () => {
       ).status,
     ).toBe(403)
   })
+
+  it('blocks admin self-grant and escalation via groups, invites, member edits, restore, and directory import when allowAdminAccessToAllCollectionItems is off', async () => {
+    const owner = await actor('w3-f08c-owner@example.com')
+    const admin = await actor('w3-f08c-admin@example.com')
+    const peer = await actor('w3-f08c-peer@example.com')
+    const { id: orgId, defaultCollectionId } = await createOrg(owner)
+    const adminMemberId = await addMember(owner, orgId, admin, { type: 1 })
+    const peerMemberId = await addMember(owner, orgId, peer, { type: 2 })
+
+    // A second collection where the admin holds explicit Manage access (positive control).
+    const managedCol = await owner.json(`/api/organizations/${orgId}/collections`, 'POST', {
+      name: '2.admin-managed',
+      users: [{ id: adminMemberId, readOnly: false, hidePasswords: false, manage: true }],
+    })
+
+    // Existing groups created by owner before restricting admins.
+    const roGroup = await owner.json(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'ro-default',
+      externalId: 'ext-ro-group',
+      collections: [
+        { id: defaultCollectionId, readOnly: true, hidePasswords: true, manage: false },
+      ],
+    })
+    const allGroup = await owner.json(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'all-access-group',
+      accessAll: true,
+    })
+
+    // Revoked member holding a read-only grant on defaultCollectionId.
+    const revokedUser = await actor('w3-f08c-revoked@example.com')
+    const revokedMemberId = await addMember(owner, orgId, revokedUser, {
+      type: 2,
+      collections: [
+        { id: defaultCollectionId, readOnly: true, hidePasswords: false, manage: false },
+      ],
+    })
+    expect(
+      (await owner.call(`/api/organizations/${orgId}/users/${revokedMemberId}/revoke`, 'PUT'))
+        .status,
+    ).toBe(200)
+
+    // Owner turns off allowAdminAccessToAllCollectionItems.
+    expect(
+      (
+        await owner.call(`/api/organizations/${orgId}/collection-management`, 'PUT', {
+          limitCollectionCreation: true,
+          limitCollectionDeletion: true,
+          limitItemDeletion: false,
+          allowAdminAccessToAllCollectionItems: false,
+        })
+      ).status,
+    ).toBe(200)
+
+    // 1. Group create: Admin cannot create group with Manage, read-only, or accessAll + self.
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups`, 'POST', {
+          name: 'hijack-manage',
+          collections: [
+            { id: defaultCollectionId, readOnly: false, hidePasswords: false, manage: true },
+          ],
+          users: [adminMemberId],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups`, 'POST', {
+          name: 'hijack-ro',
+          collections: [
+            { id: defaultCollectionId, readOnly: true, hidePasswords: true, manage: false },
+          ],
+          users: [adminMemberId],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups`, 'POST', {
+          name: 'hijack-all',
+          accessAll: true,
+          users: [adminMemberId],
+        })
+      ).status,
+    ).toBe(403)
+
+    // 2. Group member add / update: Admin cannot add self to existing read-only or accessAll group.
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups/${roGroup.id}/users`, 'PUT', [
+          adminMemberId,
+        ])
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups/${allGroup.id}/users`, 'PUT', [
+          adminMemberId,
+        ])
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups/${roGroup.id}`, 'PUT', {
+          name: 'ro-default',
+          users: [adminMemberId],
+        })
+      ).status,
+    ).toBe(403)
+    // Escalating existing group's read-only grant to Manage or enabling accessAll is blocked.
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups/${roGroup.id}`, 'PUT', {
+          name: 'ro-default',
+          collections: [
+            { id: defaultCollectionId, readOnly: false, hidePasswords: false, manage: true },
+          ],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/groups/${roGroup.id}`, 'PUT', {
+          name: 'ro-default',
+          accessAll: true,
+        })
+      ).status,
+    ).toBe(403)
+
+    // 3. Member invite: Admin cannot invite with unassigned collection (read-only/Manage), accessAll, or group.
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/invite`, 'POST', {
+          emails: ['w3-f08c-inv1@example.com'],
+          type: 2,
+          collections: [
+            { id: defaultCollectionId, readOnly: true, hidePasswords: false, manage: false },
+          ],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/invite`, 'POST', {
+          emails: ['w3-f08c-inv2@example.com'],
+          type: 2,
+          accessAll: true,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/invite`, 'POST', {
+          emails: ['w3-f08c-inv3@example.com'],
+          type: 2,
+          groups: [roGroup.id],
+        })
+      ).status,
+    ).toBe(403)
+
+    // 4. Member edit and groups: Admin cannot grant unassigned collection, accessAll, or group to peer.
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/${peerMemberId}`, 'PUT', {
+          type: 2,
+          accessAll: false,
+          collections: [
+            { id: defaultCollectionId, readOnly: true, hidePasswords: false, manage: false },
+          ],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/${peerMemberId}`, 'PUT', {
+          type: 2,
+          accessAll: true,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/${peerMemberId}`, 'PUT', {
+          type: 2,
+          accessAll: false,
+          groups: [roGroup.id],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/${peerMemberId}/groups`, 'PUT', {
+          groupIds: [roGroup.id],
+        })
+      ).status,
+    ).toBe(403)
+
+    // 5. Member restore: Admin cannot restore a revoked member holding unassigned collection access.
+    expect(
+      (await admin.call(`/api/organizations/${orgId}/users/${revokedMemberId}/restore`, 'PUT'))
+        .status,
+    ).toBe(403)
+
+    // 6. Directory import: Admin cannot add self to existing group holding unassigned collection.
+    await env.DB.prepare('update users_organizations set external_id = ?1 where uuid = ?2')
+      .bind('ext-admin', adminMemberId)
+      .run()
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/import`, 'POST', {
+          members: [
+            { email: 'w3-f08c-admin@example.com', externalId: 'ext-admin', deleted: false },
+          ],
+          groups: [
+            {
+              name: 'ro-default',
+              externalId: 'ext-ro-group',
+              memberExternalIds: ['ext-admin'],
+            },
+          ],
+          overwriteExisting: false,
+        })
+      ).status,
+    ).toBe(403)
+
+    // 7. Positive control: Admin WITH own Manage on managedCol CAN create a group and edit peer for managedCol.
+    const okGroup = await admin.call(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'ok-managed-group',
+      collections: [{ id: managedCol.id, readOnly: true, hidePasswords: false, manage: false }],
+      users: [peerMemberId],
+    })
+    expect(okGroup.status).toBe(200)
+    expect(
+      (
+        await admin.call(`/api/organizations/${orgId}/users/${peerMemberId}`, 'PUT', {
+          type: 2,
+          accessAll: false,
+          collections: [{ id: managedCol.id, readOnly: true, hidePasswords: false, manage: false }],
+        })
+      ).status,
+    ).toBe(200)
+  })
+
+  it('keeps collection metadata in collections/details, permits managed deletion under limitCollectionDeletion, and grants creator Manage for custom manageCiphers members', async () => {
+    const owner = await actor('w3-f08d-owner@example.com')
+    const admin = await actor('w3-f08d-admin@example.com')
+    const custom = await actor('w3-f08d-custom@example.com')
+    const { id: orgId, defaultCollectionId } = await createOrg(owner)
+    const adminMemberId = await addMember(owner, orgId, admin, { type: 1 })
+    await addMember(owner, orgId, custom, {
+      type: 4,
+      permissions: { createNewCollections: true, manageCiphers: true },
+    })
+
+    const adminCol = await owner.json(`/api/organizations/${orgId}/collections`, 'POST', {
+      name: '2.admin-owned',
+      users: [{ id: adminMemberId, readOnly: false, hidePasswords: false, manage: true }],
+    })
+
+    expect(
+      (
+        await owner.call(`/api/organizations/${orgId}/collection-management`, 'PUT', {
+          limitCollectionCreation: true,
+          limitCollectionDeletion: true,
+          limitItemDeletion: false,
+          allowAdminAccessToAllCollectionItems: false,
+        })
+      ).status,
+    ).toBe(200)
+
+    // Medium #2: Admin still sees all collection metadata in /collections/details.
+    const details = await admin.json(`/api/organizations/${orgId}/collections/details`)
+    const ids = (details.data as { id: string; assigned: boolean; manage: boolean }[]).map(
+      (d) => d.id,
+    )
+    expect(ids).toContain(defaultCollectionId)
+    expect(ids).toContain(adminCol.id)
+    const unassignedRow = (
+      details.data as { id: string; assigned: boolean; manage: boolean }[]
+    ).find((d) => d.id === defaultCollectionId)
+    expect(unassignedRow?.assigned).toBe(false)
+    expect(unassignedRow?.manage).toBe(false)
+
+    // Medium #3: Admin can delete the collection they manage even when limitCollectionDeletion is on.
+    expect(
+      (await admin.call(`/api/organizations/${orgId}/collections/${defaultCollectionId}`, 'DELETE'))
+        .status,
+    ).toBe(404)
+    expect(
+      (await admin.call(`/api/organizations/${orgId}/collections/${adminCol.id}`, 'DELETE')).status,
+    ).toBe(200)
+
+    // Medium #4: Custom member with createNewCollections + manageCiphers gets Manage on created collection.
+    const created = await custom.json(`/api/organizations/${orgId}/collections`, 'POST', {
+      name: '2.custom-created',
+    })
+    expect(created.id).toBeTruthy()
+    expect(
+      (
+        await custom.call(`/api/organizations/${orgId}/collections/${created.id}`, 'PUT', {
+          name: '2.custom-renamed',
+        })
+      ).status,
+    ).toBe(200)
+  })
+
+  it('logs CollectionUpdated when updating federated external collection access', async () => {
+    const owner = await actor('w3-f08e-owner@example.com')
+    const { id: orgId, defaultCollectionId } = await createOrg(owner)
+    const peerUuid = crypto.randomUUID()
+    const fedMemberUuid = crypto.randomUUID()
+    const now = Date.now()
+
+    await env.DB.batch([
+      env.DB.prepare(
+        'insert into federation_peers (uuid, instance_id, domain, public_key, fingerprint, protocol_version, status, local_approved, remote_approved, created_at, updated_at) values (?1, ?2, ?3, ?4, ?5, 1, ?6, 1, 1, ?7, ?7)',
+      ).bind(peerUuid, crypto.randomUUID(), 'partner.example', 'pk', 'fp', 'active', now),
+      env.DB.prepare(
+        'insert into users_organizations (uuid, user_uuid, organization_uuid, email, access_all, akey, status, atype, created_at, updated_at) values (?1, null, ?2, ?3, 0, ?4, 2, 2, ?5, ?5)',
+      ).bind(fedMemberUuid, orgId, 'ext@partner.example', '', now),
+      env.DB.prepare(
+        'insert into federation_members (organization_user_uuid, peer_uuid, remote_email, remote_user_uuid, created_at) values (?1, ?2, ?3, ?4, ?5)',
+      ).bind(fedMemberUuid, peerUuid, 'ext@partner.example', crypto.randomUUID(), now),
+      env.DB.prepare(
+        'insert into users_collections (organization_user_uuid, collection_uuid, read_only, hide_passwords, manage) values (?1, ?2, 1, 0, 0)',
+      ).bind(fedMemberUuid, defaultCollectionId),
+    ])
+
+    const before =
+      (
+        await env.DB.prepare(
+          'select count(*) n from events where organization_uuid = ?1 and event_type = ?2 and collection_uuid = ?3',
+        )
+          .bind(orgId, EventType.CollectionUpdated, defaultCollectionId)
+          .first<{ n: number }>()
+      )?.n ?? 0
+
+    const res = await app.fetch(
+      new Request(
+        `${BASE}/api/cloudwarden/federation/organizations/${orgId}/collections/${defaultCollectionId}/external-access/${fedMemberUuid}`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${owner.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ readOnly: false, hidePasswords: true }),
+        },
+      ),
+      { ...env, FEDERATION_ENABLED: 'true' },
+    )
+    expect(res.status).toBe(200)
+
+    const after =
+      (
+        await env.DB.prepare(
+          'select count(*) n from events where organization_uuid = ?1 and event_type = ?2 and collection_uuid = ?3',
+        )
+          .bind(orgId, EventType.CollectionUpdated, defaultCollectionId)
+          .first<{ n: number }>()
+      )?.n ?? 0
+    expect(after).toBe(before + 1)
+  })
 })
 
 describe('Audit Wave 3: F-10 optimistic concurrency on shared item edits', () => {
@@ -483,6 +846,83 @@ describe('Audit Wave 3: F-17 atomic R2 object swap on attachment share', () => {
     await waitFor(async () => (await env.ATTACHMENTS.head(oldR2Key)) === null, {
       message: 'old R2 object to be deleted after share',
     })
+  })
+
+  it('does not advance revision dates on 409 conflict during attachment share', async () => {
+    const owner = await actor('w3-f17b@example.com')
+    const { id: orgId } = await createOrg(owner)
+    const cipher = await owner.json('/api/ciphers', 'POST', loginCipher('2.f17-409'))
+
+    const origBytes = new Uint8Array([1, 2, 3, 4])
+    const slot = await reserveAttachment(owner, cipher.id, origBytes.length)
+    expect(slot.status).toBe(200)
+    expect((await uploadMultipart(slot.body.url, owner.token, origBytes)).status).toBe(200)
+
+    const beforeCipher = await env.DB.prepare('select updated_at from ciphers where uuid = ?1')
+      .bind(cipher.id)
+      .first<{ updated_at: number }>()
+    const beforeUser = await env.DB.prepare('select updated_at from users where email = ?1')
+      .bind('w3-f17b@example.com')
+      .first<{ updated_at: number }>()
+
+    // Intercept the share request right after the initial read by wrapping DB.batch so it first
+    // mutates r2_key (simulating a concurrent share) before running the batch.
+    const origBatch = env.DB.batch.bind(env.DB)
+    const attId = slot.body.attachmentId as string
+    const racingEnv = {
+      ...env,
+      DB: new Proxy(env.DB, {
+        get(target, prop, receiver) {
+          if (prop === 'batch') {
+            return async (stmts: D1PreparedStatement[]) => {
+              await target
+                .prepare('update attachments set r2_key = ?1 where id = ?2')
+                .bind(`attachments/${cipher.id}/${attId}/raced`, attId)
+                .run()
+              return origBatch(stmts)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    }
+
+    const boundary = '----f17conflictboundary'
+    const payload =
+      `--${boundary}\r\n` +
+      'Content-Disposition: form-data; name="key"\r\n\r\n' +
+      '4.newkey\r\n' +
+      `--${boundary}\r\n` +
+      'Content-Disposition: form-data; name="data"; filename="2.enc"\r\n' +
+      'Content-Type: application/octet-stream\r\n\r\n' +
+      'abc\r\n' +
+      `--${boundary}--\r\n`
+    const bytes = new TextEncoder().encode(payload)
+    const req = new Request(
+      `${BASE}/api/ciphers/${cipher.id}/attachment/${attId}/share?organizationId=${orgId}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${owner.token}`,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': String(bytes.byteLength),
+        },
+        body: bytes,
+      },
+    )
+    const res = await app.fetch(req, racingEnv)
+    expect(res.status).toBe(409)
+
+    // Revision dates must not have advanced on the 409 conflict path.
+    const afterCipher = await env.DB.prepare('select updated_at from ciphers where uuid = ?1')
+      .bind(cipher.id)
+      .first<{ updated_at: number }>()
+    const afterUser = await env.DB.prepare('select updated_at from users where email = ?1')
+      .bind('w3-f17b@example.com')
+      .first<{ updated_at: number }>()
+    expect(afterCipher?.updated_at).toBe(beforeCipher?.updated_at)
+    expect(afterUser?.updated_at).toBe(beforeUser?.updated_at)
   })
 })
 

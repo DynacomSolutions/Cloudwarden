@@ -21,16 +21,14 @@ import {
   sealTargetCredentials,
   sweepGithubActionsSync,
 } from '../src/github-sync/engine'
-import { backoffMs, DELIVERY_CRON, deliverIntegrations } from '../src/integrations/deliver'
-import { LeaseStatus, RequestStatus } from '../src/pam/constants'
 import {
-  DOPPLER_SYNC_RESERVE_MS,
-  GITHUB_SYNC_RESERVE_MS,
-  INTEGRATIONS_MAX_BUDGET_MS,
-  MINUTE_CRON_BUDGET_MS,
-  runMinuteCron,
-  scheduled,
-} from '../src/scheduled'
+  backoffMs,
+  DELIVERY_CRON,
+  deliverIntegrations,
+  MIN_DELIVERY_BUDGET_MS,
+} from '../src/integrations/deliver'
+import { LeaseStatus, RequestStatus } from '../src/pam/constants'
+import { MINUTE_CRON_BUDGET_MS, runMinuteCron, scheduled } from '../src/scheduled'
 import {
   MIN_SYNC_BUDGET_MS as DOPPLER_MIN_SYNC_BUDGET_MS,
   sealDopplerSecrets,
@@ -193,10 +191,10 @@ describe('F-13: SQL event_type filtering and time-budgeted delivery', () => {
     }
 
     let currentMs = baseTime
-    const deadline = baseTime + 250
+    const deadline = baseTime + 3_500
     const firstNet = fakeFetch(() => {
-      // Each delivery consumes 100 ms; after 3 deliveries currentMs reaches 300 >= 250.
-      currentMs += 100
+      // Each delivery consumes 1_000 ms; after 3 deliveries remaining is 500 ms < MIN_DELIVERY_BUDGET_MS.
+      currentMs += 1_000
       return new Response('ok', { status: 200 })
     })
     const firstCount = await deliverIntegrations(env, {
@@ -302,9 +300,9 @@ describe('F-13: SQL event_type filtering and time-budgeted delivery', () => {
     }
 
     let currentMs = baseTime
-    // Enough budget for one full 10-event round across all 8 webhooks (80 * 10 ms = 800 ms),
-    // but not enough to drain all 8 * 15 = 120 events.
-    const deadline = baseTime + 850
+    // Enough budget for one full 10-event round across all 8 webhooks (80 * 10 ms = 800 ms,
+    // leaving 1_050 ms >= MIN_DELIVERY_BUDGET_MS), but not enough to drain all 8 * 15 = 120 events.
+    const deadline = baseTime + 1_850
     const net = fakeFetch(() => {
       currentMs += 10
       return new Response('ok', { status: 200 })
@@ -327,6 +325,203 @@ describe('F-13: SQL event_type filtering and time-budgeted delivery', () => {
       for (const h of hooks) {
         await owner.call(`${integrationsUrl()}/${h.id}`, 'DELETE')
       }
+    }
+  })
+
+  it('delivers all 25 events when 10 more arrive mid-run without stale-cursor self-heal skipping them', async () => {
+    const hook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Mid-Run Arrival Hook',
+      config: { url: 'https://f13-midrun.example.com/hook' },
+    })
+    const db = createDb(env.DB)
+    const baseTime = Date.now()
+    const expectedIds: string[] = []
+
+    for (let i = 0; i < 15; i++) {
+      const id = crypto.randomUUID()
+      expectedIds.push(id)
+      await db.insert(schema.events).values({
+        uuid: id,
+        eventType: 1400,
+        organizationUuid: orgId,
+        eventDate: baseTime + i,
+      })
+    }
+
+    let insertedMidRun = false
+    let callCount = 0
+    const net = fakeFetch(async () => {
+      callCount++
+      if (!insertedMidRun && callCount === 5) {
+        insertedMidRun = true
+        for (let i = 0; i < 10; i++) {
+          const id = crypto.randomUUID()
+          expectedIds.push(id)
+          await db.insert(schema.events).values({
+            uuid: id,
+            eventType: 1400,
+            organizationUuid: orgId,
+            eventDate: baseTime + 100 + i,
+          })
+        }
+      }
+      return new Response('ok', { status: 200 })
+    })
+
+    try {
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now: baseTime + 500,
+      })
+      expect(delivered).toBe(25)
+      const deliveredIds = net.sent
+        .filter((s) => s.url === 'https://f13-midrun.example.com/hook')
+        .map((s) => JSON.parse(String(s.init.body)).id)
+      expect(deliveredIds).toEqual(expectedIds)
+    } finally {
+      await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+    }
+  })
+
+  it('does not let 50 idle integrations crowd out an older active integration on the first run', async () => {
+    const db = createDb(env.DB)
+    const now = Date.now()
+    const idleOrgId = (await createOrg(owner, 'Wave 6 Idle Org')).id
+    const idleIds: string[] = []
+
+    const activeHook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Active Hook Behind Idle',
+      config: { url: 'https://f13-active-behind-idle.example.com/hook' },
+    })
+
+    // Give the active integration a later nextAttemptAt/lastSuccessAt so idle ones would sort first.
+    await db
+      .update(schema.orgIntegrations)
+      .set({ nextAttemptAt: 100, lastSuccessAt: 100 })
+      .where(eq(schema.orgIntegrations.uuid, activeHook.id))
+
+    const [activeRow] = await db
+      .select({ sealedSecrets: schema.orgIntegrations.sealedSecrets })
+      .from(schema.orgIntegrations)
+      .where(eq(schema.orgIntegrations.uuid, activeHook.id))
+
+    for (let i = 0; i < 50; i++) {
+      const id = crypto.randomUUID()
+      idleIds.push(id)
+      await db.insert(schema.orgIntegrations).values({
+        uuid: id,
+        organizationUuid: idleOrgId,
+        atype: 'webhook',
+        name: `Idle Hook ${i}`,
+        enabled: true,
+        config: JSON.stringify({ url: `https://f13-idle-${i}.example.com/hook` }),
+        sealedSecrets: activeRow?.sealedSecrets ?? '',
+        eventTypes: null,
+        cursor: 0,
+        failureCount: 0,
+        nextAttemptAt: 0,
+        lastError: null,
+        lastSuccessAt: 0,
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      })
+    }
+
+    const expectedIds = [crypto.randomUUID(), crypto.randomUUID()]
+    for (let i = 0; i < expectedIds.length; i++) {
+      await db.insert(schema.events).values({
+        uuid: expectedIds[i] as string,
+        eventType: 1400,
+        organizationUuid: orgId,
+        eventDate: now + i,
+      })
+    }
+
+    try {
+      const net = fakeFetch()
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now: now + 1_000,
+      })
+      expect(delivered).toBe(2)
+      const activeIds = net.sent
+        .filter((s) => s.url === 'https://f13-active-behind-idle.example.com/hook')
+        .map((s) => JSON.parse(String(s.init.body)).id)
+      expect(activeIds).toEqual(expectedIds)
+    } finally {
+      await owner.call(`${integrationsUrl()}/${activeHook.id}`, 'DELETE')
+      for (const id of idleIds) {
+        await db.delete(schema.orgIntegrations).where(eq(schema.orgIntegrations.uuid, id))
+      }
+      await db.delete(schema.organizations).where(eq(schema.organizations.uuid, idleOrgId))
+    }
+  })
+
+  it('preserves failureCount and backoff when the deadline expires after lease acquisition before any attempt', async () => {
+    const hook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Preserve Backoff Hook',
+      config: { url: 'https://f13-preserve-backoff.example.com/hook' },
+    })
+    const db = createDb(env.DB)
+    const baseTime = Date.now()
+    const priorNextAttemptAt = baseTime - 5_000
+    const priorError = 'The webhook receiver answered HTTP 503.'
+
+    await db
+      .update(schema.orgIntegrations)
+      .set({
+        failureCount: 8,
+        nextAttemptAt: priorNextAttemptAt,
+        lastError: priorError,
+      })
+      .where(eq(schema.orgIntegrations.uuid, hook.id))
+
+    await db.insert(schema.events).values({
+      uuid: crypto.randomUUID(),
+      eventType: 1400,
+      organizationUuid: orgId,
+      eventDate: baseTime,
+    })
+
+    // First 3 clock reads pass the entry, loop and worker budget checks so the lease is acquired;
+    // the 4th read happens immediately after lease acquisition inside deliverOnePage and expires.
+    const deadline = baseTime + 25_000
+    let clockCalls = 0
+    const clock = () => {
+      clockCalls++
+      return clockCalls <= 3 ? baseTime : deadline - MIN_DELIVERY_BUDGET_MS + 1
+    }
+
+    try {
+      const net = fakeFetch()
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now: baseTime,
+        clock,
+        deadline,
+      })
+      expect(delivered).toBe(0)
+      expect(net.sent).toHaveLength(0)
+
+      const [updated] = await db
+        .select({
+          failureCount: schema.orgIntegrations.failureCount,
+          nextAttemptAt: schema.orgIntegrations.nextAttemptAt,
+          lastError: schema.orgIntegrations.lastError,
+        })
+        .from(schema.orgIntegrations)
+        .where(eq(schema.orgIntegrations.uuid, hook.id))
+      expect(updated?.failureCount).toBe(8)
+      expect(updated?.nextAttemptAt).toBe(priorNextAttemptAt)
+      expect(updated?.lastError).toBe(priorError)
+    } finally {
+      await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
     }
   })
 })
@@ -657,7 +852,9 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
         return 0
       },
     })
-    expect(order).toEqual(['pam:access', 'pam:rotation', 'integrations', 'github', 'doppler'])
+    expect(order.slice(0, 2)).toEqual(['pam:access', 'pam:rotation'])
+    expect(new Set(order.slice(2))).toEqual(new Set(['integrations', 'github', 'doppler']))
+    expect(order).toHaveLength(5)
 
     const db = createDb(env.DB)
     const now = Date.now()
@@ -726,62 +923,142 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
     }
   })
 
-  it('caps integrations and GitHub sync deadlines so slow webhooks never starve downstream syncs', async () => {
-    const startMs = 1_700_000_000_000
-    let currentMs = startMs
-    const observed: {
-      phase: string
-      startedAt: number
-      deadline: number
-      remainingMs: number
-    }[] = []
-
-    await runMinuteCron(env, {
-      clock: () => currentMs,
-      sweepAccess: async () => {},
-      sweepRotation: async () => {},
-      deliverIntegrations: async (_env, opts) => {
-        const deadline = opts?.deadline ?? 0
-        observed.push({
-          phase: 'integrations',
-          startedAt: currentMs,
-          deadline,
-          remainingMs: deadline - currentMs,
-        })
-        // Consume the entire integrations budget.
-        currentMs = deadline
-        return 0
-      },
-      sweepGithubActionsSync: async (_env, opts) => {
-        const deadline = opts?.deadline ?? 0
-        observed.push({
-          phase: 'github',
-          startedAt: currentMs,
-          deadline,
-          remainingMs: deadline - currentMs,
-        })
-        // Consume the entire GitHub sync budget.
-        currentMs = deadline
-        return 0
-      },
-      sweepDopplerSyncs: async (_env, opts) => {
-        const deadline = opts?.deadline ?? 0
-        observed.push({
-          phase: 'doppler',
-          startedAt: currentMs,
-          deadline,
-          remainingMs: deadline - currentMs,
-        })
-        return 0
-      },
+  it('runs outbound sweeps concurrently so a slow webhook never starves GitHub or Doppler sync', async () => {
+    const hook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Slow Webhook',
+      config: { url: 'https://f21-slow-webhook.example.com/hook' },
+    })
+    const db = createDb(env.DB)
+    const startMs = Date.now()
+    await db.insert(schema.events).values({
+      uuid: crypto.randomUUID(),
+      eventType: 1400,
+      organizationUuid: orgId,
+      eventDate: startMs,
     })
 
-    expect(observed.map((o) => o.phase)).toEqual(['integrations', 'github', 'doppler'])
-    const [intPhase, ghPhase, dopplerPhase] = observed
-    expect(intPhase?.remainingMs).toBeLessThanOrEqual(INTEGRATIONS_MAX_BUDGET_MS)
-    expect(ghPhase?.remainingMs).toBeGreaterThanOrEqual(GITHUB_SYNC_RESERVE_MS)
-    expect(dopplerPhase?.remainingMs).toBeGreaterThanOrEqual(DOPPLER_SYNC_RESERVE_MS)
-    expect(dopplerPhase?.deadline).toBe(startMs + MINUTE_CRON_BUDGET_MS)
+    const timeline: string[] = []
+    const observedDeadlines: Record<string, number> = {}
+    let releaseWebhook!: () => void
+    const webhookHold = new Promise<void>((resolve) => {
+      releaseWebhook = resolve
+    })
+
+    const slowNet = fakeFetch(async (_url, init) => {
+      timeline.push('webhook:start')
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+        if (init?.signal?.aborted) {
+          onAbort()
+          return
+        }
+        init?.signal?.addEventListener('abort', onAbort, { once: true })
+        void webhookHold.then(() => {
+          init?.signal?.removeEventListener('abort', onAbort)
+          resolve()
+        })
+      })
+      timeline.push('webhook:end')
+      return new Response('ok', { status: 200 })
+    })
+
+    try {
+      await runMinuteCron(env, {
+        sweepAccess: async () => {
+          timeline.push('pam:access')
+        },
+        sweepRotation: async () => {
+          timeline.push('pam:rotation')
+        },
+        deliverIntegrations: async (e, opts) => {
+          observedDeadlines.integrations = opts?.deadline ?? 0
+          return deliverIntegrations(e, {
+            ...opts,
+            resolve: publicDns,
+            fetcher: slowNet.fetcher,
+          })
+        },
+        sweepGithubActionsSync: async (_e, opts) => {
+          observedDeadlines.github = opts?.deadline ?? 0
+          timeline.push('github:done')
+          return 1
+        },
+        sweepDopplerSyncs: async (_e, opts) => {
+          observedDeadlines.doppler = opts?.deadline ?? 0
+          timeline.push('doppler:done')
+          // Release the delayed webhook only after both downstream syncs have completed.
+          releaseWebhook()
+          return 1
+        },
+      })
+
+      expect(timeline.slice(0, 2)).toEqual(['pam:access', 'pam:rotation'])
+      expect(timeline.indexOf('github:done')).toBeGreaterThan(1)
+      expect(timeline.indexOf('doppler:done')).toBeGreaterThan(1)
+      expect(timeline.indexOf('github:done')).toBeLessThan(timeline.indexOf('webhook:end'))
+      expect(timeline.indexOf('doppler:done')).toBeLessThan(timeline.indexOf('webhook:end'))
+      expect(observedDeadlines.integrations).toBe(observedDeadlines.github)
+      expect(observedDeadlines.github).toBe(observedDeadlines.doppler)
+      expect((observedDeadlines.github ?? 0) - startMs).toBeGreaterThanOrEqual(
+        MINUTE_CRON_BUDGET_MS - 1_000,
+      )
+    } finally {
+      releaseWebhook()
+      await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+    }
+  })
+
+  it('clamps outbound webhook fetch timeout to the remaining delivery deadline', async () => {
+    const hook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Clamped Timeout Hook',
+      config: { url: 'https://f21-clamped-timeout.example.com/hook' },
+    })
+    const db = createDb(env.DB)
+    const startMs = Date.now()
+    await db.insert(schema.events).values({
+      uuid: crypto.randomUUID(),
+      eventType: 1400,
+      organizationUuid: orgId,
+      eventDate: startMs,
+    })
+
+    const hangingNet = fakeFetch(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+          if (init?.signal?.aborted) {
+            onAbort()
+            return
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true })
+        }),
+    )
+
+    try {
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: hangingNet.fetcher,
+        now: startMs,
+        deadline: startMs + 1_100,
+      })
+      const elapsedMs = Date.now() - startMs
+      expect(delivered).toBe(0)
+      expect(elapsedMs).toBeLessThan(4_000)
+
+      const [updated] = await db
+        .select({
+          failureCount: schema.orgIntegrations.failureCount,
+          lastError: schema.orgIntegrations.lastError,
+        })
+        .from(schema.orgIntegrations)
+        .where(eq(schema.orgIntegrations.uuid, hook.id))
+      expect(updated?.failureCount).toBe(1)
+      expect(updated?.lastError).toContain('deadline')
+    } finally {
+      await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+    }
   })
 
   it('skips starting GitHub and Doppler syncs when remaining budget is below minimum threshold', async () => {

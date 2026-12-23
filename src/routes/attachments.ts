@@ -276,8 +276,9 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
         ...touchStatements(c, loaded, now),
       ])
     } catch (e) {
-      // Re-read the row before deleting: on an ambiguous D1 error the batch may have committed.
-      const row = await db
+      // Re-read the row from primary before deleting: on an ambiguous D1 error the batch may have committed.
+      const primaryDb = createDb(c.env.DB_PRIMARY ?? c.env.DB)
+      const row = await primaryDb
         .select({ id: schema.attachments.id })
         .from(schema.attachments)
         .where(eq(schema.attachments.id, attachmentId))
@@ -387,8 +388,9 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
       committed = true
     } catch (e) {
       if (!committed && !(e instanceof ApiError && e.status === 409)) {
-        // Re-read the row before deleting: on an ambiguous D1 error the batch may have committed.
-        const row = await db
+        // Re-read the row from primary before deleting: on an ambiguous D1 error the batch may have committed.
+        const primaryDb = createDb(c.env.DB_PRIMARY ?? c.env.DB)
+        const row = await primaryDb
           .select({ r2Key: schema.attachments.r2Key })
           .from(schema.attachments)
           .where(eq(schema.attachments.id, att.id))

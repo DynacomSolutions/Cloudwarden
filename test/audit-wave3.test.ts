@@ -1466,4 +1466,79 @@ describe('Audit Wave 3: SCIM and Custom-role blanket permission guards when admi
       expect(ownerRestore.status).toBe(200)
     })
   }
+
+  it('blocks SCIM PATCH email redirect on pending invitations with grants when restricted, while allowing plain pending invitations', async () => {
+    const s = await setupRestricted('w3-scim-email-redirect')
+    const scimKey = await orgApiKey(s.admin, s.orgId, 2)
+    expect(
+      (await s.admin.call(`/api/organizations/${s.orgId}/scim-config`, 'PUT', { enabled: true }))
+        .status,
+    ).toBe(200)
+
+    const invitePending = async (
+      email: string,
+      opts: {
+        type: number
+        accessAll?: boolean
+        collections?: { id: string; readOnly: boolean; hidePasswords: boolean; manage: boolean }[]
+        permissions?: Record<string, boolean>
+      },
+    ) => {
+      const res = await s.owner.call(`/api/organizations/${s.orgId}/users/invite`, 'POST', {
+        emails: [email],
+        type: opts.type,
+        accessAll: opts.accessAll ?? false,
+        collections: opts.collections ?? [],
+        groups: [],
+        ...(opts.permissions ? { permissions: opts.permissions } : {}),
+      })
+      expect(res.status).toBe(200)
+      const list = await s.owner.json(`/api/organizations/${s.orgId}/users`)
+      const row = list.data.find((u: { email: string; id: string }) => u.email === email)
+      expect(row?.id).toBeTruthy()
+      return row.id as string
+    }
+
+    const patchEmail = (memberId: string, nextEmail: string) =>
+      raw(`/scim/v2/${s.orgId}/Users/${memberId}`, {
+        method: 'PATCH',
+        headers: bearer(scimKey),
+        body: {
+          schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+          Operations: [{ op: 'replace', path: 'emails[type eq "work"].value', value: nextEmail }],
+        },
+      })
+
+    // Pending invitation with direct collection grant -> 403.
+    const colInviteId = await invitePending('w3-scim-pend-col@example.com', {
+      type: 2,
+      collections: [
+        { id: s.defaultCollectionId, readOnly: true, hidePasswords: false, manage: false },
+      ],
+    })
+    expect((await patchEmail(colInviteId, 'w3-scim-hijack-col@example.com')).status).toBe(403)
+
+    // Pending invitation with accessAll -> 403.
+    const allInviteId = await invitePending('w3-scim-pend-all@example.com', {
+      type: 2,
+      accessAll: true,
+    })
+    expect((await patchEmail(allInviteId, 'w3-scim-hijack-all@example.com')).status).toBe(403)
+
+    // Pending invitation with Custom editAnyCollection -> 403.
+    const customInviteId = await invitePending('w3-scim-pend-custom@example.com', {
+      type: 4,
+      permissions: { editAnyCollection: true },
+    })
+    expect((await patchEmail(customInviteId, 'w3-scim-hijack-custom@example.com')).status).toBe(403)
+
+    // Plain pending invitation without grants -> 200.
+    const plainInviteId = await invitePending('w3-scim-pend-plain@example.com', {
+      type: 2,
+    })
+    const plainRes = await patchEmail(plainInviteId, 'w3-scim-pend-plain-renamed@example.com')
+    expect(plainRes.status).toBe(200)
+    const plainBody = (await plainRes.json()) as { userName?: string }
+    expect(plainBody.userName).toBe('w3-scim-pend-plain-renamed@example.com')
+  })
 })

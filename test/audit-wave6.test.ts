@@ -21,6 +21,7 @@ import {
   sealTargetCredentials,
   sweepGithubActionsSync,
 } from '../src/github-sync/engine'
+import { deriveSmTokenKey } from '../src/github-sync/sm-decrypt'
 import {
   backoffMs,
   DELIVERY_CRON,
@@ -34,6 +35,7 @@ import {
   sealDopplerSecrets,
   sweepDopplerSyncs,
 } from '../src/sm/doppler'
+import { encryptType2 } from '../src/sm/encstring'
 import { type Actor, actor, createOrg } from './org-helpers'
 
 const PUBLIC_IP = [9, 9, 9, 9].join('.')
@@ -1009,7 +1011,7 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
     }
   })
 
-  it('clamps outbound webhook fetch timeout to the remaining delivery deadline', async () => {
+  it('clamps outbound webhook fetch timeout to the remaining delivery deadline without penalising healthy slow receivers', async () => {
     const hook = await owner.json(integrationsUrl(), 'POST', {
       type: 'webhook',
       name: 'Wave6 Clamped Timeout Hook',
@@ -1051,13 +1053,250 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
         .select({
           failureCount: schema.orgIntegrations.failureCount,
           lastError: schema.orgIntegrations.lastError,
+          nextAttemptAt: schema.orgIntegrations.nextAttemptAt,
         })
         .from(schema.orgIntegrations)
         .where(eq(schema.orgIntegrations.uuid, hook.id))
-      expect(updated?.failureCount).toBe(1)
-      expect(updated?.lastError).toContain('deadline')
+      expect(updated?.failureCount).toBe(0)
+      expect(updated?.lastError).toBeNull()
+      expect(updated?.nextAttemptAt).toBe(0)
     } finally {
       await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+    }
+  })
+
+  it('bounds concurrency so 6 slow webhooks cannot starve a due GitHub sync under a 6-connection semaphore', async () => {
+    const envWithDek = { ...env, DATA_ENCRYPTION_KEY: TEST_DEK }
+    const db = createDb(env.DB)
+    const now = Date.now()
+
+    // Create 6 enabled slow webhooks for the org.
+    const hookIds: string[] = []
+    for (let i = 0; i < 6; i++) {
+      const hook = await owner.json(integrationsUrl(), 'POST', {
+        type: 'webhook',
+        name: `Wave6 Slow Semaphore Hook ${i + 1}`,
+        config: { url: `https://f21-sem-hook-${i + 1}.example.com/hook` },
+      })
+      hookIds.push(hook.id as string)
+    }
+    await db.insert(schema.events).values({
+      uuid: crypto.randomUUID(),
+      eventType: 1400,
+      organizationUuid: orgId,
+      eventDate: now,
+    })
+
+    // Seed a real Secrets Manager project, secret, service account and machine token so
+    // sweepGithubActionsSync makes a genuine outbound GitHub API call and succeeds.
+    const orgKey = crypto.getRandomValues(new Uint8Array(64))
+    const toStdB64 = (bytes: Uint8Array) => {
+      let bin = ''
+      for (const b of bytes) bin += String.fromCharCode(b)
+      return btoa(bin)
+    }
+    const proj = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('Wave6 Sem Project', orgKey),
+    })
+    const secretRes = await owner.json(`/api/organizations/${orgId}/secrets`, 'POST', {
+      key: await encryptType2('SEM_VAR', orgKey),
+      value: await encryptType2('sem-ok', orgKey),
+      note: await encryptType2('', orgKey),
+      projectIds: [proj.id],
+    })
+    const sa = await owner.json(`/api/organizations/${orgId}/service-accounts`, 'POST', {
+      name: await encryptType2('wave6-sem-sa', orgKey),
+    })
+    const seed = crypto.getRandomValues(new Uint8Array(16))
+    const tokenKey = await deriveSmTokenKey(seed)
+    const encryptedPayload = await encryptType2(
+      JSON.stringify({ encryptionKey: toStdB64(orgKey) }),
+      tokenKey,
+    )
+    const tok = await owner.json(`/api/service-accounts/${sa.id}/access-tokens`, 'POST', {
+      name: await encryptType2('wave6-sem-tok', tokenKey),
+      encryptedPayload,
+      key: await encryptType2('wrapped-key', tokenKey),
+      expireAt: null,
+    })
+    const policyRes = await owner.call(
+      `/api/projects/${proj.id}/access-policies/service-accounts`,
+      'PUT',
+      { serviceAccountAccessPolicyRequests: [{ granteeId: sa.id, read: true, write: false }] },
+    )
+    expect(policyRes.status).toBe(200)
+    const rawSmToken = `0.${tok.id}.${tok.clientSecret}:${toStdB64(seed)}`
+
+    const targetId = crypto.randomUUID()
+    const ghSealed = await sealTargetCredentials(envWithDek, targetId, {
+      githubToken: 'ghp_testtoken1234567890',
+      smAccessToken: rawSmToken,
+    })
+    await db.insert(schema.ghActionsSyncTargets).values({
+      uuid: targetId,
+      organizationUuid: orgId,
+      name: 'Wave6 Semaphore GH Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'sem-repo',
+      apiBaseUrl: 'https://api.github.com',
+      sealedCredentials: ghSealed,
+      mappings: JSON.stringify([{ kind: 'variable', sourceKey: 'SEM_VAR', targetName: 'V' }]),
+      enabled: true,
+      scheduleCron: '*/5 * * * *',
+      syncOnChange: false,
+      nextRunAt: now - 5_000,
+      leaseUntil: 0,
+      leaseToken: null,
+      failureCount: 0,
+      configRevision: 1,
+      createdAt: now - 60_000,
+      updatedAt: now - 60_000,
+    })
+
+    // Simulated Cloudflare Workers 6-simultaneous-open-connections semaphore.
+    const MAX_CONNECTIONS = 6
+    let activeConnections = 0
+    let maxConcurrent = 0
+    let activeWebhooks = 0
+    let maxWebhookConcurrent = 0
+    const waiters: (() => void)[] = []
+
+    const acquireSlot = async (signal?: AbortSignal | null): Promise<void> => {
+      if (activeConnections < MAX_CONNECTIONS) {
+        activeConnections++
+        if (activeConnections > maxConcurrent) maxConcurrent = activeConnections
+        return
+      }
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          signal?.removeEventListener('abort', onAbort)
+          activeConnections++
+          if (activeConnections > maxConcurrent) maxConcurrent = activeConnections
+          resolve()
+        }
+        const onAbort = () => {
+          const idx = waiters.indexOf(grant)
+          if (idx !== -1) waiters.splice(idx, 1)
+          reject(new DOMException('Aborted while waiting for connection slot', 'AbortError'))
+        }
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        waiters.push(grant)
+      })
+    }
+
+    const releaseSlot = () => {
+      activeConnections--
+      const next = waiters.shift()
+      if (next) next()
+    }
+
+    let webhooksReleased = false
+    let releaseWebhooks!: () => void
+    const webhookHold = new Promise<void>((resolve) => {
+      releaseWebhooks = () => {
+        webhooksReleased = true
+        resolve()
+      }
+    })
+
+    const slowWebhookNet = fakeFetch(async (_url, init) => {
+      await acquireSlot(init?.signal)
+      activeWebhooks++
+      if (activeWebhooks > maxWebhookConcurrent) maxWebhookConcurrent = activeWebhooks
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+          if (init?.signal?.aborted) {
+            onAbort()
+            return
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true })
+          void webhookHold.then(() => {
+            init?.signal?.removeEventListener('abort', onAbort)
+            resolve()
+          })
+        })
+        return new Response('ok', { status: 200 })
+      } finally {
+        activeWebhooks--
+        releaseSlot()
+      }
+    })
+
+    const ghNet = fakeFetch(async (_url, init) => {
+      await acquireSlot(init?.signal)
+      try {
+        return new Response(null, { status: 201 })
+      } finally {
+        releaseSlot()
+      }
+    })
+
+    let ghProcessed = 0
+    let ghCompletedBeforeWebhooksReleased = false
+
+    try {
+      await runMinuteCron(envWithDek, {
+        sweepAccess: async () => {},
+        sweepRotation: async () => {},
+        deliverIntegrations: (e, opts) =>
+          deliverIntegrations(e, {
+            ...opts,
+            resolve: publicDns,
+            fetcher: slowWebhookNet.fetcher,
+          }),
+        sweepGithubActionsSync: async (e, opts) => {
+          const count = await sweepGithubActionsSync(e, {
+            ...opts,
+            resolve: publicDns,
+            fetcher: ghNet.fetcher,
+          })
+          ghProcessed = count
+          ghCompletedBeforeWebhooksReleased = !webhooksReleased
+          // Release the 6 slow webhooks only after GitHub sync has succeeded.
+          releaseWebhooks()
+          return count
+        },
+        sweepDopplerSyncs: async () => 0,
+      })
+
+      expect(ghProcessed).toBe(1)
+      expect(ghCompletedBeforeWebhooksReleased).toBe(true)
+      expect(maxWebhookConcurrent).toBeLessThanOrEqual(2)
+      expect(maxConcurrent).toBeLessThanOrEqual(MAX_CONNECTIONS)
+      expect(ghNet.sent).toHaveLength(1)
+
+      const [ghRun] = await db
+        .select({
+          status: schema.ghActionsSyncRuns.status,
+          variablesSynced: schema.ghActionsSyncRuns.variablesSynced,
+        })
+        .from(schema.ghActionsSyncRuns)
+        .where(eq(schema.ghActionsSyncRuns.targetUuid, targetId))
+      expect(ghRun?.status).toBe('succeeded')
+      expect(ghRun?.variablesSynced).toBe(1)
+    } finally {
+      releaseWebhooks()
+      for (const id of hookIds) {
+        await owner.call(`${integrationsUrl()}/${id}`, 'DELETE')
+      }
+      await db
+        .delete(schema.ghActionsSyncRuns)
+        .where(eq(schema.ghActionsSyncRuns.targetUuid, targetId))
+      await db
+        .delete(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, targetId))
+      await db.delete(schema.smAccessTokens).where(eq(schema.smAccessTokens.uuid, tok.id as string))
+      await db
+        .delete(schema.smServiceAccounts)
+        .where(eq(schema.smServiceAccounts.uuid, sa.id as string))
+      await db.delete(schema.smSecrets).where(eq(schema.smSecrets.uuid, secretRes.id as string))
+      await db.delete(schema.smProjects).where(eq(schema.smProjects.uuid, proj.id as string))
     }
   })
 

@@ -57,7 +57,8 @@ export const LEASE_MS = 5 * 60_000
 const BACKOFF_BASE_MS = 30_000
 const BACKOFF_MAX_MS = 6 * 3600_000
 const MAX_TARGETS_PER_RUN = 25
-const CONCURRENCY = 4
+/** Bounded to 2 so the three concurrent minute-cron outbound sweeps stay within Workers' 6-connection cap (2 + 2 + 2). */
+const CONCURRENCY = 2
 const RUN_BUDGET_MS = 25_000
 /** Minimum remaining cron budget required to start a new outbound GitHub Actions sync. */
 export const MIN_SYNC_BUDGET_MS = 2_000

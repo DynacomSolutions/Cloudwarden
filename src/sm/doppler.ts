@@ -37,7 +37,8 @@ const LEASE_MS = 5 * 60_000
 const MAX_SECRET_VERSIONS = 50
 const MAX_RUNS_PER_CONFIG = 50
 const MAX_CONFIGS_PER_SWEEP = 50
-const SWEEP_CONCURRENCY = 4
+/** Bounded to 2 so the three concurrent minute-cron outbound sweeps stay within Workers' 6-connection cap (2 + 2 + 2). */
+const SWEEP_CONCURRENCY = 2
 const SWEEP_BUDGET_MS = 25_000
 /** Minimum remaining cron budget required to start a new outbound Doppler sync request. */
 export const MIN_SYNC_BUDGET_MS = 2_000

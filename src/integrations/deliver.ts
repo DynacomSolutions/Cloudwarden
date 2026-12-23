@@ -29,8 +29,12 @@ const MIN_SQL_PAGE_SIZE = 50
 const MAX_BATCHES_PER_ROUND = 10
 const BACKOFF_BASE_MS = 30_000
 const BACKOFF_MAX_MS = 6 * 3600_000
-/** Integrations delivered at once, so one slow receiver does not hold up the others. */
-const CONCURRENCY = 6
+/**
+ * Integrations delivered at once. Bounded to 2 so the three concurrent minute-cron outbound
+ * phases (integrations, GitHub Actions sync, Doppler sync: 2 + 2 + 2) stay within the Cloudflare
+ * Workers limit of 6 simultaneous open connections per invocation.
+ */
+const CONCURRENCY = 2
 /** No new batch starts after this much of a run; the rest waits for the next minute. */
 const RUN_BUDGET_MS = 25_000
 /** Minimum remaining budget required to start a new outbound webhook delivery request. */
@@ -126,11 +130,15 @@ const describe = (err: unknown) =>
       ? 'The destination could not be reached.'
       : 'Delivery failed.'
 
+/** Internal signal thrown when an outbound request is aborted by our own cron deadline budget. */
+class DeliveryBudgetExceededError extends Error {}
+
 interface ActiveIntegration {
   row: IntegrationRow
   leased: boolean
   healed: boolean
   attempted: boolean
+  budgetExhausted: boolean
   cursor: number
   sent: number
   done: boolean
@@ -175,7 +183,10 @@ async function deliverOnePage(
 
   let pageSent = 0
   try {
-    if (deadline - clock() < MIN_DELIVERY_BUDGET_MS) return 0
+    if (deadline - clock() < MIN_DELIVERY_BUDGET_MS) {
+      state.budgetExhausted = true
+      return 0
+    }
 
     // Self-heal a stale cursor left higher than the table's max rowid (e.g. after a DB restore),
     // at most once per integration before its first page so events arriving mid-run are never lost.
@@ -215,11 +226,21 @@ async function deliverOnePage(
     for (let i = 0; i < page.length; i += state.batchSize) {
       if (deadline - clock() < MIN_DELIVERY_BUDGET_MS) {
         hitDeadline = true
+        state.budgetExhausted = true
         break
       }
       const slice = page.slice(i, i + state.batchSize)
+      try {
+        await sendEvents(env, state.row, slice.map(eventPayload), fetcher, now)
+      } catch (err) {
+        if (err instanceof DeliveryBudgetExceededError) {
+          hitDeadline = true
+          state.budgetExhausted = true
+          break
+        }
+        throw err
+      }
       state.attempted = true
-      await sendEvents(env, state.row, slice.map(eventPayload), fetcher, now)
       state.cursor = (slice[slice.length - 1] as { rid: number }).rid
       state.sent += slice.length
       pageSent += slice.length
@@ -285,9 +306,12 @@ export async function deliverIntegrations(
   const fetcher: Fetcher = async (input, init) => {
     const remainingMs = deadline - clock()
     if (remainingMs < MIN_DELIVERY_BUDGET_MS) {
-      throw new DeliveryError('The delivery time budget expired.')
+      throw new DeliveryBudgetExceededError('The delivery time budget expired.')
     }
-    const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, Math.max(MIN_DELIVERY_BUDGET_MS, remainingMs))
+    const clampedByDeadline = remainingMs < REQUEST_TIMEOUT_MS
+    const timeoutMs = clampedByDeadline
+      ? Math.max(MIN_DELIVERY_BUDGET_MS, remainingMs)
+      : REQUEST_TIMEOUT_MS
     const ctl = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
@@ -299,7 +323,12 @@ export async function deliverIntegrations(
       return await guarded(input, { ...init, signal })
     } catch (err) {
       if (timedOut) {
-        throw new DeliveryError('The destination did not answer before the delivery deadline.')
+        if (clampedByDeadline) {
+          throw new DeliveryBudgetExceededError(
+            'The delivery time budget expired before the destination answered.',
+          )
+        }
+        throw new DeliveryError('The destination did not answer within 10 seconds.')
       }
       throw err
     } finally {
@@ -307,7 +336,6 @@ export async function deliverIntegrations(
     }
   }
   const db = createDb(env.DB)
-  const tableMaxRowid = await latestTableEventCursor(db)
   const due = await db
     .select()
     .from(schema.orgIntegrations)
@@ -315,12 +343,15 @@ export async function deliverIntegrations(
       and(
         eq(schema.orgIntegrations.enabled, true),
         lte(schema.orgIntegrations.nextAttemptAt, now),
-        sql`(exists (select 1 from events e where e.organization_uuid = ${schema.orgIntegrations.organizationUuid} and e.rowid > ${schema.orgIntegrations.cursor}) or ${schema.orgIntegrations.cursor} > ${tableMaxRowid})`,
+        sql`(exists (select 1 from events e where e.organization_uuid = ${schema.orgIntegrations.organizationUuid} and e.rowid > ${schema.orgIntegrations.cursor}) or ${schema.orgIntegrations.cursor} > (select coalesce(max(rowid), 0) from events))`,
       ),
     )
     .orderBy(schema.orgIntegrations.nextAttemptAt, schema.orgIntegrations.lastSuccessAt)
     .limit(MAX_INTEGRATIONS_PER_RUN)
   if (due.length === 0) return 0
+  // Read the table-wide max rowid AFTER selecting due integrations so a brand-new integration and
+  // event inserted concurrently before the due query can never be mistaken for a post-restore cursor.
+  const tableMaxRowid = await latestTableEventCursor(db)
   const states: ActiveIntegration[] = due.map((row) => {
     const dest = DESTINATIONS[row.atype as IntegrationType]
     const batchSize = dest?.batchSize ?? 100
@@ -334,6 +365,7 @@ export async function deliverIntegrations(
       leased: false,
       healed: false,
       attempted: false,
+      budgetExhausted: false,
       cursor: row.cursor,
       sent: 0,
       done: false,
@@ -366,7 +398,7 @@ export async function deliverIntegrations(
         }
       }
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, active.length) }, worker))
-      active = active.filter((s) => !s.done && !s.failed)
+      active = active.filter((s) => !s.done && !s.failed && !s.budgetExhausted)
     }
   } finally {
     for (const state of states) {

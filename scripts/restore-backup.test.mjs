@@ -202,3 +202,87 @@ test('restores a multi-part backup with foreign keys enabled and resets integrat
   assert.equal(maxEventRowid, 5)
   assert.equal(restoredCursor, 5)
 })
+
+test('deduplicates single and composite primary keys across resume parts and fails safely on populated DB', () => {
+  const now = 1_700_000_000_000
+  const userRow = JSON.stringify({
+    uuid: 'u-dup',
+    email: 'dup@example.com',
+    name: 'Dup User',
+    password_hash: 'h',
+    salt: 's',
+    password_iterations: 600000,
+    akey: 'k',
+    security_stamp: 'st',
+    created_at: now,
+    updated_at: now,
+  })
+  const folderRow = JSON.stringify({
+    uuid: 'f-dup',
+    user_uuid: 'u-dup',
+    name: 'Folder',
+    created_at: now,
+    updated_at: now,
+  })
+  // Simulate a cipher deleted and re-inserted with the same UUID between backup resume steps:
+  // part 1 holds the older copy and part 2 holds the newer copy with a higher rowid.
+  const olderCipher = JSON.stringify({
+    uuid: 'c-dup',
+    user_uuid: 'u-dup',
+    organization_uuid: null,
+    atype: 1,
+    name: 'old-name',
+    data: '{"v":1}',
+    created_at: now,
+    updated_at: now,
+  })
+  const newerCipher = JSON.stringify({
+    uuid: 'c-dup',
+    user_uuid: 'u-dup',
+    organization_uuid: null,
+    atype: 1,
+    name: 'new-name',
+    data: '{"v":2}',
+    created_at: now,
+    updated_at: now + 60_000,
+  })
+  const folderCipherLink = JSON.stringify({
+    cipher_uuid: 'c-dup',
+    folder_uuid: 'f-dup',
+  })
+  const dir = makeBackup({
+    users: [`${userRow}\n`],
+    folders: [`${folderRow}\n`],
+    ciphers: [`${olderCipher}\n`, `${newerCipher}\n`],
+    folders_ciphers: [`${folderCipherLink}\n`, `${folderCipherLink}\n`],
+  })
+
+  const stmts = buildStatements(dir, { migrationsDir: MIGRATIONS_DIR })
+  // Plain INSERT INTO is emitted (never INSERT OR REPLACE) and duplicate PKs are collapsed.
+  const cipherInserts = stmts.filter((s) => s.startsWith('INSERT INTO "ciphers"'))
+  const fcInserts = stmts.filter((s) => s.startsWith('INSERT INTO "folders_ciphers"'))
+  assert.equal(cipherInserts.length, 1)
+  assert.equal(fcInserts.length, 1)
+  assert.ok(stmts.every((s) => !s.startsWith('INSERT OR REPLACE')))
+
+  const db = new DatabaseSync(':memory:')
+  for (const f of readdirSync(MIGRATIONS_DIR)
+    .filter((x) => x.endsWith('.sql'))
+    .sort()) {
+    db.exec(readFileSync(join(MIGRATIONS_DIR, f), 'utf8'))
+  }
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`)
+
+  const row = db.prepare("SELECT name, data FROM ciphers WHERE uuid = 'c-dup'").get()
+  assert.deepEqual({ ...row }, { name: 'new-name', data: '{"v":2}' })
+  const linkCount = db.prepare('SELECT COUNT(*) AS n FROM folders_ciphers').get().n
+  assert.equal(linkCount, 1)
+
+  // Running restore against an already-populated database must fail safely with UNIQUE constraint
+  // instead of silently cascade-deleting child rows.
+  assert.throws(() => db.exec(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`), /UNIQUE constraint failed/i)
+  db.exec('ROLLBACK;')
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ciphers').get().n, 1)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM folders_ciphers').get().n, 1)
+})

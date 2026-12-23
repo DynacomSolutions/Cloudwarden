@@ -117,6 +117,85 @@ export function orderTablesByFk(tables, fkDeps) {
   return ordered
 }
 
+/** Parse table -> string[] primary key column names from Drizzle/SQL migration files. */
+export function parsePrimaryKeys(migrationsDir = DEFAULT_MIGRATIONS_DIR) {
+  const pks = new Map()
+  if (!migrationsDir || !existsSync(migrationsDir)) return pks
+  const files = readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort()
+  for (const file of files) {
+    const raw = readFileSync(join(migrationsDir, file), 'utf8').replaceAll(/--[^\n]*/g, '')
+    for (const stmt of raw.split(/--> statement-breakpoint|;/)) {
+      const s = stmt.trim()
+      if (!s) continue
+      let m = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/i.exec(s)
+      if (m) {
+        pks.delete(m[1])
+        continue
+      }
+      m =
+        /^ALTER\s+TABLE\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s+RENAME\s+TO\s+[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/i.exec(
+          s,
+        )
+      if (m) {
+        const prev = pks.get(m[1])
+        pks.delete(m[1])
+        if (prev) pks.set(m[2], prev)
+        continue
+      }
+      m =
+        /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s*\(([\s\S]*)\)$/i.exec(
+          s,
+        )
+      if (m) {
+        const table = m[1]
+        const body = m[2]
+        const composite = /\bPRIMARY\s+KEY\s*\(([^)]+)\)/i.exec(body)
+        if (composite) {
+          const cols = composite[1]
+            .split(',')
+            .map((part) => {
+              const colMatch = /^\s*[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?/.exec(part)
+              return colMatch?.[1]
+            })
+            .filter(Boolean)
+          if (cols.length > 0) pks.set(table, cols)
+          continue
+        }
+        const inline =
+          /(?:^|[,\n])\s*[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s+[^,\n]*?\bPRIMARY\s+KEY\b/i.exec(
+            body,
+          )
+        if (inline) {
+          pks.set(table, [inline[1]])
+        }
+      }
+    }
+  }
+  return pks
+}
+
+/**
+ * Deduplicate rows exported across resume parts by primary key, keeping the latest copy of each
+ * key in export order. Allows emitting plain `INSERT INTO` so restoring into a populated database
+ * fails safely with a `UNIQUE constraint failed` error instead of cascading deletes.
+ */
+export function deduplicateRows(rows, pkColumns) {
+  if (!pkColumns || pkColumns.length === 0 || rows.length <= 1) return rows
+  const byKey = new Map()
+  for (const row of rows) {
+    if (pkColumns.every((c) => c in row)) {
+      const key = JSON.stringify(pkColumns.map((c) => row[c]))
+      if (byKey.has(key)) byKey.delete(key)
+      byKey.set(key, row)
+    } else {
+      byKey.set(Symbol(), row)
+    }
+  }
+  return [...byKey.values()]
+}
+
 export function sqlValue(v) {
   if (v === null || v === undefined) return 'NULL'
   if (typeof v === 'number') {
@@ -138,35 +217,44 @@ export function insertStatement(table, row) {
   return `INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map((c) => sqlValue(row[c])).join(', ')});`
 }
 
-export function tableStatements(table, jsonl) {
+export function parseJsonlRows(jsonl) {
   return jsonl
     .split('\n')
     .filter((l) => l.trim() !== '')
-    .map((l) => insertStatement(table, JSON.parse(l)))
+    .map((l) => JSON.parse(l))
+}
+
+export function tableStatements(table, jsonl) {
+  return parseJsonlRows(jsonl).map((row) => insertStatement(table, row))
 }
 
 /** Read and verify a backup directory; returns an ordered list of SQL statements. */
 export function buildStatements(dir, options = {}) {
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
   if (manifest.version !== 2) throw new Error(`unsupported manifest version ${manifest.version}`)
-  const fkDeps = options.fkDeps ?? parseForeignKeys(options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR)
+  const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR
+  const fkDeps = options.fkDeps ?? parseForeignKeys(migrationsDir)
+  const primaryKeys = options.primaryKeys ?? parsePrimaryKeys(migrationsDir)
   const orderedTables = orderTablesByFk(manifest.tables, fkDeps)
   const statements = [DEFER_FK_PRAGMA]
   for (const t of orderedTables) {
     if (!IDENT.test(t.name)) throw new Error('invalid table name in manifest')
-    let rows = 0
+    const tableRows = []
     for (const part of t.parts) {
       // Parts are looked up by file name, so a directory of downloaded objects works as is.
       const data = readFileSync(join(dir, basename(part.key)))
       const digest = createHash('sha256').update(data).digest('hex')
       if (digest !== part.sha256) throw new Error(`checksum mismatch for ${basename(part.key)}`)
-      const stmts = tableStatements(t.name, data.toString('utf8'))
-      if (stmts.length !== part.rows)
+      const parsed = parseJsonlRows(data.toString('utf8'))
+      if (parsed.length !== part.rows)
         throw new Error(`row count mismatch for ${basename(part.key)}`)
-      rows += stmts.length
-      statements.push(...stmts)
+      tableRows.push(...parsed)
     }
-    if (rows !== t.rows) throw new Error(`row count mismatch for ${t.name}`)
+    if (tableRows.length !== t.rows) throw new Error(`row count mismatch for ${t.name}`)
+    const deduped = deduplicateRows(tableRows, primaryKeys.get(t.name))
+    for (const row of deduped) {
+      statements.push(insertStatement(t.name, row))
+    }
   }
   // Pending and approved login-with-device requests must not survive a restore (older backups held them).
   statements.push('DELETE FROM "auth_requests";')

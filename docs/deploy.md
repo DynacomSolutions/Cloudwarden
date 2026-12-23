@@ -111,7 +111,8 @@ serialised (`deploy-<environment>` concurrency group, queued rather than cancell
 
    Optionally add the variables (not secrets) `ADMIN_ENABLED`, `SIGNUPS_ALLOWED`, `FEDERATION_ENABLED` and
    `MAIL_DISABLED` (set to `true` for an account without Email Sending; see docs/emailless.md); all
-   default to `false`. A repository variable applies to every environment, and an environment variable of the same name
+   default to `false`. Set `EVENT_RETENTION_DAYS` to control daily audit event pruning (default `365`; set `0` to
+   disable; see `docs/events.md`). A repository variable applies to every environment, and an environment variable of the same name
    overrides it, so you can set a shared default at repository level and differ per environment. Federation is
    enabled on a deployment by setting `FEDERATION_ENABLED=true` for it.
 

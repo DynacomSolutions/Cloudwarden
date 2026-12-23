@@ -6,12 +6,26 @@ A Cron Trigger (`17 3 * * *`, daily at 03:17 UTC, set in `cloudflare.config.ts`)
 ## Layout
 
 ```
-backups/<YYYY-MM-DD>/run-<epoch seconds>/<table>.<NNNN>.jsonl   one JSON object per row, about 5 MB per part
-backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered parts, row counts, SHA-256; written last
+backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/<table>.<NNNN>.jsonl   one JSON object per row, about 5 MB per part
+backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/manifest.json          tables, ordered parts, row counts, SHA-256; written last
 ```
 
-- Tables are read in pages of 500 rows ordered by `rowid` and flushed to R2 as part files of about 5 MB, so memory
-  use does not grow with table size. BLOB columns are written as `{"$blob":"<base64>"}`.
+- Tables are read in pages ordered by `rowid` (200 rows per page by default so tables with large encrypted payloads
+  and future tables stay safely within the Worker memory limit; 2,000 rows per page for an explicit allowlist of
+  narrow metadata and join tables such as `events`, `ciphers_collections`, `folders_ciphers`, `groups_users` and
+  `users_collections`) and flushed to R2 as part files of about 5 MB. BLOB columns are written as
+  `{"$blob":"<base64>"}`.
+- Scheduled runs hold a conditional R2 lease (`backups/.lock`, 10-minute stale expiry) and give each run a random hex
+  nonce in its directory prefix so concurrent invocations cannot overwrite or delete each other's parts. Runs track both
+  D1 query usage (600 queries on the daily run, 400 on hourly resume to leave headroom for purge and federation resync)
+  and wall-clock time (20 seconds per invocation). Periodic progress checkpoints (`backups/.in-progress.json`) are
+  throttled to at most once every 5 seconds (staying below R2's per-key write rate limit) and logged as non-fatal
+  warnings if a periodic write fails; when pausing on a step budget limit, the final checkpoint write retries with
+  short backoff. The hourly cron resumes any pending checkpoint (skipping 03:xx UTC when the daily trigger runs) until
+  all tables finish, then writes `manifest.json`, deletes the checkpoint and prunes expired backups. Checkpoints older
+  than 24 hours are discarded and their incomplete parts are removed so a stalled run never blocks future backups.
+- Before starting the daily export, the daily trigger prunes audit events older than `EVENT_RETENTION_DAYS` (default
+  `365`; set `0` to disable, see `docs/events.md`) in bounded batches so unbounded event growth does not bloat backups.
 - Every run has its own directory. The manifest is written last (an older manifest at the same path is deleted first),
   so a run directory without `manifest.json` is incomplete; do not restore from it. A failed run deletes the parts it
   wrote.
@@ -33,11 +47,16 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered 
 
 ## Consistency
 
-The export is not a point-in-time snapshot. Pages and tables are read at slightly different moments, so rows written
-during a run can appear in one table and not in a related one (for example a cipher whose folder link is missing).
-The restore script defers foreign key checks, but orphaned references can still fail the final commit. For a
-consistent copy use D1 Time Travel (`cf cli search "d1 time travel restore"`) and treat these exports as a portable
-fallback, ideally taken at the quiet hour the schedule uses.
+The export is not a point-in-time snapshot. Pages and tables are read at slightly different moments, and a checkpointed
+backup can span multiple hourly invocations. Rows written during a run can appear in one table and not in a related one
+(for example a cipher whose folder link is missing), and a row that is deleted and re-inserted between resume steps can
+receive a higher `rowid` and appear again in a later part. To handle resume duplicates safely, `scripts/restore-backup.mjs`
+deduplicates rows within each table by primary key (keeping the latest exported copy) and emits plain `INSERT INTO`
+statements. Restoring into an already-populated database is unsupported: plain `INSERT INTO` fails with a
+`UNIQUE constraint failed` error instead of silently overwriting or cascade-deleting existing rows. The restore script
+also defers foreign key checks, though orphaned references can still fail the final commit. For a consistent copy use D1
+Time Travel (`cf cli search "d1 time travel restore"`) and treat these exports as a portable fallback, ideally taken at
+the quiet hour the schedule uses.
 
 ## Security
 

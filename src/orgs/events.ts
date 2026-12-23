@@ -3,8 +3,9 @@ import type { Context } from 'hono'
 import { fromB64u, toB64u, utf8 } from '../auth/crypto'
 import type { Db } from '../db'
 import { runBatch, schema } from '../db'
-import type { Env } from '../env'
+import type { Bindings, Env } from '../env'
 import { ApiError } from '../errors'
+import { log } from '../log'
 import { Status } from './constants'
 
 export interface EventInput {
@@ -359,4 +360,109 @@ export async function listEvents(
     data: page.map(map),
     continuationToken: rows.length > EVENT_PAGE_SIZE && last ? encodeCursor(last, window) : null,
   }
+}
+
+/** Default audit event retention window in days when `EVENT_RETENTION_DAYS` is unset. */
+export const DEFAULT_EVENT_RETENTION_DAYS = 365
+/** Rows deleted per D1 batch during daily event retention pruning. */
+export const EVENT_PRUNE_BATCH_SIZE = 1000
+/** Maximum batches per invocation so daily pruning stays well inside D1 query limits. */
+export const EVENT_PRUNE_MAX_BATCHES = 50
+/** Wall-clock budget per invocation for event retention pruning. */
+export const EVENT_PRUNE_BUDGET_MS = 10_000
+
+export interface EventPruneOptions {
+  batchSize?: number
+  maxBatches?: number
+  budgetMs?: number
+  clock?: () => number
+}
+
+export interface EventPruneResult {
+  retentionDays: number
+  deleted: number
+  batches: number
+  hasMore: boolean
+}
+
+/**
+ * Parses `EVENT_RETENTION_DAYS`:
+ * - unset or empty -> 365 days (default)
+ * - `'0'` -> 0 (disables pruning)
+ * - positive integer -> that many days
+ * - anything else (negative, non-integer, non-numeric, unsafe integer) -> logs a warning and
+ *   falls back to 365 days so a misconfiguration never causes unexpected deletion.
+ */
+export function parseEventRetentionDays(raw: string | undefined, env?: Bindings): number {
+  if (raw === undefined) return DEFAULT_EVENT_RETENTION_DAYS
+  const trimmed = raw.trim()
+  if (trimmed === '') return DEFAULT_EVENT_RETENTION_DAYS
+  if (!/^\d+$/.test(trimmed)) {
+    log('warn', 'events.invalid_retention_days', { value: trimmed.slice(0, 64) }, env)
+    return DEFAULT_EVENT_RETENTION_DAYS
+  }
+  const days = Number(trimmed)
+  if (!Number.isSafeInteger(days) || days < 0) {
+    log('warn', 'events.invalid_retention_days', { value: trimmed.slice(0, 64) }, env)
+    return DEFAULT_EVENT_RETENTION_DAYS
+  }
+  return days
+}
+
+/**
+ * Daily retention sweep for the `events` table. Deletes rows older than `EVENT_RETENTION_DAYS` in
+ * bounded batches using the `events_date_idx` index, and atomically clamps any
+ * `org_integrations.cursor` left above the table's maximum `rowid` in the same `db.batch()` so
+ * SQLite rowid reuse after pruning can never cause new events to be skipped or old events replayed.
+ */
+export async function pruneExpiredEvents(
+  env: Bindings,
+  now = Date.now(),
+  options: EventPruneOptions = {},
+): Promise<EventPruneResult> {
+  const retentionDays = parseEventRetentionDays(env.EVENT_RETENTION_DAYS, env)
+  if (retentionDays === 0) {
+    return { retentionDays: 0, deleted: 0, batches: 0, hasMore: false }
+  }
+
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? EVENT_PRUNE_BATCH_SIZE))
+  const maxBatches = Math.max(1, Math.floor(options.maxBatches ?? EVENT_PRUNE_MAX_BATCHES))
+  const clock = options.clock ?? Date.now
+  const deadline = clock() + (options.budgetMs ?? EVENT_PRUNE_BUDGET_MS)
+  const cutoff = now - retentionDays * DAY_MS
+
+  let deleted = 0
+  let batches = 0
+  let hasMore = false
+
+  for (let i = 0; i < maxBatches; i++) {
+    if (i > 0 && clock() >= deadline) {
+      hasMore = true
+      break
+    }
+    const deleteStmt = env.DB.prepare(
+      'DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE event_date < ? LIMIT ?)',
+    ).bind(cutoff, batchSize)
+    const clampCursorsStmt = env.DB.prepare(
+      `UPDATE org_integrations
+       SET cursor = coalesce((SELECT max(rowid) FROM events WHERE organization_uuid = org_integrations.organization_uuid), 0)
+       WHERE cursor > (SELECT coalesce(max(rowid), 0) FROM events)`,
+    )
+    const [delRes] = await env.DB.batch([deleteStmt, clampCursorsStmt])
+    const changes = delRes?.meta?.changes ?? 0
+    batches++
+    deleted += changes
+    if (changes < batchSize) {
+      hasMore = false
+      break
+    }
+    if (i === maxBatches - 1) {
+      hasMore = true
+    }
+  }
+
+  if (deleted > 0 || hasMore) {
+    log('info', 'events.pruned', { retentionDays, deleted, batches, hasMore }, env)
+  }
+  return { retentionDays, deleted, batches, hasMore }
 }

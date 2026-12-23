@@ -76,3 +76,15 @@ sent by a client is dropped.
 | 1618, 1619 | Item organisation accepted, declined | No personal item transfer prompt. |
 | 1622, 1623 | Automatic confirmation turned on or off by the portal | No provider portal. |
 | 1800 to 1803, 1900 to 1903 | Provider events | No providers. |
+
+## Retention
+
+The daily scheduled trigger (`17 3 * * *`) prunes rows in `events` older than `EVENT_RETENTION_DAYS` days in bounded
+batches (1,000 rows per batch, up to 50 batches per run) using `events_date_idx`.
+
+- Default: `365` days.
+- Set `EVENT_RETENTION_DAYS=0` to disable pruning and keep all events indefinitely.
+- Invalid values (negative numbers, decimals or non-numeric strings) log an `events.invalid_retention_days` warning and
+  fall back to `365` days.
+- Each pruning batch atomically clamps any `org_integrations.cursor` left above the table's maximum `rowid`, so
+  SQLite `rowid` reuse after pruning does not cause event delivery to skip new events or replay old ones.

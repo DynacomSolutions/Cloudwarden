@@ -21,6 +21,7 @@ import { list } from '../sm/data'
 import {
   configJson,
   DopplerConfigDeletedError,
+  type DopplerSealedSecrets,
   DopplerSyncBusyError,
   dopplerServiceTokenSchema,
   dopplerSlugSchema,
@@ -306,10 +307,35 @@ smDopplerSync.put(`${BASE}/:id`, async (c) => {
     })
   }
 
-  const stored = await openDopplerSecrets(c.env, row.uuid, row.sealedSecrets)
+  const needsStoredServiceToken = !body.serviceToken
+  const needsStoredOrgKey = !body.organizationKey
+  let stored: (DopplerSealedSecrets & { stale: boolean }) | null = null
+  if (needsStoredServiceToken || needsStoredOrgKey) {
+    try {
+      stored = await openDopplerSecrets(c.env, row.uuid, row.sealedSecrets)
+    } catch (err) {
+      if (err instanceof ApiError) throw err
+      const missingFields: Record<string, string[]> = {}
+      if (needsStoredServiceToken) {
+        missingFields.serviceToken = [
+          'Stored credentials could not be decrypted; supply a replacement Doppler service token.',
+        ]
+      }
+      if (needsStoredOrgKey) {
+        missingFields.organizationKey = [
+          'Stored credentials could not be decrypted; supply a replacement organisation key.',
+        ]
+      }
+      throw new ApiError(
+        400,
+        'Stored credentials could not be decrypted. Provide replacement credentials to repair this sync configuration.',
+        missingFields,
+      )
+    }
+  }
   const nextSecrets = {
-    serviceToken: body.serviceToken ?? stored.serviceToken,
-    organizationKey: body.organizationKey ?? stored.organizationKey,
+    serviceToken: body.serviceToken ?? (stored?.serviceToken as string),
+    organizationKey: body.organizationKey ?? (stored?.organizationKey as string),
   }
   await assertValidOrgKeyForProject(targetProject.name, nextSecrets.organizationKey)
 
@@ -334,7 +360,7 @@ smDopplerSync.put(`${BASE}/:id`, async (c) => {
         : row.nextSyncAt
 
   const sealedSecrets =
-    credentialsReplaced || stored.stale
+    credentialsReplaced || stored?.stale
       ? await sealDopplerSecrets(c.env, row.uuid, nextSecrets)
       : row.sealedSecrets
 

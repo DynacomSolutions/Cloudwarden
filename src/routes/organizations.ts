@@ -21,6 +21,7 @@ import { EventType, Role, Status } from '../orgs/constants'
 import { assertNotClaimed } from '../orgs/domains'
 import { eventStatement } from '../orgs/events'
 import { assertNotLastOwner } from '../orgs/members'
+import { assertSingleOrgCompliant } from '../orgs/policies'
 import { loadSubscription } from '../orgs/subscription'
 import { authOnce } from '../orgs/util'
 import { orgJson, profileOrganizations } from '../orgs/views'
@@ -77,6 +78,7 @@ export const createOrganization = async (c: Ctx) => {
   const body = await parseBody(c, createSchema)
   const db = createDb(c.env.DB)
   const user = c.var.user
+  await assertSingleOrgCompliant(db, user.uuid, null, Role.Owner)
   const orgUuid = crypto.randomUUID()
   const memberUuid = crypto.randomUUID()
   const now = Date.now()

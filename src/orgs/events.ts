@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lt, lte, or, type SQL } from 'drizzle-orm'
+import { and, desc, eq, gte, lt, lte, or, type SQL, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { fromB64u, toB64u, utf8 } from '../auth/crypto'
 import type { Db } from '../db'
@@ -69,6 +69,50 @@ export function eventStatement(
     ipAddress: meta.ipAddress,
     eventDate: e.date ?? Date.now(),
   })
+}
+
+/**
+ * Like `eventStatement`, but inserts the event only while `guard` holds on `users_organizations`.
+ * Place it before the guarded update or delete in the same batch so a lost race writes no event.
+ */
+export function eventStatementIf(
+  db: Db,
+  c: Context<Env>,
+  e: EventInput,
+  guard: SQL,
+  actor: string | null = c.var.user?.uuid ?? null,
+) {
+  const meta = requestMeta(c)
+  const str = (v: string | null | undefined, col: string) =>
+    sql<string | null>`${v ?? null}`.as(col)
+  const num = (v: number | null | undefined, col: string) =>
+    sql<number | null>`${v ?? null}`.as(col)
+  return db.insert(schema.events).select(
+    db
+      .select({
+        uuid: sql<string>`${crypto.randomUUID()}`.as('uuid'),
+        eventType: sql<number>`${e.type}`.as('event_type'),
+        userUuid: str(e.userUuid, 'user_uuid'),
+        organizationUuid: str(e.organizationUuid, 'organization_uuid'),
+        cipherUuid: str(e.cipherUuid, 'cipher_uuid'),
+        collectionUuid: str(e.collectionUuid, 'collection_uuid'),
+        groupUuid: str(e.groupUuid, 'group_uuid'),
+        policyUuid: str(e.policyUuid, 'policy_uuid'),
+        organizationUserUuid: str(e.organizationUserUuid, 'organization_user_uuid'),
+        actingUserUuid: str(e.actingUserUuid ?? actor, 'acting_user_uuid'),
+        secretUuid: str(e.secretUuid, 'secret_uuid'),
+        projectUuid: str(e.projectUuid, 'project_uuid'),
+        serviceAccountUuid: str(e.serviceAccountUuid, 'service_account_uuid'),
+        grantedServiceAccountUuid: str(e.grantedServiceAccountUuid, 'granted_service_account_uuid'),
+        sendUuid: str(e.sendUuid, 'send_uuid'),
+        systemUser: num(e.systemUser, 'system_user'),
+        deviceType: num(e.deviceType ?? meta.deviceType, 'device_type'),
+        ipAddress: str(meta.ipAddress, 'ip_address'),
+        eventDate: sql<number>`${e.date ?? Date.now()}`.as('event_date'),
+      })
+      .from(schema.usersOrganizations)
+      .where(guard),
+  )
 }
 
 /** What `userEventStatements` can add to the rows it writes. */

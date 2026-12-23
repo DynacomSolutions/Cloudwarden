@@ -19,6 +19,7 @@ import { ApiError } from '../errors'
 import { errorKind, log } from '../log'
 import { bumpOrgRevision, type Member, requireOrg, storedPermissions } from '../orgs/access'
 import { requireOrgApiAuth } from '../orgs/api-keys'
+import { dropMemberStateFor } from '../orgs/ciphers'
 import {
   EventSystemUser,
   EventType,
@@ -35,12 +36,14 @@ import {
   accessOf,
   assertCanAssign,
   assertIdsInOrg,
+  assertNotFederatedOwner,
   assertNotLastOwner,
   dedupeSelections,
   getTarget,
   loadMemberLists,
   type MemberLists,
   permissionsColumn,
+  prepareRestoreMember,
   type Selection,
   VALID_ROLES,
 } from '../orgs/members'
@@ -50,7 +53,6 @@ import {
   insertMemberStatements,
   invitedMember,
   memberByEmail,
-  statusOnRestore,
   systemActor,
 } from '../orgs/provisioning'
 import {
@@ -62,6 +64,7 @@ import {
   subscriptionUpsert,
 } from '../orgs/subscription'
 import { batch } from '../orgs/util'
+import { grantorOf } from '../pam/manage-guard'
 import { normalizeKeys } from '../validation'
 import { chunk } from '../vault/ciphers'
 import { sendInvite } from './org-users'
@@ -371,7 +374,7 @@ function registerMembers(r: Hono<Env>, p: string) {
     const cols = dedupeSelections(b.collections ?? [])
     const groups = [...new Set(b.groups ?? [])]
     await checkRefs(db, orgUuid, cols, groups)
-    const m = await invitedMember(db, orgUuid, {
+    const { member: m, hasAccount } = await invitedMember(db, orgUuid, {
       email,
       type: b.type,
       accessAll: false,
@@ -379,7 +382,7 @@ function registerMembers(r: Hono<Env>, p: string) {
       permissions: memberPermissionsColumn(b.type, b.permissions),
     })
     await batch(db, [
-      ...insertMemberStatements(db, m, `organization:${orgUuid}`),
+      ...insertMemberStatements(db, m, `organization:${orgUuid}`, hasAccount),
       ...accessStatements(db, m.uuid, m.accessAll, cols, groups, true),
       ev(db, c, {
         type: EventType.OrganizationUserInvited,
@@ -404,6 +407,7 @@ function registerMembers(r: Hono<Env>, p: string) {
     const actor = systemActor(orgUuid)
     assertCanAssign(actor, target.atype)
     assertCanAssign(actor, b.type)
+    await assertNotFederatedOwner(db, target, b.type)
     const cols = b.collections == null ? null : dedupeSelections(b.collections)
     const groups = b.groups == null ? null : [...new Set(b.groups)]
     await checkRefs(db, orgUuid, cols ?? [], groups ?? [])
@@ -451,6 +455,7 @@ function registerMembers(r: Hono<Env>, p: string) {
     await assertNotLastOwner(db, orgUuid, target)
     await batch(db, [
       bumpOrgRevision(db, orgUuid, Date.now()),
+      ...(target.userUuid ? dropMemberStateFor(db, target.userUuid, orgUuid) : []),
       db.delete(schema.usersOrganizations).where(eq(schema.usersOrganizations.uuid, target.uuid)),
       ev(db, c, {
         type: EventType.OrganizationUserRemoved,
@@ -509,7 +514,11 @@ function registerMembers(r: Hono<Env>, p: string) {
     await batch(db, [
       db
         .update(schema.usersOrganizations)
-        .set({ status: Status.Revoked, updatedAt: Date.now() })
+        .set({
+          status: Status.Revoked,
+          ...(target.status === Status.Invited ? { userUuid: null } : {}),
+          updatedAt: Date.now(),
+        })
         .where(eq(schema.usersOrganizations.uuid, target.uuid)),
       ev(db, c, {
         type: EventType.OrganizationUserRevoked,
@@ -525,13 +534,18 @@ function registerMembers(r: Hono<Env>, p: string) {
     const db = createDb(c.env.DB)
     const orgUuid = orgOf(c)
     const target = await getTarget(db, orgUuid, c.req.param('id'))
-    assertCanAssign(systemActor(orgUuid), target.atype)
-    if (target.status !== Status.Revoked) throw new ApiError(400, 'User is not revoked.')
+    const actor = systemActor(orgUuid)
+    const nextStatus = await prepareRestoreMember(db, actor, target, grantorOf(actor))
     await batch(db, [
       db
         .update(schema.usersOrganizations)
-        .set({ status: statusOnRestore(target), updatedAt: Date.now() })
-        .where(eq(schema.usersOrganizations.uuid, target.uuid)),
+        .set({ status: nextStatus, updatedAt: Date.now() })
+        .where(
+          and(
+            eq(schema.usersOrganizations.uuid, target.uuid),
+            eq(schema.usersOrganizations.status, Status.Revoked),
+          ),
+        ),
       ev(db, c, {
         type: EventType.OrganizationUserRestored,
         organizationUserUuid: target.uuid,

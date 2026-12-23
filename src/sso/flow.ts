@@ -7,6 +7,7 @@ import { ApiError } from '../errors'
 import { isStandInUser } from '../federation/standin'
 import { Role, Status } from '../orgs/constants'
 import { orgClaimsEmail } from '../orgs/domains'
+import { assertSingleOrgCompliant } from '../orgs/policies'
 import { assertSeatsAvailable } from '../orgs/subscription'
 import { SsoError } from './errors'
 
@@ -246,6 +247,13 @@ export async function provisionSsoUser(
       if (!m || m.status === Status.Revoked) {
         throw new SsoError('Your account is not a member of this organization.')
       }
+      if (m.status === Status.Invited) {
+        try {
+          await assertSingleOrgCompliant(db, user.uuid, orgUuid, m.atype)
+        } catch (err) {
+          throw err instanceof ApiError ? new SsoError(err.message) : err
+        }
+      }
     } else {
       ;[user] = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1)
       // An existing account is linked by email only when it already joined the organisation
@@ -379,6 +387,11 @@ async function ensureMembership(db: Db, orgUuid: string, user: User, now: number
   }
   if (m && m.status !== Status.Invited) return
   if (m) {
+    try {
+      await assertSingleOrgCompliant(db, user.uuid, orgUuid, m.atype)
+    } catch (err) {
+      throw err instanceof ApiError ? new SsoError(err.message) : err
+    }
     await db
       .update(schema.usersOrganizations)
       .set({ userUuid: user.uuid, status: Status.Accepted, updatedAt: now })
@@ -386,6 +399,7 @@ async function ensureMembership(db: Db, orgUuid: string, user: User, now: number
     return
   }
   try {
+    await assertSingleOrgCompliant(db, user.uuid, orgUuid, Role.User)
     await assertSeatsAvailable(db, orgUuid)
   } catch (err) {
     throw err instanceof ApiError ? new SsoError(err.message) : err

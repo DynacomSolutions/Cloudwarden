@@ -37,7 +37,7 @@ sync.get('/api/sync', requireAuth, async (c) => {
     folders: folderRows.map(folderJson),
     collections: [...orgData.collections, ...fed.collections],
     ciphers: [
-      ...(await cipherResponses(c.env, db, cipherRows)),
+      ...(await cipherResponses(c.env, db, cipherRows, user.uuid)),
       ...orgData.ciphers,
       ...fed.ciphers,
     ],

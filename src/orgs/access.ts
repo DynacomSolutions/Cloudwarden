@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, type SQL, sql } from 'drizzle-orm'
 import type { Db } from '../db'
 import { schema } from '../db'
 import { ApiError } from '../errors'
@@ -293,10 +293,10 @@ export async function listAccessibleCollections(db: Db, userUuid: string, ua?: U
 }
 
 /** Bumps the account revision date of every active member so their clients resync. */
-export const bumpOrgRevision = (db: Db, orgUuid: string, now: number) =>
-  db
+export const bumpOrgRevision = (db: Db, orgUuid: string, now: number, guard?: SQL) => {
+  const members = sql`${schema.users.uuid} in (select ${schema.usersOrganizations.userUuid} from ${schema.usersOrganizations} where ${schema.usersOrganizations.organizationUuid} = ${orgUuid} and ${schema.usersOrganizations.status} >= ${Status.Accepted})`
+  return db
     .update(schema.users)
     .set({ updatedAt: now })
-    .where(
-      sql`${schema.users.uuid} in (select ${schema.usersOrganizations.userUuid} from ${schema.usersOrganizations} where ${schema.usersOrganizations.organizationUuid} = ${orgUuid} and ${schema.usersOrganizations.status} >= ${Status.Accepted})`,
-    )
+    .where(guard ? and(members, guard) : members)
+}

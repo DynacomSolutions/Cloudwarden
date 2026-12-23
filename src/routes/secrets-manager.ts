@@ -603,21 +603,23 @@ secretsManager.post('/api/secrets/delete', async (c) =>
   bulkDelete(
     c,
     await parseBody(c, idList),
-    (db, ids) =>
-      inChunks(ids, (part) =>
+    async (db, ids) => {
+      const secrets = await inChunks(ids, (part) =>
         db
           .select()
           .from(schema.smSecrets)
           .where(and(inArray(schema.smSecrets.uuid, part), isNull(schema.smSecrets.deletedAt))),
-      ),
-    async (ctx, s) => {
-      const projects = (await projectsOfSecrets(createDb(c.env.DB), [s.uuid])).get(s.uuid) ?? []
-      return secretAccess(
-        ctx,
-        s.uuid,
-        projects.map((p) => p.id),
-      ).write
+      )
+      const projects = await projectsOfSecrets(
+        db,
+        secrets.map((s) => s.uuid),
+      )
+      return secrets.map((s) => ({
+        ...s,
+        projectIds: (projects.get(s.uuid) ?? []).map((p) => p.id),
+      }))
     },
+    (ctx, s) => secretAccess(ctx, s.uuid, s.projectIds).write,
     (db, ctx, rows, now) =>
       // Deleting moves the secret to the trash; emptying the trash removes it for good.
       rows.flatMap((s) => [

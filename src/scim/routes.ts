@@ -28,7 +28,12 @@ import {
 } from '../orgs/provisioning'
 import { assertSeatsAvailable } from '../orgs/subscription'
 import { batch } from '../orgs/util'
-import { assertGroupJoinAllowed, groupMemberSet, SCIM_GRANTOR } from '../pam/manage-guard'
+import {
+  assertGroupJoinAllowed,
+  assertRestoreAllowed,
+  groupMemberSet,
+  SCIM_GRANTOR,
+} from '../pam/manage-guard'
 import { clientKey, overLimit } from '../ratelimit'
 import { sendInvite } from '../routes/org-users'
 import { isUuid } from '../sm/auth'
@@ -414,6 +419,8 @@ async function updateUser(c: Ctx, db: Db, current: UserRow, desired: Json) {
   // The address of an invitation not yet linked to an account follows the directory.
   const email = emailFrom(desired)
   if (email && !m.userUuid && email !== m.email) {
+    assertCanAssign(systemActor(orgUuid), m.atype)
+    await assertRestoreAllowed(db, SCIM_GRANTOR, m)
     const clash = await memberByEmail(db, orgUuid, email)
     if (clash && clash.uuid !== m.uuid)
       throw new ScimError(409, 'User already exists.', 'uniqueness')

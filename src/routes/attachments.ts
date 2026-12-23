@@ -276,7 +276,16 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
         ...touchStatements(c, loaded, now),
       ])
     } catch (e) {
-      await c.env.ATTACHMENTS.delete(r2Key).catch(() => {})
+      // Re-read the row before deleting: on an ambiguous D1 error the batch may have committed.
+      const row = await db
+        .select({ id: schema.attachments.id })
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, attachmentId))
+        .limit(1)
+        .catch(() => null)
+      if (row !== null && row.length === 0) {
+        await c.env.ATTACHMENTS.delete(r2Key).catch(() => {})
+      }
       throw e
     }
     await announce(c, loaded, now)

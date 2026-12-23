@@ -35,6 +35,7 @@ import { assertSeatsAvailable } from '../orgs/subscription'
 import { collectionDetailsJson, profileOrganizations } from '../orgs/views'
 import {
   assertAccessAllGrantAllowed,
+  assertBlanketPermissionsAllowed,
   assertGroupJoinAllowed,
   assertManageGrantsAllowed,
   grantorOf,
@@ -174,6 +175,7 @@ export async function inviteFederated(
   if (groupIds.length) await assertIdsInOrg(db, 'group', orgUuid, groupIds)
   // The invited member never receives Manage access on a covered collection from a non-admin (PAM).
   const grantor = grantorOf(actor)
+  await assertBlanketPermissionsAllowed(db, grantor, orgUuid, body.type, body.permissions)
   if (body.accessAll === true) await assertAccessAllGrantAllowed(db, grantor, orgUuid)
   else await assertManageGrantsAllowed(db, grantor, orgUuid, collections)
   await assertGroupJoinAllowed(db, grantor, orgUuid, groupIds)

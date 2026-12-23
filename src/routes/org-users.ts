@@ -48,6 +48,7 @@ import { assertSeatsAvailable } from '../orgs/subscription'
 import { authOnce, batch } from '../orgs/util'
 import {
   assertAccessAllGrantAllowed,
+  assertBlanketPermissionsAllowed,
   assertGroupJoinAllowed,
   assertManageGrantsAllowed,
   assertRestoreAllowed,
@@ -278,6 +279,7 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
   if (groupIds.length) await assertIdsInOrg(db, 'group', orgUuid, groupIds)
   // A new member never receives Manage access on a covered collection from a non-admin (PAM).
   const grantor = grantorOf(actor)
+  await assertBlanketPermissionsAllowed(db, grantor, orgUuid, body.type, body.permissions)
   if (body.accessAll) await assertAccessAllGrantAllowed(db, grantor, orgUuid)
   else await assertManageGrantsAllowed(db, grantor, orgUuid, collections)
   await assertGroupJoinAllowed(db, grantor, orgUuid, groupIds)
@@ -1076,6 +1078,7 @@ const updateMember = async (c: Ctx) => {
   // New or escalated collection grants, `accessAll`, and new groups need own Manage access
   // (PAM for non-admins, and all collections when `allowAdminAccessToAllCollectionItems` is off).
   const grantor = grantorOf(actor)
+  await assertBlanketPermissionsAllowed(db, grantor, orgUuid, body.type, body.permissions, target)
   if (body.accessAll === true && !target.accessAll) {
     await assertAccessAllGrantAllowed(db, grantor, orgUuid)
   }

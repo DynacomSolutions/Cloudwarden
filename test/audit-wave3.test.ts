@@ -5,6 +5,7 @@ import { app } from '../src/index'
 import { EventType } from '../src/orgs/constants'
 import { STALE_MESSAGE } from '../src/vault/ciphers'
 import { BASE, waitFor } from './helpers'
+import { bearer, orgApiKey, raw } from './org-api-helpers'
 import { type Actor, actor, addMember, createOrg, loginCipher } from './org-helpers'
 
 const uploadMultipart = (
@@ -1276,4 +1277,193 @@ describe('Audit Wave 3: F-25 eliminate N+1 query loops', () => {
     expect(delSecretsBody.data).toHaveLength(120)
     expect(delSecretsBody.data.every((r) => r.error === null)).toBe(true)
   })
+})
+
+describe('Audit Wave 3: SCIM and Custom-role blanket permission guards when admin access is restricted', () => {
+  const setupRestricted = async (prefix: string) => {
+    const owner = await actor(`${prefix}-owner@example.com`)
+    const admin = await actor(`${prefix}-admin@example.com`)
+    const { id: orgId, defaultCollectionId } = await createOrg(owner)
+    const adminMemberId = await addMember(owner, orgId, admin, { type: 1 })
+    const item = await createOrgItem(owner, orgId, defaultCollectionId, '2.secret')
+    const manageGroup = await owner.json(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'manage-group',
+      collections: [
+        { id: defaultCollectionId, readOnly: false, hidePasswords: false, manage: true },
+      ],
+    })
+    const accessAllGroup = await owner.json(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'all-group',
+      accessAll: true,
+    })
+    const plainGroup = await owner.json(`/api/organizations/${orgId}/groups`, 'POST', {
+      name: 'plain-group',
+      accessAll: false,
+    })
+    const off = await owner.call(`/api/organizations/${orgId}/collection-management`, 'PUT', {
+      limitCollectionCreation: true,
+      limitCollectionDeletion: true,
+      limitItemDeletion: false,
+      allowAdminAccessToAllCollectionItems: false,
+    })
+    expect(off.status).toBe(200)
+    expect((await admin.call(`/api/ciphers/${item.id}`)).status).toBe(404)
+    return {
+      owner,
+      admin,
+      orgId,
+      adminMemberId,
+      item,
+      manageGroup,
+      accessAllGroup,
+      plainGroup,
+      defaultCollectionId,
+    }
+  }
+
+  for (const which of ['manageGroup', 'accessAllGroup'] as const) {
+    it(`refuses SCIM PATCH adding an Admin to ${which} when allowAdminAccessToAllCollectionItems is off`, async () => {
+      const s = await setupRestricted(`w3-scim-${which.toLowerCase()}`)
+      const scimKey = await orgApiKey(s.admin, s.orgId, 2)
+      expect(
+        (await s.admin.call(`/api/organizations/${s.orgId}/scim-config`, 'PUT', { enabled: true }))
+          .status,
+      ).toBe(200)
+
+      const patch = await raw(`/scim/v2/${s.orgId}/Groups/${s[which].id}`, {
+        method: 'PATCH',
+        headers: bearer(scimKey),
+        body: {
+          schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+          Operations: [{ op: 'add', path: 'members', value: [{ value: s.adminMemberId }] }],
+        },
+      })
+      expect(patch.status).toBe(403)
+      expect((await s.admin.call(`/api/ciphers/${s.item.id}`)).status).toBe(404)
+    })
+  }
+
+  it('allows SCIM PATCH for groups without collection or accessAll grants and blocks SCIM restore of granted members when restricted', async () => {
+    const s = await setupRestricted('w3-scim-plain-restore')
+    const scimKey = await orgApiKey(s.admin, s.orgId, 2)
+    expect(
+      (await s.admin.call(`/api/organizations/${s.orgId}/scim-config`, 'PUT', { enabled: true }))
+        .status,
+    ).toBe(200)
+
+    // Group with no collection grants and accessAll=false stays allowed via SCIM.
+    const plainPatch = await raw(`/scim/v2/${s.orgId}/Groups/${s.plainGroup.id}`, {
+      method: 'PATCH',
+      headers: bearer(scimKey),
+      body: {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'add', path: 'members', value: [{ value: s.adminMemberId }] }],
+      },
+    })
+    expect(plainPatch.status).toBe(200)
+
+    // Revoked member with collection access cannot be restored via SCIM when restricted.
+    const granted = await actor('w3-scim-restore-granted@example.com')
+    const grantedId = await addMember(s.owner, s.orgId, granted, {
+      type: 2,
+      collections: [
+        { id: s.defaultCollectionId, readOnly: true, hidePasswords: false, manage: false },
+      ],
+    })
+    expect(
+      (await s.owner.call(`/api/organizations/${s.orgId}/users/${grantedId}/revoke`, 'PUT')).status,
+    ).toBe(200)
+
+    const restoreGranted = await raw(`/scim/v2/${s.orgId}/Users/${grantedId}`, {
+      method: 'PATCH',
+      headers: bearer(scimKey),
+      body: {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'replace', path: 'active', value: true }],
+      },
+    })
+    expect(restoreGranted.status).toBe(403)
+
+    // Revoked member without any collection/group/blanket grants can still be restored via SCIM.
+    const bare = await actor('w3-scim-restore-bare@example.com')
+    const bareId = await addMember(s.owner, s.orgId, bare, { type: 2 })
+    expect(
+      (await s.owner.call(`/api/organizations/${s.orgId}/users/${bareId}/revoke`, 'PUT')).status,
+    ).toBe(200)
+
+    const restoreBare = await raw(`/scim/v2/${s.orgId}/Users/${bareId}`, {
+      method: 'PATCH',
+      headers: bearer(scimKey),
+      body: {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+        Operations: [{ op: 'replace', path: 'active', value: true }],
+      },
+    })
+    expect(restoreBare.status).toBe(200)
+  })
+
+  for (const perm of ['editAnyCollection', 'manageCiphers', 'deleteAnyCollection'] as const) {
+    it(`blocks Admin from granting Custom ${perm} via invite, update, or restore when restricted`, async () => {
+      const s = await setupRestricted(`w3-custom-${perm.toLowerCase()}`)
+      const target = await actor(`w3-custom-target-${perm.toLowerCase()}@example.com`)
+
+      // Local invite as Custom with blanket permission -> 403 for Admin without accessAll.
+      const inviteRes = await s.admin.call(`/api/organizations/${s.orgId}/users/invite`, 'POST', {
+        emails: [target.email],
+        type: 4,
+        accessAll: false,
+        collections: [],
+        groups: [],
+        permissions: { [perm]: true },
+      })
+      expect(inviteRes.status).toBe(403)
+
+      // Update an existing User to Custom with blanket permission -> 403 for Admin without accessAll.
+      const targetMemberId = await addMember(s.owner, s.orgId, target, { type: 2 })
+      const updateRes = await s.admin.call(
+        `/api/organizations/${s.orgId}/users/${targetMemberId}`,
+        'PUT',
+        {
+          type: 4,
+          accessAll: false,
+          collections: [],
+          groups: [],
+          permissions: { [perm]: true },
+        },
+      )
+      expect(updateRes.status).toBe(403)
+
+      // Owner can grant the blanket permission, then revoke the member.
+      const ownerGrant = await s.owner.call(
+        `/api/organizations/${s.orgId}/users/${targetMemberId}`,
+        'PUT',
+        {
+          type: 4,
+          accessAll: false,
+          collections: [],
+          groups: [],
+          permissions: { [perm]: true },
+        },
+      )
+      expect(ownerGrant.status).toBe(200)
+      expect(
+        (await s.owner.call(`/api/organizations/${s.orgId}/users/${targetMemberId}/revoke`, 'PUT'))
+          .status,
+      ).toBe(200)
+
+      // Admin without accessAll cannot restore the revoked Custom member with blanket permission.
+      const restoreRes = await s.admin.call(
+        `/api/organizations/${s.orgId}/users/${targetMemberId}/restore`,
+        'PUT',
+      )
+      expect(restoreRes.status).toBe(403)
+
+      // Owner can restore the member.
+      const ownerRestore = await s.owner.call(
+        `/api/organizations/${s.orgId}/users/${targetMemberId}/restore`,
+        'PUT',
+      )
+      expect(ownerRestore.status).toBe(200)
+    })
+  }
 })

@@ -43,11 +43,14 @@ import {
   isAdminRole,
   loadUserAccess,
   type Member,
+  storedPermissions,
 } from '../orgs/access'
+import { Role } from '../orgs/constants'
 
 /** Who writes the grant. `userUuid` is null when no account holds the authority (a SCIM key). */
 export interface Grantor {
   admin: boolean
+  owner?: boolean
   userUuid: string | null
 }
 
@@ -60,6 +63,7 @@ export interface GrantSelection {
 
 export const grantorOf = (m: Member): Grantor => ({
   admin: isAdminRole(m),
+  owner: m.atype === Role.Owner,
   userUuid: m.userUuid,
 })
 
@@ -68,9 +72,11 @@ export const grantorOf = (m: Member): Grantor => ({
  * (`org-api-keys.ts`). The request does not tell which, so SCIM writes count as non-admin writes
  * by an account without Manage access. The identity provider cannot add members to a group that
  * holds Manage access on a covered collection: the call answers 403 in the SCIM error format.
+ * When `allowAdminAccessToAllCollectionItems` is off, SCIM also cannot add members to groups that
+ * hold any collection grant or `accessAll`, or restore members with such grants.
  * Owners and admins change such groups in the web vault or with the Public API.
  */
-export const SCIM_GRANTOR: Grantor = { admin: false, userUuid: null }
+export const SCIM_GRANTOR: Grantor = { admin: false, owner: false, userUuid: null }
 
 export const COVERED_MANAGE_DENIED =
   'An access rule covers this collection. You need Manage access to it.'
@@ -157,6 +163,41 @@ export async function assertAccessAllGrantAllowed(db: Db, grantor: Grantor, orgU
   }
 }
 
+const BLANKET_COLLECTION_PERMS = [
+  'editAnyCollection',
+  'manageCiphers',
+  'deleteAnyCollection',
+] as const
+
+/**
+ * Granting Custom-role blanket collection permissions (`editAnyCollection`, `manageCiphers`,
+ * `deleteAnyCollection`) when `allowAdminAccessToAllCollectionItems` is off requires the actor
+ * to be an Owner or hold `accessAll` themselves. Already-held permissions on `target` stay
+ * allowed on member updates.
+ */
+export async function assertBlanketPermissionsAllowed(
+  db: Db,
+  grantor: Grantor,
+  orgUuid: string,
+  targetType: number,
+  permissions: Record<string, boolean | null> | null | undefined,
+  target?: Member,
+) {
+  if (targetType !== Role.Custom || !permissions) return
+  const kept = target && target.atype === Role.Custom ? storedPermissions(target) : null
+  const granted = BLANKET_COLLECTION_PERMS.some(
+    (k) => permissions[k] === true && kept?.[k] !== true,
+  )
+  if (!granted) return
+  if (grantor.owner) return
+  if (!(await adminAccessRestricted(db, orgUuid))) return
+  if (!grantor.userUuid) throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+  const ua = await loadUserAccess(db, grantor.userUuid)
+  if (!ua.accessAllOrgs.has(orgUuid)) {
+    throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+  }
+}
+
 /**
  * Collection grants (to a member or a group).
  * - For non-admins, checks PAM covered collections for new Manage grants.
@@ -180,7 +221,7 @@ export async function assertManageGrantsAllowed(
       grants.filter((s) => s.manage && !keptManage(s.id)).map((s) => s.id),
     )
   }
-  if (grantor.userUuid && (await adminAccessRestricted(db, orgUuid))) {
+  if (await adminAccessRestricted(db, orgUuid)) {
     const escalated = grants
       .filter((s) => (kept instanceof Map ? isEscalatedGrant(kept.get(s.id), s) : !kept.has(s.id)))
       .map((s) => s.id)
@@ -199,7 +240,7 @@ export async function assertGroupJoinAllowed(
   groupIds: string[],
   alreadyIn: Set<string> = new Set(),
 ) {
-  const restricted = grantor.userUuid !== null && (await adminAccessRestricted(db, orgUuid))
+  const restricted = await adminAccessRestricted(db, orgUuid)
   if (grantor.admin && !restricted) return
   const fresh = [...new Set(groupIds)].filter((g) => !alreadyIn.has(g))
   if (fresh.length === 0) return
@@ -231,7 +272,13 @@ export async function assertGroupJoinAllowed(
     await assertOwnManage(db, grantor, orgUuid, ids)
   }
   if (restricted) {
-    const ua = await loadUserAccess(db, grantor.userUuid as string)
+    if (!grantor.userUuid) {
+      if (accessAll || allCols.length > 0) {
+        throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+      }
+      return
+    }
+    const ua = await loadUserAccess(db, grantor.userUuid)
     if (accessAll && !ua.accessAllOrgs.has(orgUuid)) {
       throw new ApiError(403, COLLECTION_MANAGE_DENIED)
     }
@@ -245,12 +292,12 @@ export async function assertGroupJoinAllowed(
 
 /**
  * A restore turns the stored grants of a revoked member on again: their direct grants, the groups
- * they belong to, and access to every collection (`accessAll`). The grantor needs the same
- * authority as for a new grant.
+ * they belong to, blanket custom permissions, and access to every collection (`accessAll`). The
+ * grantor needs the same authority as for a new grant.
  */
 export async function assertRestoreAllowed(db: Db, grantor: Grantor, member: Member) {
   const orgUuid = member.organizationUuid
-  const restricted = grantor.userUuid !== null && (await adminAccessRestricted(db, orgUuid))
+  const restricted = await adminAccessRestricted(db, orgUuid)
   if (grantor.admin && !restricted) return
   if (member.accessAll) {
     if (!grantor.admin) {
@@ -259,6 +306,15 @@ export async function assertRestoreAllowed(db: Db, grantor: Grantor, member: Mem
     if (restricted) {
       await assertAccessAllGrantAllowed(db, grantor, orgUuid)
     }
+  }
+  if (restricted) {
+    await assertBlanketPermissionsAllowed(
+      db,
+      grantor,
+      orgUuid,
+      member.atype,
+      storedPermissions(member),
+    )
   }
   const direct = await memberGrants(db, member.uuid)
   await assertManageGrantsAllowed(

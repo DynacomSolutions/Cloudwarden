@@ -41,7 +41,7 @@ test('escapes quotes, nulls, numbers and blobs', () => {
   const sql = insertStatement('users', { uuid: "o'brien", n: 5, x: null, b: { $blob: 'AQID' } })
   assert.equal(
     sql,
-    `INSERT OR REPLACE INTO "users" ("uuid", "n", "x", "b") VALUES ('o''brien', 5, NULL, X'010203');`,
+    `INSERT INTO "users" ("uuid", "n", "x", "b") VALUES ('o''brien', 5, NULL, X'010203');`,
   )
 })
 
@@ -59,8 +59,8 @@ test('builds ordered statements and verifies checksums', () => {
   assert.equal(stmts[0], DEFER_FK_PRAGMA)
   assert.equal(stmts.length, 6)
   // Parent table `users` must be ordered before child table `folders`.
-  const firstUser = stmts.findIndex((s) => s.startsWith('INSERT OR REPLACE INTO "users"'))
-  const firstFolder = stmts.findIndex((s) => s.startsWith('INSERT OR REPLACE INTO "folders"'))
+  const firstUser = stmts.findIndex((s) => s.startsWith('INSERT INTO "users"'))
+  const firstFolder = stmts.findIndex((s) => s.startsWith('INSERT INTO "folders"'))
   assert.ok(firstUser > 0 && firstFolder > firstUser)
   assert.equal(stmts.at(-2), 'DELETE FROM "auth_requests";')
   assert.equal(stmts.at(-1), RESET_INTEGRATION_CURSORS_SQL)
@@ -203,7 +203,7 @@ test('restores a multi-part backup with foreign keys enabled and resets integrat
   assert.equal(restoredCursor, 5)
 })
 
-test('restores duplicate primary keys across resume parts cleanly keeping the latest copy', () => {
+test('deduplicates single and composite primary keys across resume parts and fails safely on populated DB', () => {
   const now = 1_700_000_000_000
   const userRow = JSON.stringify({
     uuid: 'u-dup',
@@ -214,6 +214,13 @@ test('restores duplicate primary keys across resume parts cleanly keeping the la
     password_iterations: 600000,
     akey: 'k',
     security_stamp: 'st',
+    created_at: now,
+    updated_at: now,
+  })
+  const folderRow = JSON.stringify({
+    uuid: 'f-dup',
+    user_uuid: 'u-dup',
+    name: 'Folder',
     created_at: now,
     updated_at: now,
   })
@@ -239,12 +246,25 @@ test('restores duplicate primary keys across resume parts cleanly keeping the la
     created_at: now,
     updated_at: now + 60_000,
   })
+  const folderCipherLink = JSON.stringify({
+    cipher_uuid: 'c-dup',
+    folder_uuid: 'f-dup',
+  })
   const dir = makeBackup({
     users: [`${userRow}\n`],
+    folders: [`${folderRow}\n`],
     ciphers: [`${olderCipher}\n`, `${newerCipher}\n`],
+    folders_ciphers: [`${folderCipherLink}\n`, `${folderCipherLink}\n`],
   })
 
   const stmts = buildStatements(dir, { migrationsDir: MIGRATIONS_DIR })
+  // Plain INSERT INTO is emitted (never INSERT OR REPLACE) and duplicate PKs are collapsed.
+  const cipherInserts = stmts.filter((s) => s.startsWith('INSERT INTO "ciphers"'))
+  const fcInserts = stmts.filter((s) => s.startsWith('INSERT INTO "folders_ciphers"'))
+  assert.equal(cipherInserts.length, 1)
+  assert.equal(fcInserts.length, 1)
+  assert.ok(stmts.every((s) => !s.startsWith('INSERT OR REPLACE')))
+
   const db = new DatabaseSync(':memory:')
   for (const f of readdirSync(MIGRATIONS_DIR)
     .filter((x) => x.endsWith('.sql'))
@@ -256,4 +276,13 @@ test('restores duplicate primary keys across resume parts cleanly keeping the la
 
   const row = db.prepare("SELECT name, data FROM ciphers WHERE uuid = 'c-dup'").get()
   assert.deepEqual({ ...row }, { name: 'new-name', data: '{"v":2}' })
+  const linkCount = db.prepare('SELECT COUNT(*) AS n FROM folders_ciphers').get().n
+  assert.equal(linkCount, 1)
+
+  // Running restore against an already-populated database must fail safely with UNIQUE constraint
+  // instead of silently cascade-deleting child rows.
+  assert.throws(() => db.exec(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`), /UNIQUE constraint failed/i)
+  db.exec('ROLLBACK;')
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ciphers').get().n, 1)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM folders_ciphers').get().n, 1)
 })

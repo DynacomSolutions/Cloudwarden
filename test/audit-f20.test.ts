@@ -4,22 +4,25 @@
 import { env } from 'cloudflare:workers'
 import { eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { insertStatement } from '../scripts/restore-backup.mjs'
+import { deduplicateRows, insertStatement } from '../scripts/restore-backup.mjs'
 import {
   BACKUP_CHECKPOINT_KEY,
   BACKUP_CRON,
   BACKUP_LOCK_KEY,
   type BackupCheckpoint,
+  CHECKPOINT_INTERVAL_MS,
+  DEFAULT_PAGE_SIZE,
   exportDatabaseStep,
+  FINAL_CHECKPOINT_RETRY_DELAYS_MS,
   isValidBackupPrefix,
   MAX_QUERIES_PER_HOURLY_RESUME,
   MAX_QUERIES_PER_RUN,
   MAX_STEP_MS,
-  PAGE_SIZE,
+  NARROW_TABLE_PAGE_SIZE,
+  NARROW_TABLES,
   pageSizeForTable,
   resumeBackupIfPending,
   runBackup,
-  WIDE_TABLE_PAGE_SIZE,
 } from '../src/backup'
 import { createDb, schema } from '../src/db'
 import { deliverIntegrations } from '../src/integrations/deliver'
@@ -322,17 +325,47 @@ describe('F-20: scalable and resumable backup pagination', () => {
     await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
   })
 
-  it('uses PAGE_SIZE 2000 for narrow tables and WIDE_TABLE_PAGE_SIZE 200 for wide tables', () => {
-    expect(PAGE_SIZE).toBe(2000)
-    expect(WIDE_TABLE_PAGE_SIZE).toBe(200)
+  it('uses safe-by-default 200-row page size and verified 2000-row narrow-table allowlist', async () => {
+    expect(DEFAULT_PAGE_SIZE).toBe(200)
+    expect(NARROW_TABLE_PAGE_SIZE).toBe(2000)
+    expect(CHECKPOINT_INTERVAL_MS).toBe(5_000)
+    expect(FINAL_CHECKPOINT_RETRY_DELAYS_MS).toEqual([1_200, 2_400])
     expect(MAX_QUERIES_PER_RUN).toBe(600)
     expect(MAX_QUERIES_PER_HOURLY_RESUME).toBe(400)
     expect(MAX_STEP_MS).toBe(20_000)
+
+    // Every table in NARROW_TABLES must actually exist in the migrated D1 schema.
+    const { results } = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    ).all<{ name: string }>()
+    const schemaTables = new Set(results.map((r) => r.name))
+    for (const narrow of NARROW_TABLES) {
+      expect(schemaTables.has(narrow)).toBe(true)
+      expect(pageSizeForTable(narrow)).toBe(2000)
+    }
+
+    // Wide tables and any unknown/future table must default to 200 rows/page.
+    for (const wideOrFuture of [
+      'sm_secret_versions',
+      'federation_replica_ciphers',
+      'organization_reports',
+      'pam_target_systems',
+      'ciphers',
+      'sends',
+      'organizations',
+      'users',
+      'org_integrations',
+      'sm_secrets',
+      'future_unknown_table',
+    ]) {
+      expect(pageSizeForTable(wideOrFuture)).toBe(200)
+      expect(pageSizeForTable(wideOrFuture, 2000)).toBe(200)
+    }
+
     expect(pageSizeForTable('events')).toBe(2000)
-    expect(pageSizeForTable('ciphers')).toBe(200)
-    expect(pageSizeForTable('users')).toBe(200)
-    expect(pageSizeForTable('sm_secrets')).toBe(200)
+    expect(pageSizeForTable('ciphers_collections')).toBe(2000)
     expect(pageSizeForTable('ciphers', 100)).toBe(100)
+    expect(pageSizeForTable('events', 100)).toBe(100)
   })
 
   it('checkpoints when hitting a low query cap and completes cleanly across invocations with all rows intact', async () => {
@@ -607,9 +640,12 @@ describe('F-20: scalable and resumable backup pagination', () => {
       // row-1 was exported twice across resume boundaries (v1-1 then v2-1).
       expect(exportedRows.filter((r) => r.uuid === 'row-1')).toHaveLength(2)
 
-      // Applying restore-backup's INSERT OR REPLACE statements succeeds cleanly with the latest copy.
-      const stmts = exportedRows.map((row) => insertStatement(restoreTable, row))
-      expect(stmts[0]).toMatch(/^INSERT OR REPLACE INTO /)
+      // Applying deduplicated plain INSERT statements succeeds cleanly with the latest copy.
+      const deduped = deduplicateRows(exportedRows, ['uuid'])
+      expect(deduped).toHaveLength(12)
+      const stmts = deduped.map((row) => insertStatement(restoreTable, row))
+      expect(stmts[0]).toMatch(/^INSERT INTO /)
+      expect(stmts[0]).not.toMatch(/^INSERT OR REPLACE INTO /)
       await env.DB.batch(stmts.map((sql) => env.DB.prepare(sql)))
 
       const restored = await env.DB.prepare(
@@ -620,6 +656,9 @@ describe('F-20: scalable and resumable backup pagination', () => {
         n: number
       }>()
       expect(count?.n).toBe(12)
+
+      // Re-applying plain INSERT against the already-populated table fails safely on UNIQUE/PK.
+      await expect(env.DB.prepare(stmts[0] as string).run()).rejects.toThrow(/UNIQUE constraint/i)
     } finally {
       await env.DB.exec(`DROP TABLE IF EXISTS ${dupTable}`)
       await env.DB.exec(`DROP TABLE IF EXISTS ${restoreTable}`)
@@ -729,6 +768,197 @@ describe('F-20: scalable and resumable backup pagination', () => {
     } finally {
       warn.mockRestore()
       await env.ATTACHMENTS.delete('backups/keep-me-safe.txt')
+    }
+  })
+
+  it('throttles periodic checkpoint writes for R2 same-key rate limits and retries final checkpoint writes', async () => {
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const start = new Date('2026-12-24T08:17:00Z')
+
+    // Simulate R2's 1 write/sec per-key limit on backups/.in-progress.json (429 / code 10058).
+    let nowMs = 10_000
+    const clock = () => {
+      nowMs += 50
+      return nowMs
+    }
+    let lastCpPutAt = Number.NEGATIVE_INFINITY
+    let cpPutCalls = 0
+    const rateLimitedBucket = new Proxy(env.ATTACHMENTS, {
+      get(target, prop, receiver) {
+        if (prop === 'put') {
+          return async (
+            key: string,
+            value: Parameters<R2Bucket['put']>[1],
+            opts?: Parameters<R2Bucket['put']>[2],
+          ) => {
+            if (key === BACKUP_CHECKPOINT_KEY) {
+              cpPutCalls++
+              if (nowMs - lastCpPutAt < 1_000) {
+                throw new Error('R2 same-key rate limit exceeded (429 / 10058)')
+              }
+              lastCpPutAt = nowMs
+            }
+            return target.put(key, value, opts)
+          }
+        }
+        const val = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+
+    // Many tables and small partBytes flush dozens of parts within a few hundred ms; periodic
+    // checkpoint throttling keeps checkpoint writes well over 1s apart so the backup finishes.
+    const res = await exportDatabaseStep(env.DB, rateLimitedBucket, start, {
+      pageSize: 100,
+      partBytes: 1024,
+      clock,
+      maxStepMs: 60_000,
+    })
+    expect(res.completed).toBe(true)
+    expect(cpPutCalls).toBeGreaterThanOrEqual(1)
+
+    // A failing periodic checkpoint write must log a warning and NOT fail the backup.
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const failingPeriodicBucket = new Proxy(env.ATTACHMENTS, {
+      get(target, prop, receiver) {
+        if (prop === 'put') {
+          return async (
+            key: string,
+            value: Parameters<R2Bucket['put']>[1],
+            opts?: Parameters<R2Bucket['put']>[2],
+          ) => {
+            if (key === BACKUP_CHECKPOINT_KEY) {
+              throw new Error('transient periodic 429 / 10058')
+            }
+            return target.put(key, value, opts)
+          }
+        }
+        const val = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const periodicRes = await exportDatabaseStep(env.DB, failingPeriodicBucket, start, {
+        pageSize: 100,
+        partBytes: 1024,
+      })
+      expect(periodicRes.completed).toBe(true)
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+
+    // Final checkpoint write on budget pause retries transient errors with configured backoff.
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    let finalAttempts = 0
+    const retryFinalBucket = new Proxy(env.ATTACHMENTS, {
+      get(target, prop, receiver) {
+        if (prop === 'put') {
+          return async (
+            key: string,
+            value: Parameters<R2Bucket['put']>[1],
+            opts?: Parameters<R2Bucket['put']>[2],
+          ) => {
+            if (key === BACKUP_CHECKPOINT_KEY) {
+              finalAttempts++
+              if (finalAttempts < 3) {
+                throw new Error('transient final 429 / 10058')
+              }
+            }
+            return target.put(key, value, opts)
+          }
+        }
+        const val = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+    const paused = await exportDatabaseStep(env.DB, retryFinalBucket, start, {
+      pageSize: 100,
+      maxQueries: 2,
+      checkpointRetryDelaysMs: [0, 0],
+    })
+    expect(paused.completed).toBe(false)
+    expect(finalAttempts).toBe(3)
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+  })
+
+  it('does not delete written parts after an ambiguous checkpoint write and resumes to completion', async () => {
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const start = new Date('2026-12-24T09:17:00Z')
+
+    // Simulate an ambiguous checkpoint write: R2 persists the checkpoint object, then throws.
+    const ambiguousBucket = new Proxy(env.ATTACHMENTS, {
+      get(target, prop, receiver) {
+        if (prop === 'put') {
+          return async (
+            key: string,
+            value: Parameters<R2Bucket['put']>[1],
+            opts?: Parameters<R2Bucket['put']>[2],
+          ) => {
+            const res = await target.put(key, value, opts)
+            if (key === BACKUP_CHECKPOINT_KEY) {
+              throw new Error('ambiguous network reset after checkpoint write')
+            }
+            return res
+          }
+        }
+        const val = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+
+    // Use a large checkpointIntervalMs so only the final checkpoint write triggers after parts
+    // have been flushed to R2, and no retries so it throws right after the ambiguous write.
+    await expect(
+      exportDatabaseStep(env.DB, ambiguousBucket, start, {
+        pageSize: 100,
+        partBytes: 1024,
+        maxQueries: 8,
+        checkpointIntervalMs: 60_000,
+        checkpointRetryDelaysMs: [],
+      }),
+    ).rejects.toThrow('ambiguous network reset after checkpoint write')
+
+    // The checkpoint was persisted in R2 and every part it references must still exist.
+    const cpObj = await env.ATTACHMENTS.get(BACKUP_CHECKPOINT_KEY)
+    expect(cpObj).not.toBeNull()
+    const cp = JSON.parse((await cpObj?.text()) ?? '{}') as BackupCheckpoint
+    const referencedKeys = [
+      ...cp.completedTables.flatMap((t) => t.parts.map((p) => p.key)),
+      ...cp.currentParts.map((p) => p.key),
+    ]
+    expect(referencedKeys.length).toBeGreaterThan(0)
+    for (const key of referencedKeys) {
+      expect(await env.ATTACHMENTS.head(key)).not.toBeNull()
+    }
+
+    // Subsequent resume finishes cleanly with every manifest part present and checksum-valid.
+    const resumed = await exportDatabaseStep(
+      env.DB,
+      env.ATTACHMENTS,
+      new Date(start.getTime() + 60_000),
+      { pageSize: 100, partBytes: 1024 },
+    )
+    expect(resumed.completed).toBe(true)
+    expect(resumed.prefix).toBe(cp.prefix)
+    if (resumed.completed) {
+      for (const table of resumed.manifest.tables) {
+        for (const part of table.parts) {
+          const obj = await env.ATTACHMENTS.get(part.key)
+          expect(obj).not.toBeNull()
+          const bytes = new Uint8Array((await obj?.arrayBuffer()) ?? new ArrayBuffer(0))
+          const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+          const sha = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')
+          expect(sha).toBe(part.sha256)
+        }
+      }
+      const t = resumed.manifest.tables.find((x) => x.name === TEST_TABLE)
+      expect(t?.rows).toBe(ROW_COUNT)
     }
   })
 })

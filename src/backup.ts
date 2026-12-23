@@ -17,19 +17,42 @@ export const BACKUP_LOCK_KEY = `${BACKUP_PREFIX}.lock`
 export const RETENTION_DAYS = 14
 /** Cron expression (see cloudflare.config.ts) that triggers the export; other crons skip it. */
 export const BACKUP_CRON = '17 3 * * *'
-export const PAGE_SIZE = 2000
-/** Smaller page size for tables with large encrypted payloads so a single page cannot OOM a Worker. */
-export const WIDE_TABLE_PAGE_SIZE = 200
-export const WIDE_TABLES = new Set([
-  'ciphers',
-  'sends',
-  'organizations',
-  'users',
-  'org_integrations',
-  'pam_rotations',
-  'sm_secrets',
+export const DEFAULT_PAGE_SIZE = 200
+/** Larger page size for narrow tables with only small fixed-width ID and metadata columns. */
+export const NARROW_TABLE_PAGE_SIZE = 2000
+export const PAGE_SIZE = DEFAULT_PAGE_SIZE
+/**
+ * Explicit allowlist of schema tables whose rows contain only small fixed-width IDs, timestamps,
+ * flags or short metadata columns. Every other table (including any future table) defaults to
+ * `DEFAULT_PAGE_SIZE` (200) so large encrypted payloads cannot OOM a Worker.
+ */
+export const NARROW_TABLES = new Set([
+  'events',
+  'cipher_user_state',
+  'folders_ciphers',
+  'ciphers_collections',
+  'users_collections',
+  'groups_users',
+  'collections_groups',
+  'sm_secrets_projects',
+  'sm_access_policies',
+  'notification_status',
+  'sso_users',
+  'sso_replay',
+  'organization_subscriptions',
+  'organization_scim',
+  'security_tasks',
+  'federation_nonces',
+  'federation_item_folders',
+  'pam_connector_assignments',
+  'pam_rule_collections',
+  'pam_rotation_jobs',
 ])
 export const PART_BYTES = 5 * 1024 * 1024
+/** Minimum interval between periodic checkpoint writes to stay well below R2's 1 write/sec per-key limit. */
+export const CHECKPOINT_INTERVAL_MS = 5_000
+/** Retry delays (ms) for the final checkpoint write when pausing on a step budget limit. */
+export const FINAL_CHECKPOINT_RETRY_DELAYS_MS = [1_200, 2_400] as const
 /**
  * Maximum D1 queries per daily invocation before saving a checkpoint to R2 and resuming on the next
  * scheduled trigger. Leaves headroom below Cloudflare's 1,000 D1 queries/invocation paid cap.
@@ -124,6 +147,10 @@ export interface ExportStepOptions {
   maxStepMs?: number
   /** Clock function used for wall-clock step budget checks (defaults to `Date.now`). */
   clock?: () => number
+  /** Minimum interval between periodic checkpoint writes (defaults to `CHECKPOINT_INTERVAL_MS`). */
+  checkpointIntervalMs?: number
+  /** Retry delays in ms for the final checkpoint write on budget pause (defaults to `FINAL_CHECKPOINT_RETRY_DELAYS_MS`). */
+  checkpointRetryDelaysMs?: readonly number[]
   /** Maximum age of a saved checkpoint before it is discarded as stale. */
   checkpointTtlMs?: number
   /** Maximum age of an R2 backup lease before another invocation may take it over. */
@@ -154,6 +181,8 @@ export interface RunBackupOptions {
   maxQueries?: number
   maxStepMs?: number
   clock?: () => number
+  checkpointIntervalMs?: number
+  checkpointRetryDelaysMs?: readonly number[]
   checkpointTtlMs?: number
   lockTtlMs?: number
 }
@@ -227,8 +256,14 @@ export function isValidBackupPrefix(prefix: string): boolean {
   return BACKUP_RUN_PREFIX_RE.test(prefix)
 }
 
-export function pageSizeForTable(table: string, defaultPageSize = PAGE_SIZE): number {
-  return WIDE_TABLES.has(table) ? Math.min(defaultPageSize, WIDE_TABLE_PAGE_SIZE) : defaultPageSize
+export function pageSizeForTable(table: string, requestedPageSize?: number): number {
+  const limit = NARROW_TABLES.has(table) ? NARROW_TABLE_PAGE_SIZE : DEFAULT_PAGE_SIZE
+  return requestedPageSize === undefined ? limit : Math.min(requestedPageSize, limit)
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 interface BackupLock {
@@ -369,12 +404,15 @@ export async function exportDatabaseStep(
   now: Date,
   options: ExportStepOptions = {},
 ): Promise<ExportStepResult> {
-  const pageSize = options.pageSize ?? PAGE_SIZE
+  const requestedPageSize = options.pageSize
   const partBytes = options.partBytes ?? PART_BYTES
   const env = options.env
   const maxQueries = options.maxQueries ?? MAX_QUERIES_PER_RUN
   const maxStepMs = options.maxStepMs ?? MAX_STEP_MS
   const clock = options.clock ?? Date.now
+  const checkpointIntervalMs = options.checkpointIntervalMs ?? CHECKPOINT_INTERVAL_MS
+  const checkpointRetryDelaysMs =
+    options.checkpointRetryDelaysMs ?? FINAL_CHECKPOINT_RETRY_DELAYS_MS
   const checkpointTtlMs = options.checkpointTtlMs ?? CHECKPOINT_TTL_MS
   const lockTtlMs = options.lockTtlMs ?? LOCK_TTL_MS
   const resume = options.resume ?? true
@@ -404,6 +442,8 @@ export async function exportDatabaseStep(
     const encoder = new TextEncoder()
     const written: string[] = []
     let queriesUsed = 0
+    let checkpointAttempted = false
+    let lastCheckpointAt = Number.NEGATIVE_INFINITY
 
     const budgetExhausted = () => resume && (queriesUsed >= maxQueries || clock() >= deadline)
 
@@ -430,7 +470,7 @@ export async function exportDatabaseStep(
       let currentParts: ManifestPart[] = existing ? [...existing.currentParts] : []
       let currentRows = existing ? existing.currentRows : 0
 
-      const persistCheckpoint = async (): Promise<BackupCheckpoint> => {
+      const writeCheckpoint = async (): Promise<BackupCheckpoint> => {
         const checkpoint: BackupCheckpoint = {
           version: 2,
           prefix,
@@ -443,6 +483,8 @@ export async function exportDatabaseStep(
           currentParts,
           currentRows,
         }
+        checkpointAttempted = true
+        lastCheckpointAt = clock()
         await bucket.put(BACKUP_CHECKPOINT_KEY, JSON.stringify(checkpoint), {
           httpMetadata: { contentType: 'application/json' },
         })
@@ -451,9 +493,30 @@ export async function exportDatabaseStep(
         return checkpoint
       }
 
+      const persistPeriodicCheckpoint = async (): Promise<void> => {
+        if (clock() - lastCheckpointAt < checkpointIntervalMs) return
+        try {
+          await writeCheckpoint()
+        } catch (err) {
+          log('warn', 'backup.checkpoint_write_failed', { errorKind: errorKind(err) }, env)
+        }
+      }
+
       const saveCheckpoint = async (): Promise<ExportStepResult> => {
-        const checkpoint = await persistCheckpoint()
-        return { completed: false, prefix, manifest: null, checkpoint, queriesUsed }
+        let lastErr: unknown
+        for (let attempt = 0; attempt <= checkpointRetryDelaysMs.length; attempt++) {
+          try {
+            const checkpoint = await writeCheckpoint()
+            return { completed: false, prefix, manifest: null, checkpoint, queriesUsed }
+          } catch (err) {
+            lastErr = err
+            const delay = checkpointRetryDelaysMs[attempt]
+            if (delay !== undefined) {
+              await sleep(delay)
+            }
+          }
+        }
+        throw lastErr
       }
 
       while (tableIndex < tableNames.length) {
@@ -462,7 +525,7 @@ export async function exportDatabaseStep(
         }
 
         const name = tableNames[tableIndex] as string
-        const tablePageSize = pageSizeForTable(name, pageSize)
+        const tablePageSize = pageSizeForTable(name, requestedPageSize)
         const redact = REDACTED_COLUMNS[name]
         const parts = currentParts
         let rows = currentRows
@@ -516,7 +579,7 @@ export async function exportDatabaseStep(
                 afterRowid = rowid
                 currentParts = parts
                 currentRows = rows
-                await persistCheckpoint()
+                await persistPeriodicCheckpoint()
               }
             }
           }
@@ -535,7 +598,7 @@ export async function exportDatabaseStep(
           currentParts = []
           currentRows = 0
           if (resume && flushed && tableIndex < tableNames.length) {
-            await persistCheckpoint()
+            await persistPeriodicCheckpoint()
           }
         }
       }
@@ -547,10 +610,14 @@ export async function exportDatabaseStep(
       if (resume) await bucket.delete(BACKUP_CHECKPOINT_KEY).catch(() => {})
       return { completed: true, prefix, manifest, queriesUsed }
     } catch (err) {
-      // Best effort: remove uncheckpointed parts written during this failed attempt. Previously
-      // checkpointed parts remain intact so the next invocation can retry from the saved checkpoint.
-      for (let i = 0; i < written.length; i += 1000)
-        await bucket.delete(written.slice(i, i + 1000)).catch(() => {})
+      if (!checkpointAttempted) {
+        // Best effort: remove uncheckpointed parts written during this failed attempt. Once any
+        // checkpoint write has been attempted in this step, keep written parts intact because the
+        // checkpoint may have been persisted despite an ambiguous error; resuming overwrites the
+        // same keys and checkpoint expiry cleans up abandoned prefixes.
+        for (let i = 0; i < written.length; i += 1000)
+          await bucket.delete(written.slice(i, i + 1000)).catch(() => {})
+      }
       throw err
     }
   } finally {
@@ -564,7 +631,7 @@ export async function exportDatabase(
   db: D1Database,
   bucket: R2Bucket,
   now: Date,
-  pageSize = PAGE_SIZE,
+  pageSize?: number,
   partBytes = PART_BYTES,
   /** When given, legacy plain user and 2FA secrets are encrypted first so no backup holds one. */
   env?: Bindings,
@@ -648,12 +715,14 @@ export async function runBackup(
 ): Promise<BackupResult> {
   try {
     const res = await exportDatabaseStep(env.DB, env.ATTACHMENTS, now, {
-      pageSize: options.pageSize ?? PAGE_SIZE,
+      pageSize: options.pageSize,
       partBytes: options.partBytes ?? PART_BYTES,
       env,
       maxQueries: options.maxQueries ?? MAX_QUERIES_PER_RUN,
       maxStepMs: options.maxStepMs ?? MAX_STEP_MS,
       clock: options.clock,
+      checkpointIntervalMs: options.checkpointIntervalMs,
+      checkpointRetryDelaysMs: options.checkpointRetryDelaysMs,
       checkpointTtlMs: options.checkpointTtlMs ?? CHECKPOINT_TTL_MS,
       lockTtlMs: options.lockTtlMs ?? LOCK_TTL_MS,
       resume: true,

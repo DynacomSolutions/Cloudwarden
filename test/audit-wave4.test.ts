@@ -1,11 +1,23 @@
 import { SELF } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
+import { issueOtp } from '../src/auth/otp'
 import { createDb } from '../src/db'
 import app from '../src/index'
 import { provisionSsoUser } from '../src/sso/flow'
-import { authed, BASE, createSession, dbWithRace, form, json, login, registerUser } from './helpers'
-import { actor, addMember, createOrg, loginCipher } from './org-helpers'
+import {
+  authed,
+  BASE,
+  createSession,
+  dbWithRace,
+  form,
+  json,
+  login,
+  registerUser,
+  withEnv,
+} from './helpers'
+import { bearer, orgApiKey, orgToken } from './org-api-helpers'
+import { actor, addMember, createOrg, enableRecoveryPolicy, loginCipher } from './org-helpers'
 
 const PW = 'client-derived-hash'
 
@@ -91,6 +103,87 @@ describe('F-07: regenerate-keys requires re-authentication and blocks sole owner
     expect(withToken.status).toBe(200)
     expect((await owner2.json('/api/accounts/profile')).privateKey).toBe('2.co2Priv')
   })
+
+  it('allows a passwordless account to regenerate keys with an emailed verification OTP', async () => {
+    const user = await actor('f07-passwordless@example.com')
+    // Clear password_hash to simulate a passwordless SSO/trusted-device account.
+    await env.DB.prepare("UPDATE users SET password_hash = '' WHERE uuid = ?1")
+      .bind(user.uuid)
+      .run()
+
+    const otp = await issueOtp(createDb(env.DB), user.uuid, 'user-verification')
+    expect(otp).toBeTruthy()
+
+    const badOtp = await user.call(path, 'POST', {
+      userPublicKey: 'pl-pub',
+      userKeyEncryptedUserPrivateKey: '2.plPriv',
+      otp: '000000',
+    })
+    expect(badOtp.status).toBe(400)
+
+    const ok = await user.call(path, 'POST', {
+      userPublicKey: 'pl-pub',
+      userKeyEncryptedUserPrivateKey: '2.plPriv',
+      otp,
+    })
+    expect(ok.status).toBe(200)
+    expect((await user.json('/api/accounts/profile')).privateKey).toBe('2.plPriv')
+
+    // Reusing the same single-use OTP fails.
+    const reuse = await user.call(path, 'POST', {
+      userPublicKey: 'pl-pub-2',
+      userKeyEncryptedUserPrivateKey: '2.plPriv2',
+      otp,
+    })
+    expect(reuse.status).toBe(400)
+  })
+
+  it('prevents two concurrent co-owners from both demoting themselves and leaving zero confirmed owners', async () => {
+    const owner1 = await actor('f07-race-co1@example.com')
+    const owner2 = await actor('f07-race-co2@example.com')
+    const org = await createOrg(owner1, 'RaceCoOrg')
+    await addMember(owner1, org.id, owner2, { type: 0 })
+
+    const [r1, r2] = await Promise.all([
+      owner1.call(path, 'POST', {
+        userPublicKey: 'race-pub-1',
+        userKeyEncryptedUserPrivateKey: '2.racePriv1',
+        masterPasswordHash: PW,
+      }),
+      owner2.call(path, 'POST', {
+        userPublicKey: 'race-pub-2',
+        userKeyEncryptedUserPrivateKey: '2.racePriv2',
+        masterPasswordHash: PW,
+      }),
+    ])
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b)
+    expect(statuses).toEqual([200, 400])
+
+    const confirmedOwners = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM users_organizations WHERE organization_uuid = ?1 AND atype = 0 AND status = 2',
+    )
+      .bind(org.id)
+      .first<{ n: number }>()
+    expect(confirmedOwners?.n).toBe(1)
+  })
+
+  it('rate-limits regenerate-keys via two-factor-verify', async () => {
+    const user = await actor('f07-ratelimit@example.com')
+    let hit429 = false
+    for (let i = 0; i < 25; i++) {
+      const res = await user.call(path, 'POST', {
+        userPublicKey: 'rl-pub',
+        userKeyEncryptedUserPrivateKey: '2.rlPriv',
+        masterPasswordHash: 'wrong-hash',
+      })
+      if (res.status === 429) {
+        hit429 = true
+        break
+      }
+      expect(res.status).toBe(400)
+    }
+    expect(hit429).toBe(true)
+  })
 })
 
 describe('F-15: default 1 MiB JSON body limit on parseBody', () => {
@@ -163,6 +256,130 @@ describe('F-15: default 1 MiB JSON body limit on parseBody', () => {
       })),
     })
     expect(rotated.status).toBe(200)
+  })
+
+  it('allows >1 MiB bulk share on PUT /api/ciphers/share', async () => {
+    const owner = await actor('f15-bulkshare@example.com')
+    const org = await createOrg(owner, 'BulkShareOrg')
+    const ciphers = Array.from({ length: 140 }, (_, i) => ({
+      type: 2,
+      name: `2.share-${i}`,
+      notes: 's'.repeat(9500),
+      secureNote: { type: 0 },
+    }))
+    const imp = await owner.call('/api/ciphers/import', 'POST', {
+      ciphers,
+      folders: [],
+      folderRelationships: [],
+    })
+    expect(imp.status).toBe(200)
+
+    const sync = (await owner.json('/api/sync')) as {
+      ciphers: { id: string; name: string; notes: string }[]
+    }
+    expect(sync.ciphers).toHaveLength(140)
+
+    const shared = await owner.call('/api/ciphers/share', 'PUT', {
+      ciphers: sync.ciphers.map((c) => ({
+        id: c.id,
+        type: 2,
+        organizationId: org.id,
+        name: c.name,
+        notes: c.notes,
+        secureNote: { type: 0 },
+      })),
+      collectionIds: [org.defaultCollectionId],
+    })
+    expect(shared.status).toBe(200)
+  })
+
+  it('rejects oversized bodies with 413 on routes bypassing parseBody', async () => {
+    const big = 'x'.repeat(1_100_000)
+
+    // Azure Event Grid callbacks (sends & access-intelligence reports).
+    const sendAzure = await json('/api/sends/file/validate/azure', [{ data: { pad: big } }])
+    expect(sendAzure.status).toBe(413)
+    const reportAzure = await json('/api/reports/organizations/file/validate/azure', [
+      { data: { pad: big } },
+    ])
+    expect(reportAzure.status).toBe(413)
+
+    // OAuth token endpoint.
+    const tokRes = await form('/identity/connect/token', {
+      grant_type: 'password',
+      username: 'f15-tok@example.com',
+      password: big,
+    })
+    expect(tokRes.status).toBe(413)
+
+    // SCIM & Public API.
+    const owner = await actor('f15-bypass-owner@example.com')
+    const org = await createOrg(owner, 'BypassOrg')
+    const scimKey = await orgApiKey(owner, org.id, 2)
+    await owner.json(`/api/organizations/${org.id}/scim-config`, 'PUT', {
+      enabled: true,
+      provider: 1,
+    })
+    const scimRes = await SELF.fetch(`${BASE}/scim/v2/${org.id}/Users`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${scimKey}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({ userName: `${big}@example.com` }),
+    })
+    expect(scimRes.status).toBe(413)
+
+    const pubSecret = await orgApiKey(owner, org.id, 0)
+    const pubTok = await orgToken(org.id, pubSecret)
+    expect(pubTok.status).toBe(200)
+    const pubRes = await SELF.fetch(`${BASE}/public/groups`, {
+      method: 'POST',
+      headers: {
+        ...bearer(pubTok.body.access_token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: big, collections: [] }),
+    })
+    expect(pubRes.status).toBe(413)
+
+    // PAM reason reader.
+    const pamRes = await owner.call(`/api/leases/${crypto.randomUUID()}/revoke`, 'POST', {
+      reason: big,
+    })
+    expect(pamRes.status).toBe(413)
+
+    // Admin JSON readers (invitations, web-push, sso-rate-limit).
+    const adminEnv = { ADMIN_ENABLED: 'true', ADMIN_EMAILS: owner.email }
+    const invRes = await withEnv(adminEnv, '/api/cloudwarden/admin/invitations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${owner.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email: `${big}@example.com` }),
+    })
+    expect(invRes.status).toBe(413)
+
+    const webPushRes = await withEnv(adminEnv, '/api/cloudwarden/admin/web-push', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${owner.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ enabled: true, pad: big }),
+    })
+    expect(webPushRes.status).toBe(413)
+
+    const ssoRlRes = await withEnv(adminEnv, '/api/cloudwarden/admin/sso-rate-limit', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${owner.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ limit: 10, pad: big }),
+    })
+    expect(ssoRlRes.status).toBe(413)
   })
 })
 
@@ -293,6 +510,146 @@ describe('F-28: PBKDF2 requires at least 600,000 iterations for new accounts and
       },
     })
     expect(pwChange.status).toBe(200)
+  })
+
+  it('allows a 100,000-iteration legacy account to keep its unchanged KDF on recovery, temp-password update, and key rotation', async () => {
+    const owner = await actor('f28-rec-owner@example.com')
+    const legacyEmail = 'f28-legacy-100k@example.com'
+    const member = await actor(legacyEmail)
+    const org = await createOrg(owner, 'LegacyKdfOrg')
+    const memberId = await addMember(owner, org.id, member, { type: 2 })
+
+    // Enable account recovery policy and enrol the member.
+    await enableRecoveryPolicy(owner, org.id)
+    const enrol = await member.call(
+      `/api/organizations/${org.id}/users/${member.uuid}/reset-password-enrollment`,
+      'PUT',
+      { resetPasswordKey: '4.wrappedUserKey', masterPasswordHash: PW },
+    )
+    expect(enrol.status).toBe(200)
+
+    // Downgrade stored account to legacy 100,000 PBKDF2 iterations.
+    await env.DB.prepare('UPDATE users SET kdf_type = 0, kdf_iterations = 100000 WHERE uuid = ?1')
+      .bind(member.uuid)
+      .run()
+
+    // 1) PUT .../recover-account: rejecting changed <600k KDF (50,000), allowing unchanged 100,000.
+    const recBad = await owner.call(
+      `/api/organizations/${org.id}/users/${memberId}/recover-account`,
+      'PUT',
+      {
+        resetMasterPassword: true,
+        authenticationData: {
+          salt: legacyEmail,
+          kdf: { kdfType: 0, iterations: 50_000 },
+          masterPasswordAuthenticationHash: 'temp-hash-bad',
+        },
+        unlockData: {
+          salt: legacyEmail,
+          kdf: { kdfType: 0, iterations: 50_000 },
+          masterKeyWrappedUserKey: '2.tempKeyBad',
+        },
+      },
+    )
+    expect(recBad.status).toBe(400)
+
+    const recOk = await owner.call(
+      `/api/organizations/${org.id}/users/${memberId}/recover-account`,
+      'PUT',
+      {
+        resetMasterPassword: true,
+        authenticationData: {
+          salt: legacyEmail,
+          kdf: { kdfType: 0, iterations: 100_000 },
+          masterPasswordAuthenticationHash: 'temp-hash-100k',
+        },
+        unlockData: {
+          salt: legacyEmail,
+          kdf: { kdfType: 0, iterations: 100_000 },
+          masterKeyWrappedUserKey: '2.tempKey100k',
+        },
+      },
+    )
+    expect(recOk.status).toBe(200)
+
+    // Log in with the temporary password.
+    const logged = await login(legacyEmail, 'temp-hash-100k')
+    expect(logged.status).toBe(200)
+    const tok = ((await logged.json()) as { access_token: string }).access_token
+
+    // 2) PUT /api/accounts/update-temp-password: reject 50,000, allow unchanged 100,000.
+    const tempBad = await authed('/api/accounts/update-temp-password', tok, 'PUT', {
+      authenticationData: {
+        salt: legacyEmail,
+        kdf: { kdfType: 0, iterations: 50_000 },
+        masterPasswordAuthenticationHash: 'final-hash-bad',
+      },
+      unlockData: {
+        salt: legacyEmail,
+        kdf: { kdfType: 0, iterations: 50_000 },
+        masterKeyWrappedUserKey: '2.final-bad',
+      },
+    })
+    expect(tempBad.status).toBe(400)
+
+    const tempOk = await authed('/api/accounts/update-temp-password', tok, 'PUT', {
+      authenticationData: {
+        salt: legacyEmail,
+        kdf: { kdfType: 0, iterations: 100_000 },
+        masterPasswordAuthenticationHash: 'final-hash-100k',
+      },
+      unlockData: {
+        salt: legacyEmail,
+        kdf: { kdfType: 0, iterations: 100_000 },
+        masterKeyWrappedUserKey: '2.final-key',
+      },
+    })
+    expect(tempOk.status).toBe(200)
+
+    // 3) POST /api/accounts/key-management/rotate-user-account-keys: reject 50,000, allow 100,000.
+    const logged2 = await login(legacyEmail, 'final-hash-100k')
+    expect(logged2.status).toBe(200)
+    const tok2 = ((await logged2.json()) as { access_token: string }).access_token
+    const rotateBody = (iterations: number) => ({
+      oldMasterKeyAuthenticationHash: 'final-hash-100k',
+      accountUnlockData: {
+        masterPasswordUnlockData: {
+          kdfType: 0,
+          kdfIterations: iterations,
+          email: legacyEmail,
+          masterKeyAuthenticationHash: 'rot-hash-100k',
+          masterKeyEncryptedUserKey: '2.rotUserKey',
+        },
+        passkeyUnlockData: [],
+        organizationAccountRecoveryUnlockData: [
+          { organizationId: org.id, resetPasswordKey: '4.rotRecoveryKey' },
+        ],
+      },
+      accountKeys: {
+        userKeyEncryptedAccountPrivateKey: '2.rotPrivKey',
+      },
+      accountData: { ciphers: [], folders: [], sends: [] },
+    })
+    expect(
+      (
+        await authed(
+          '/api/accounts/key-management/rotate-user-account-keys',
+          tok2,
+          'POST',
+          rotateBody(50_000),
+        )
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await authed(
+          '/api/accounts/key-management/rotate-user-account-keys',
+          tok2,
+          'POST',
+          rotateBody(100_000),
+        )
+      ).status,
+    ).toBe(200)
   })
 })
 
@@ -443,6 +800,53 @@ describe('F-33: SSO account creation is atomic', () => {
       .first()
     expect(orphan2).toBeNull()
   })
+
+  it('aborts SSO invitation acceptance if the invitation is revoked concurrently', async () => {
+    const owner = await actor('f33-inv-owner@example.com')
+    const { id: orgId } = await createOrg(owner, 'SsoInviteOrg')
+    const invitedEmail = 'f33-revoked-invite@example.com'
+    const invUuid = crypto.randomUUID()
+    const now = Date.now()
+    await env.DB.prepare(
+      'INSERT INTO users_organizations (uuid, organization_uuid, email, akey, status, atype, access_all, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 2, 0, ?5, ?5)',
+    )
+      .bind(invUuid, orgId, invitedEmail, '', now)
+      .run()
+
+    // Concurrently revoke the invitation right before the JIT provisioning batch commits.
+    const racingDb = dbWithRace(env.DB, /^insert into "users"/i, async () => {
+      await env.DB.prepare('UPDATE users_organizations SET status = -1 WHERE uuid = ?1')
+        .bind(invUuid)
+        .run()
+    })
+
+    await expect(
+      provisionSsoUser(
+        createDb(racingDb),
+        orgId,
+        {
+          externalId: 'ext-revoked-inv',
+          email: invitedEmail,
+          name: 'Revoked',
+          emailVerified: true,
+        },
+        null,
+      ),
+    ).rejects.toThrow()
+
+    const memberRow = await env.DB.prepare(
+      'SELECT status, user_uuid FROM users_organizations WHERE uuid = ?1',
+    )
+      .bind(invUuid)
+      .first<{ status: number; user_uuid: string | null }>()
+    expect(memberRow?.status).toBe(-1)
+    expect(memberRow?.user_uuid).toBeNull()
+
+    const orphan = await env.DB.prepare('SELECT uuid FROM users WHERE email = ?1')
+      .bind(invitedEmail)
+      .first()
+    expect(orphan).toBeNull()
+  })
 })
 
 describe('F-34: key rotation guards cipher writes with expected updated_at', () => {
@@ -565,5 +969,59 @@ describe('F-34: key rotation guards cipher writes with expected updated_at', () 
     expect(row1?.name).toBe('2.one')
     expect(row2?.name).toBe('2.two-concurrent')
     expect(userRow?.akey).toBe('2.encryptedSymmetricKey')
+  })
+
+  it('returns 409 Conflict when a cipher was edited before rotation and lastKnownRevisionDate is stale', async () => {
+    const s = await createSession('f34-stale-rev@example.com')
+    const created = (await (
+      await authed('/api/ciphers', s.access_token, 'POST', loginCipher('2.v1'))
+    ).json()) as { id: string; revisionDate: string }
+
+    // Another client edits the cipher after the rotating client synced.
+    const edited = (await (
+      await authed(`/api/ciphers/${created.id}`, s.access_token, 'PUT', loginCipher('2.v2-edited'))
+    ).json()) as { id: string; revisionDate: string }
+    expect(edited.revisionDate).not.toBe(created.revisionDate)
+
+    // Rotating with the stale lastKnownRevisionDate must fail with 409 instead of overwriting.
+    const staleRot = await authed('/api/accounts/key', s.access_token, 'POST', {
+      masterPasswordHash: PW,
+      key: '2.rotatedKey',
+      privateKey: '2.rotatedPriv',
+      folders: [],
+      sends: [],
+      ciphers: [
+        {
+          id: created.id,
+          name: '2.v1-reencrypted',
+          lastKnownRevisionDate: created.revisionDate,
+          login: { username: '2.u' },
+        },
+      ],
+    })
+    expect(staleRot.status).toBe(409)
+
+    const cipherRow = await env.DB.prepare('SELECT name FROM ciphers WHERE uuid = ?1')
+      .bind(created.id)
+      .first<{ name: string }>()
+    expect(cipherRow?.name).toBe('2.v2-edited')
+
+    // Rotating with the current revisionDate succeeds.
+    const freshRot = await authed('/api/accounts/key', s.access_token, 'POST', {
+      masterPasswordHash: PW,
+      key: '2.rotatedKey',
+      privateKey: '2.rotatedPriv',
+      folders: [],
+      sends: [],
+      ciphers: [
+        {
+          id: created.id,
+          name: '2.v2-reencrypted',
+          lastKnownRevisionDate: edited.revisionDate,
+          login: { username: '2.u' },
+        },
+      ],
+    })
+    expect(freshRot.status).toBe(200)
   })
 })

@@ -34,7 +34,7 @@ const measuredBodyBytes = new WeakMap<Request, number>()
 export async function assertBodyWithin(
   c: Context<Env>,
   max: number,
-  tooBig = () => new ApiError(400, 'You cannot import this much data at once.'),
+  tooBig: () => Error = () => new ApiError(400, 'You cannot import this much data at once.'),
 ) {
   const declared = c.req.header('Content-Length')
   if (declared != null) {
@@ -65,7 +65,7 @@ export async function assertBodyWithin(
   measuredBodyBytes.set(c.req.raw, seen)
 }
 
-const defaultTooLarge = () => new ApiError(413, 'Request body is too large.')
+export const bodyTooLarge = () => new ApiError(413, 'Request body is too large.')
 
 /** Parses and validates a JSON body. Throws ApiError 400 with field errors or 413 if oversized. */
 export async function parseBody<S extends z.ZodType>(
@@ -76,7 +76,7 @@ export async function parseBody<S extends z.ZodType>(
   if (maxBytes != null) {
     await assertBodyWithin(c, maxBytes)
   } else {
-    await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, defaultTooLarge)
+    await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   }
   const raw = await c.req.json().catch(() => null)
   const parsed = schema.safeParse(normalizeKeys(raw))
@@ -98,10 +98,32 @@ export interface KdfParams {
   kdfParallelism?: number | null
 }
 
+export interface StoredKdf {
+  kdfType: number
+  kdfIterations: number
+  kdfMemory?: number | null
+  kdfParallelism?: number | null
+}
+
+/** True when `k` matches an account's stored KDF settings. */
+export function sameKdf(k: KdfParams, stored: StoredKdf): boolean {
+  return (
+    k.kdf === stored.kdfType &&
+    k.kdfIterations === stored.kdfIterations &&
+    (k.kdf !== 1 ||
+      ((k.kdfMemory ?? null) === (stored.kdfMemory ?? null) &&
+        (k.kdfParallelism ?? null) === (stored.kdfParallelism ?? null)))
+  )
+}
+
 /** Returns an error message if the KDF settings are outside the accepted bounds. */
-export function kdfProblem(k: KdfParams, opts?: { allowLegacy?: boolean }): string | null {
+export function kdfProblem(
+  k: KdfParams,
+  opts?: { allowLegacy?: boolean; storedKdf?: StoredKdf },
+): string | null {
   if (k.kdf === 0) {
-    const min = opts?.allowLegacy ? LEGACY_MIN_PBKDF2_ITERATIONS : MIN_PBKDF2_ITERATIONS
+    const legacy = opts?.allowLegacy || (opts?.storedKdf != null && sameKdf(k, opts.storedKdf))
+    const min = legacy ? LEGACY_MIN_PBKDF2_ITERATIONS : MIN_PBKDF2_ITERATIONS
     if (k.kdfIterations < min || k.kdfIterations > 2_000_000) {
       return `KDF iterations must be between ${min} and 2000000.`
     }

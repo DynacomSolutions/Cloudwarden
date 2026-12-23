@@ -16,7 +16,7 @@ import { userEventStatements } from '../orgs/events'
 import { assertSendAllowed } from '../orgs/policies'
 import { batch } from '../orgs/util'
 import { rateLimit } from '../ratelimit'
-import { parseBody } from '../validation'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES, parseBody } from '../validation'
 import {
   deleteBlobs,
   MAX_UPLOAD_BYTES,
@@ -287,6 +287,7 @@ sends.post('/api/sends', requireAuth, async (c) => {
 // Azure Event Grid callback of the official cloud. Files go to R2 here, so only the handshake is
 // answered, to keep a stray subscription from erroring; every other event is refused.
 sends.post('/api/sends/file/validate/azure', async (c) => {
+  await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   const events = (await c.req.json().catch(() => null)) as
     | { eventType?: string; data?: { validationCode?: string } }[]
     | null

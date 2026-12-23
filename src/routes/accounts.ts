@@ -36,13 +36,14 @@ import { federatedProfileOrgs } from '../federation/replica'
 import { MAX_CIPHER_NOTES, MAX_ENC_NAME, MAX_IMPORT_BODY } from '../limits'
 import { LogOutReason, pushLogOut } from '../notifications/publish'
 import { relayDeleteDevice } from '../notifications/relay'
-import { EventType, Status } from '../orgs/constants'
+import { EventType, Role, Status } from '../orgs/constants'
 import { assertNotClaimed } from '../orgs/domains'
 import { userEventStatements } from '../orgs/events'
 import { assertNotSoleOwner } from '../orgs/members'
 import { profileOrganizations } from '../orgs/views'
+import { overLimit } from '../ratelimit'
 import { hasMasterPassword } from '../sso/decryption'
-import { type KdfParams, kdfProblem, parseBody } from '../validation'
+import { type KdfParams, kdfProblem, parseBody, type StoredKdf, sameKdf } from '../validation'
 import { userAttachmentKeys } from '../vault/attachments'
 import { deleteBlobs } from '../vault/blobs'
 import { fieldsSchema, opaque, packPayload } from '../vault/ciphers'
@@ -231,7 +232,7 @@ interface CredentialChange {
 function resolveChange(
   body: z.infer<typeof credentialChange>,
   email: string,
-  opts?: { allowLegacy?: boolean },
+  opts?: { allowLegacy?: boolean; storedKdf?: StoredKdf },
 ): CredentialChange {
   if (body.authenticationData && body.unlockData) {
     const kdf = checkNested(body.authenticationData, body.unlockData, email, opts)
@@ -268,17 +269,10 @@ const kdfColumns = (k: KdfParams) => ({
 accounts.post('/api/accounts/password', requireAuth, async (c) => {
   const body = await parseBody(c, credentialChange)
   const user = c.var.user
-  const change = resolveChange(body, user.email, { allowLegacy: true })
+  const change = resolveChange(body, user.email, { storedKdf: user })
   // A password change must not alter the KDF (the client would derive the wrong hash).
-  if (change.kdf) {
-    const k = change.kdf
-    const same =
-      k.kdf === user.kdfType &&
-      k.kdfIterations === user.kdfIterations &&
-      (k.kdf !== 1 ||
-        ((k.kdfMemory ?? null) === user.kdfMemory &&
-          (k.kdfParallelism ?? null) === user.kdfParallelism))
-    if (!same) throw new ApiError(400, 'KDF settings cannot change here; use the KDF change.')
+  if (change.kdf && !sameKdf(change.kdf, user)) {
+    throw new ApiError(400, 'KDF settings cannot change here; use the KDF change.')
   }
   await requirePassword(user, body.masterPasswordHash)
   const db = createDb(c.env.DB)
@@ -314,7 +308,11 @@ accounts.put('/api/accounts/update-temp-password', requireAuth, async (c) => {
   if (!user.forcePasswordReset) {
     throw new ApiError(400, 'User does not have a temporary password to update.')
   }
-  const change = resolveChange({ masterPasswordHash: '', ...body }, user.email)
+  const change = resolveChange({ masterPasswordHash: '', ...body }, user.email, { storedKdf: user })
+  if (change.kdf) {
+    const problem = kdfProblem(change.kdf, { storedKdf: user })
+    if (problem) throw new ApiError(400, problem)
+  }
   // The temporary password is known to the administrator, so it cannot be kept.
   if (await verifyMasterPassword(user, change.newHash)) {
     throw new ApiError(400, 'Choose a master password different from the temporary one.')
@@ -542,6 +540,7 @@ const rotateSchema = z.object({
           name: z.string().max(MAX_ENC_NAME),
           notes: z.string().max(MAX_CIPHER_NOTES).nullish(),
           key: z.string().max(MAX_ENC_NAME).nullish(),
+          lastKnownRevisionDate: z.string().nullish(),
           fields: fieldsSchema.optional(),
           passwordHistory: opaque.optional(),
           login: opaque.optional(),
@@ -881,6 +880,20 @@ async function applyRotation(c: Ctx, user: User, body: RotationInput) {
     throw new ApiError(400, 'Cipher type cannot change during key rotation.')
   }
 
+  for (const ci of body.ciphers) {
+    if (!ci.lastKnownRevisionDate) continue
+    const known = Date.parse(ci.lastKnownRevisionDate)
+    if (Number.isNaN(known)) {
+      throw new ApiError(400, 'The request is invalid.', {
+        lastKnownRevisionDate: ['Invalid date.'],
+      })
+    }
+    const stored = cipherUpdatedAt.get(ci.id) as number
+    if (stored > known) {
+      throw new ApiError(409, 'Vault data changed during key rotation. Sync and try again.')
+    }
+  }
+
   validateAccountKeys(user, body)
   // A token only fits a V1 user moving to V2; the sessions then stay, and an administrator
   // finishes the account recovery keys. Every other rotation ends all sessions.
@@ -1149,7 +1162,7 @@ accounts.post('/api/accounts/key-management/rotate-user-account-keys', requireAu
     memory: m.kdfMemory,
     parallelism: m.kdfParallelism,
   })
-  const problem = kdfProblem(kdf)
+  const problem = kdfProblem(kdf, { storedKdf: user })
   if (problem) throw new ApiError(400, problem)
   const pair = body.accountKeys.publicKeyEncryptionKeyPair
   const newPublic = body.accountKeys.accountPublicKey ?? pair?.publicKey
@@ -1379,43 +1392,73 @@ const regenerateKeys = z.object({
   userKeyEncryptedUserPrivateKey: z.string().min(1).max(10_000),
   masterPasswordHash: z.string().nullish(),
   userVerificationToken: z.string().nullish(),
+  otp: z.string().nullish(),
+  oTP: z.string().nullish(),
 })
 accounts.post('/api/accounts/key-management/regenerate-keys', requireAuth, async (c) => {
   const body = await parseBody(c, regenerateKeys)
   const user = c.var.user
-  await verifyIdentity(c.env, user, body)
+  if (await overLimit(c, 'two-factor-verify', user.uuid)) {
+    throw new ApiError(429, 'Too many requests. Try again later.')
+  }
+  await verifyIdentity(c.env, user, { ...body, otp: body.otp ?? body.oTP })
   const db = createDb(c.env.DB)
-  await assertNotSoleOwner(db, user.uuid)
   const now = Date.now()
   const uo = schema.usersOrganizations
   const ea = schema.emergencyAccess
-  await runBatch(db, [
-    db
-      .update(ea)
-      .set({ status: EmergencyStatus.Accepted, keyEncrypted: null, updatedAt: now })
-      .where(
-        and(
-          eq(ea.granteeUuid, user.uuid),
-          inArray(ea.status, [
-            EmergencyStatus.Confirmed,
-            EmergencyStatus.RecoveryInitiated,
-            EmergencyStatus.RecoveryApproved,
-          ]),
+  // Check the sole-owner invariant inside the atomic batch so two co-owners calling concurrently
+  // cannot both demote themselves and leave an organisation without a confirmed owner.
+  const notSoleOwner = sql`not exists (
+    select 1 from users_organizations uo1
+    where uo1.user_uuid = ${user.uuid}
+      and uo1.atype = ${Role.Owner}
+      and uo1.status = ${Status.Confirmed}
+      and not exists (
+        select 1 from users_organizations uo2
+        where uo2.organization_uuid = uo1.organization_uuid
+          and uo2.atype = ${Role.Owner}
+          and uo2.status = ${Status.Confirmed}
+          and uo2.uuid != uo1.uuid
+      )
+  )`
+  try {
+    await runBatch(db, [
+      db
+        .update(schema.users)
+        .set({
+          email: sql<string>`case when (${notSoleOwner}) then ${schema.users.email} else null end`,
+          publicKey: body.userPublicKey,
+          privateKey: body.userKeyEncryptedUserPrivateKey,
+          updatedAt: now,
+        })
+        .where(eq(schema.users.uuid, user.uuid)),
+      db
+        .update(ea)
+        .set({ status: EmergencyStatus.Accepted, keyEncrypted: null, updatedAt: now })
+        .where(
+          and(
+            eq(ea.granteeUuid, user.uuid),
+            inArray(ea.status, [
+              EmergencyStatus.Confirmed,
+              EmergencyStatus.RecoveryInitiated,
+              EmergencyStatus.RecoveryApproved,
+            ]),
+          ),
         ),
-      ),
-    db
-      .update(uo)
-      .set({ status: Status.Accepted, akey: '', updatedAt: now })
-      .where(and(eq(uo.userUuid, user.uuid), eq(uo.status, Status.Confirmed))),
-    db
-      .update(schema.users)
-      .set({
-        publicKey: body.userPublicKey,
-        privateKey: body.userKeyEncryptedUserPrivateKey,
-        updatedAt: now,
-      })
-      .where(eq(schema.users.uuid, user.uuid)),
-  ])
+      db
+        .update(uo)
+        .set({ status: Status.Accepted, akey: '', updatedAt: now })
+        .where(and(eq(uo.userUuid, user.uuid), eq(uo.status, Status.Confirmed))),
+    ])
+  } catch (err) {
+    if (isRotationConflict(err)) {
+      throw new ApiError(
+        400,
+        'You are the only owner of an organization. Transfer ownership or delete the organization first.',
+      )
+    }
+    throw err
+  }
   return c.body(null, 200)
 })
 

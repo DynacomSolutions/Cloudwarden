@@ -62,7 +62,12 @@ import {
   subscriptionUpsert,
 } from '../orgs/subscription'
 import { batch } from '../orgs/util'
-import { normalizeKeys } from '../validation'
+import {
+  assertBodyWithin,
+  bodyTooLarge,
+  DEFAULT_MAX_JSON_BYTES,
+  normalizeKeys,
+} from '../validation'
 import { chunk } from '../vault/ciphers'
 import { sendInvite } from './org-users'
 
@@ -84,6 +89,7 @@ const fail = (c: Ctx, status: number, message: string, errors: unknown = null) =
   c.json({ object: 'error', message, errors }, status as 400)
 
 async function body<S extends z.ZodType>(c: Ctx, s: S): Promise<z.infer<S>> {
+  await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   const raw = await c.req.json().catch(() => null)
   const parsed = s.safeParse(normalizeKeys(raw, 4))
   if (!parsed.success) {

@@ -288,7 +288,10 @@ export async function provisionSsoUser(
     })
     try {
       await runBatch(db, [linkStmt, ...memberStmts])
-    } catch {
+    } catch (err) {
+      if (isInvitationGuardError(err)) {
+        throw new SsoError('Your invitation is no longer valid.')
+      }
       throw new SsoError('This account is already linked to another identity.')
     }
     firstLogin = true
@@ -389,6 +392,15 @@ async function findMembership(
   return m
 }
 
+function isInvitationGuardError(err: unknown): boolean {
+  let cur: unknown = err
+  while (cur instanceof Error) {
+    if (cur.message.includes('NOT NULL constraint failed: users.email')) return true
+    cur = cur.cause
+  }
+  return false
+}
+
 async function membershipStatements(
   db: Db,
   orgUuid: string,
@@ -406,7 +418,25 @@ async function membershipStatements(
       db
         .update(schema.usersOrganizations)
         .set({ userUuid, status: Status.Accepted, updatedAt: now })
-        .where(eq(schema.usersOrganizations.uuid, m.uuid)),
+        .where(
+          and(
+            eq(schema.usersOrganizations.uuid, m.uuid),
+            eq(schema.usersOrganizations.status, Status.Invited),
+          ),
+        ),
+      // Abort the batch if the invitation was concurrently revoked or deleted so no orphan
+      // account or SSO link is committed without accepting the invitation.
+      db
+        .update(schema.users)
+        .set({
+          email: sql<string>`case when exists (
+            select 1 from users_organizations
+            where uuid = ${m.uuid}
+              and user_uuid = ${userUuid}
+              and status = ${Status.Accepted}
+          ) then ${schema.users.email} else null end`,
+        })
+        .where(eq(schema.users.uuid, userUuid)),
     ]
   }
   try {

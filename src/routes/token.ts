@@ -35,6 +35,7 @@ import { rateLimit, resetBudget, spendBudget, tooManyRequests } from '../ratelim
 import { MACHINE_SCOPE, machineLoginGrant } from '../sm/auth'
 import { consumeCode, findRedeemableCode } from '../sso/flow'
 import { requiredSsoIdentifier } from '../sso/policy'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES } from '../validation'
 import {
   checkSendPassword,
   requestSendCode,
@@ -549,6 +550,7 @@ async function sendAccessGrant(c: Ctx, form: Form) {
 }
 
 token.post('/identity/connect/token', rateLimit('token', 30), async (c) => {
+  await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   const body = await c.req.parseBody().catch(() => ({}))
   const form: Form = {}
   for (const [k, v] of Object.entries(body)) if (typeof v === 'string') form[k] = v

@@ -41,7 +41,7 @@ import {
   rotateAfterAccess,
 } from '../pam/leases'
 import { iso, list } from '../pam/views'
-import { parseBody } from '../validation'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES, parseBody } from '../validation'
 import { chunk } from '../vault/ciphers'
 
 export const pamLeases = new Hono<Env>()
@@ -730,6 +730,7 @@ pamLeases.post(`/api/access-requests/${ID}/activate`, async (c) => {
 
 const reasonBody = z.object({ reason: z.string().max(1000).nullish() }).nullish()
 const readReason = async (c: Ctx) => {
+  await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   const raw = await c.req.json().catch(() => null)
   const parsed = reasonBody.safeParse(raw)
   if (!parsed.success)
@@ -784,11 +785,11 @@ const loadLease = async (db: Db, id: string) => {
 }
 
 pamLeases.post(`/api/access-requests/${ID}/revoke`, async (c) => {
+  const reason = await readReason(c)
   const db = createDb(c.env.DB)
   const user = c.var.user.uuid
   const ua = await loadUserAccess(db, user)
   const row = await visibleRequest(db, ua, user, c.req.param('id') ?? '')
-  const reason = await readReason(c)
   const now = Date.now()
   const [lease] = await db
     .select()
@@ -859,10 +860,11 @@ pamLeases.get('/api/leases/history', (c) =>
 )
 
 pamLeases.post(`/api/leases/${ID}/revoke`, async (c) => {
+  const reason = await readReason(c)
   const db = createDb(c.env.DB)
   const ua = await loadUserAccess(db, c.var.user.uuid)
   const lease = await loadLease(db, c.req.param('id') ?? '')
-  await endLease(c, db, lease, ua, await readReason(c))
+  await endLease(c, db, lease, ua, reason)
   return c.body(null, 200)
 })
 

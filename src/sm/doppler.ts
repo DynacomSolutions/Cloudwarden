@@ -2048,10 +2048,17 @@ export async function syncDopplerConfig(
 /** Cron entry: runs every enabled, due Doppler sync pair within the per-invocation budget. */
 export async function sweepDopplerSyncs(
   env: Bindings,
-  options: { fetcher?: DopplerFetcher; now?: number } = {},
+  options: {
+    fetcher?: DopplerFetcher
+    now?: number
+    clock?: () => number
+    deadline?: number
+  } = {},
 ): Promise<number> {
-  const sweepNow = options.now ?? Date.now()
-  const deadline = Date.now() + SWEEP_BUDGET_MS
+  const clock = options.clock ?? Date.now
+  const sweepNow = options.now ?? clock()
+  const deadline = options.deadline ?? clock() + SWEEP_BUDGET_MS
+  if (clock() >= deadline) return 0
   const db = createDb(env.DB)
   const due = await db
     .select()
@@ -2070,11 +2077,13 @@ export async function sweepDopplerSyncs(
   const queue = [...due]
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
-      if (Date.now() >= deadline) return
+      const remainingMs = deadline - clock()
+      if (remainingMs <= 0) return
       try {
         await syncDopplerConfig(env, row, {
           trigger: 'scheduled',
           fetcher: options.fetcher,
+          timeoutMs: Math.min(REQUEST_TIMEOUT_MS, remainingMs),
           ...(options.now !== undefined ? { now: options.now } : {}),
         })
         ran++

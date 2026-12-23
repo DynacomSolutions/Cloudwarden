@@ -2,7 +2,7 @@
 // Uses atomic `db.batch()` writes, token-owned concurrency leases with optimistic config
 // revisions, per-run deadlines, exponential backoff, Secrets Manager access-policy enforcement,
 // pre-push `started` run and `Secret_Retrieved` (2100) audit records, and run-history pruning.
-import { and, desc, eq, gt, lt, lte, notInArray } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, lt, lte, notInArray, sql } from 'drizzle-orm'
 import { createDb, type Db, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
@@ -67,6 +67,7 @@ const MISSING_DEK_MESSAGE =
   'GitHub Actions sync requires DATA_ENCRYPTION_KEY (at least 32 characters) to be configured.'
 const LEASE_LOST_MESSAGE = 'Sync aborted because the lease expired or target configuration changed.'
 const RUN_TIMEOUT_MESSAGE = 'GitHub Actions sync timed out.'
+const STALE_RUN_MESSAGE = 'GitHub Actions sync did not finish before its lease expired.'
 
 export const credentialsPurpose = (uuid: string) => `gh-actions-sync:${uuid}`
 
@@ -619,18 +620,105 @@ export async function executeTargetSync(
 }
 
 /**
+ * Closes abandoned `started` runs whose lease has expired, recording a failure and backoff
+ * on the owning target so a killed Worker invocation cannot loop every 5 minutes without backoff.
+ */
+async function closeStaleStartedRuns(db: Db, now: number): Promise<number> {
+  const staleCutoff = now - LEASE_MS
+  const staleRuns = await db
+    .select({
+      runUuid: schema.ghActionsSyncRuns.uuid,
+      targetUuid: schema.ghActionsSyncRuns.targetUuid,
+    })
+    .from(schema.ghActionsSyncRuns)
+    .where(
+      and(
+        eq(schema.ghActionsSyncRuns.status, 'started'),
+        lte(schema.ghActionsSyncRuns.startedAt, staleCutoff),
+      ),
+    )
+    .orderBy(asc(schema.ghActionsSyncRuns.startedAt))
+    .limit(50)
+
+  let closed = 0
+  for (const run of staleRuns) {
+    const [target] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, run.targetUuid))
+      .limit(1)
+    // Skip runs whose target still holds an active (renewed) lease.
+    if (target && target.leaseUntil > now) continue
+
+    const statements: unknown[] = [
+      db
+        .update(schema.ghActionsSyncRuns)
+        .set({
+          status: 'failed',
+          error: STALE_RUN_MESSAGE,
+          finishedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.ghActionsSyncRuns.uuid, run.runUuid),
+            eq(schema.ghActionsSyncRuns.status, 'started'),
+          ),
+        ),
+    ]
+    if (target && target.leaseToken !== null && target.leaseUntil <= now) {
+      const nextFailures = target.failureCount + 1
+      const nextRunAt =
+        target.scheduleCron || target.syncOnChange ? now + syncBackoffMs(nextFailures) : null
+      statements.push(
+        db
+          .update(schema.ghActionsSyncTargets)
+          .set({
+            leaseUntil: 0,
+            leaseToken: null,
+            lastRunAt: now,
+            lastStatus: 'failed',
+            lastError: STALE_RUN_MESSAGE,
+            failureCount: nextFailures,
+            nextRunAt,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.ghActionsSyncTargets.uuid, target.uuid),
+              eq(schema.ghActionsSyncTargets.leaseToken, target.leaseToken),
+              lte(schema.ghActionsSyncTargets.leaseUntil, now),
+            ),
+          ),
+      )
+    }
+    await runBatch(db, statements as never)
+    closed++
+  }
+  return closed
+}
+
+/**
  * Minute-cron sweep: runs enabled GitHub Actions sync targets whose cron/retry time is due
  * or whose `syncOnChange` flag detects an advanced `organizations.secretsRevisionDate`.
  */
 export async function sweepGithubActionsSync(
   env: Bindings,
-  options: { fetcher?: Fetcher; resolve?: Resolver; now?: number; clock?: () => number } = {},
+  options: {
+    fetcher?: Fetcher
+    resolve?: Resolver
+    now?: number
+    clock?: () => number
+    deadline?: number
+  } = {},
 ): Promise<number> {
   const clock =
     options.clock ?? (options.now !== undefined ? () => options.now as number : Date.now)
   const now = clock()
-  const deadline = clock() + RUN_BUDGET_MS
+  const deadline = options.deadline ?? clock() + RUN_BUDGET_MS
   const db = createDb(env.DB_PRIMARY ?? env.DB)
+
+  await closeStaleStartedRuns(db, now)
+  if (clock() >= deadline) return 0
 
   const candidates = await db
     .select({
@@ -647,6 +735,12 @@ export async function sweepGithubActionsSync(
         eq(schema.ghActionsSyncTargets.enabled, true),
         lte(schema.ghActionsSyncTargets.leaseUntil, now),
       ),
+    )
+    .orderBy(
+      sql`case when ${schema.ghActionsSyncTargets.nextRunAt} is null then 1 else 0 end`,
+      asc(schema.ghActionsSyncTargets.nextRunAt),
+      asc(schema.ghActionsSyncTargets.lastRunAt),
+      asc(schema.ghActionsSyncTargets.uuid),
     )
 
   const due: { target: SyncTargetRow; trigger: 'scheduled' | 'change' }[] = []

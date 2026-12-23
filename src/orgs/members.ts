@@ -1,11 +1,15 @@
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, notInArray, type SQL, sql } from 'drizzle-orm'
 import type { Db } from '../db'
 import { schema } from '../db'
 import { ApiError } from '../errors'
+import { isStandInUser } from '../federation/standin'
+import { assertRestoreAllowed, type Grantor } from '../pam/manage-guard'
 import { chunk } from '../vault/ciphers'
 import { type Access, can, isAdminRole, type Member, storedPermissions } from './access'
 import { PERMISSION_KEYS, Role, Status } from './constants'
 import { emailDomain, verifiedDomains } from './domains'
+import { assertSingleOrgCompliant, assertTwoFactorCompliant } from './policies'
+import { assertSeatsAvailable } from './subscription'
 
 export const VALID_ROLES = [
   Role.Owner,
@@ -70,9 +74,15 @@ export async function getTarget(db: Db, orgUuid: string, id: string): Promise<Me
   return m
 }
 
-/** Throws unless another confirmed owner remains once `target` stops being one. */
-export async function assertNotLastOwner(db: Db, orgUuid: string, target: Member) {
+/** Throws unless another confirmed owner remains once `target` (and `excluding`) stop being one. */
+export async function assertNotLastOwner(
+  db: Db,
+  orgUuid: string,
+  target: Member,
+  excluding: ReadonlySet<string> = new Set(),
+) {
   if (target.atype !== Role.Owner || target.status !== Status.Confirmed) return
+  const excluded = [...new Set([target.uuid, ...excluding])]
   const [row] = await db
     .select({ n: sql<number>`count(*)` })
     .from(schema.usersOrganizations)
@@ -81,11 +91,54 @@ export async function assertNotLastOwner(db: Db, orgUuid: string, target: Member
         eq(schema.usersOrganizations.organizationUuid, orgUuid),
         eq(schema.usersOrganizations.atype, Role.Owner),
         eq(schema.usersOrganizations.status, Status.Confirmed),
-        sql`${schema.usersOrganizations.uuid} != ${target.uuid}`,
+        notInArray(schema.usersOrganizations.uuid, excluded),
       ),
     )
   if (!row || row.n < 1)
     throw new ApiError(400, 'Organization must have at least one confirmed owner.')
+}
+
+/**
+ * Guard for removing, revoking, or demoting a member row atomically: matches the row only when
+ * it is not the last confirmed owner of its organisation.
+ */
+export const notLastOwnerGuard = (target: Pick<Member, 'uuid' | 'organizationUuid'>): SQL =>
+  and(
+    eq(schema.usersOrganizations.uuid, target.uuid),
+    eq(schema.usersOrganizations.organizationUuid, target.organizationUuid),
+    sql`(not (${schema.usersOrganizations.atype} = ${Role.Owner} and ${schema.usersOrganizations.status} = ${Status.Confirmed}) or exists (select 1 from users_organizations o2 where o2.organization_uuid = ${target.organizationUuid} and o2.atype = ${Role.Owner} and o2.status = ${Status.Confirmed} and o2.uuid != ${target.uuid}))`,
+  ) as SQL
+
+export const deleteMemberGuard = notLastOwnerGuard
+
+/** Refuses assigning the Owner role to a federated member or stand-in account. */
+export async function assertNotFederatedOwner(
+  db: Db,
+  target: Pick<Member, 'uuid' | 'userUuid'>,
+  newType: number,
+) {
+  if (newType !== Role.Owner) return
+  const [fed] = await db
+    .select({ id: schema.federationMembers.organizationUserUuid })
+    .from(schema.federationMembers)
+    .where(eq(schema.federationMembers.organizationUserUuid, target.uuid))
+    .limit(1)
+  if (fed) throw new ApiError(400, 'Members of another server cannot be owners.')
+  if (!target.userUuid) return
+  const [shadow] = await db
+    .select({ id: schema.federationShadowUsers.userUuid })
+    .from(schema.federationShadowUsers)
+    .where(eq(schema.federationShadowUsers.userUuid, target.userUuid))
+    .limit(1)
+  if (shadow) throw new ApiError(400, 'Members of another server cannot be owners.')
+  const [user] = await db
+    .select({ passwordHash: schema.users.passwordHash })
+    .from(schema.users)
+    .where(eq(schema.users.uuid, target.userUuid))
+    .limit(1)
+  if (user && isStandInUser(user)) {
+    throw new ApiError(400, 'Members of another server cannot be owners.')
+  }
 }
 
 /** Throws unless every id names a row of `table` in the organisation. */
@@ -262,8 +315,33 @@ export const canListMembers = (m: Member) =>
   can(m, 'editAnyCollection') ||
   can(m, 'createNewCollections')
 
+/** Status a revoked member returns to: invited, accepted or confirmed depending on progress. */
 export const statusAfterRestore = (m: Member) =>
-  m.akey === '' ? Status.Accepted : Status.Confirmed
+  !m.userUuid ? Status.Invited : m.akey === '' ? Status.Accepted : Status.Confirmed
+
+/**
+ * Shared restore validation for web, Public API and SCIM: checks role authority, revoked status,
+ * seat availability, two-step login policy, Single Organization policy and PAM grant rules.
+ */
+export async function prepareRestoreMember(
+  db: Db,
+  actor: Member,
+  target: Member,
+  grantor: Grantor,
+  pendingSeats = 0,
+): Promise<number> {
+  assertCanAssign(actor, target.atype)
+  if (target.status !== Status.Revoked) throw new ApiError(400, 'User is not revoked.')
+  await assertSeatsAvailable(db, target.organizationUuid, pendingSeats + 1)
+  const nextStatus = statusAfterRestore(target)
+  if (target.userUuid && nextStatus !== Status.Invited) {
+    await assertTwoFactorCompliant(db, target.userUuid, target.organizationUuid)
+    await assertSingleOrgCompliant(db, target.userUuid, target.organizationUuid, target.atype)
+  }
+  // Revoking keeps the grants of the member: a restore turns them back on (PAM).
+  await assertRestoreAllowed(db, grantor, target)
+  return nextStatus
+}
 
 /** Throws when deleting the account would leave an organisation without a confirmed owner. */
 export async function assertNotSoleOwner(db: Db, userUuid: string) {

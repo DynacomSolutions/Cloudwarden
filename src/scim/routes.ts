@@ -16,24 +16,19 @@ import { ApiError } from '../errors'
 import { errorKind, log } from '../log'
 import { bumpOrgRevision, type Member, requireOrg } from '../orgs/access'
 import { ApiKeyType, apiKeyMatches, loadApiKey, organizationActive } from '../orgs/api-keys'
+import { dropMemberStateFor } from '../orgs/ciphers'
 import { EventSystemUser, EventType, Status } from '../orgs/constants'
-import { eventStatement } from '../orgs/events'
-import { assertCanAssign, assertNotLastOwner } from '../orgs/members'
+import { eventStatement, eventStatementIf } from '../orgs/events'
+import { assertCanAssign, assertNotLastOwner, prepareRestoreMember } from '../orgs/members'
 import {
   insertMemberStatements,
   invitedMember,
   memberByEmail,
-  statusOnRestore,
   systemActor,
 } from '../orgs/provisioning'
 import { assertSeatsAvailable } from '../orgs/subscription'
 import { batch } from '../orgs/util'
-import {
-  assertGroupJoinAllowed,
-  assertRestoreAllowed,
-  groupMemberSet,
-  SCIM_GRANTOR,
-} from '../pam/manage-guard'
+import { assertGroupJoinAllowed, groupMemberSet, SCIM_GRANTOR } from '../pam/manage-guard'
 import { clientKey, overLimit } from '../ratelimit'
 import { sendInvite } from '../routes/org-users'
 import { isUuid } from '../sm/auth'
@@ -425,9 +420,11 @@ async function updateUser(c: Ctx, db: Db, current: UserRow, desired: Json) {
     set.email = email
   }
   const active = scimBool(prop(desired, 'active'))
+  let restoring = false
   if (active === false && m.status !== Status.Revoked) {
     assertCanAssign(systemActor(orgUuid), m.atype)
     set.status = Status.Revoked
+    if (m.status === Status.Invited) set.userUuid = null
     statements.push(
       ev(db, c, {
         type: EventType.OrganizationUserRevoked,
@@ -436,19 +433,38 @@ async function updateUser(c: Ctx, db: Db, current: UserRow, desired: Json) {
       }),
     )
   } else if (active === true && m.status === Status.Revoked) {
-    assertCanAssign(systemActor(orgUuid), m.atype)
-    // The grants kept from before the revoke turn on again (PAM); a SCIM key is a non-admin writer.
-    await assertRestoreAllowed(db, SCIM_GRANTOR, m)
-    set.status = statusOnRestore(m)
-    statements.push(
-      ev(db, c, {
-        type: EventType.OrganizationUserRestored,
-        organizationUserUuid: m.uuid,
-        userUuid: m.userUuid,
-      }),
-    )
+    // Shared restore check: role authority, seats, two-step login, SingleOrg and PAM grants.
+    set.status = await prepareRestoreMember(db, systemActor(orgUuid), m, SCIM_GRANTOR)
+    restoring = true
   }
   if (Object.keys(set).length === 0) return
+  if (restoring) {
+    const guard = and(
+      eq(schema.usersOrganizations.uuid, m.uuid),
+      eq(schema.usersOrganizations.organizationUuid, orgUuid),
+      eq(schema.usersOrganizations.status, Status.Revoked),
+    ) as SQL
+    await batch(db, [
+      eventStatementIf(
+        db,
+        c,
+        {
+          type: EventType.OrganizationUserRestored,
+          organizationUuid: orgUuid,
+          organizationUserUuid: m.uuid,
+          userUuid: m.userUuid,
+          systemUser: EventSystemUser.Scim,
+        },
+        guard,
+      ),
+      db
+        .update(schema.usersOrganizations)
+        .set({ ...set, updatedAt: now })
+        .where(guard),
+      bumpOrgRevision(db, orgUuid, now),
+    ])
+    return
+  }
   await batch(db, [
     db
       .update(schema.usersOrganizations)
@@ -771,10 +787,10 @@ function register(p: string) {
     const active = scimBool(prop(body, 'active')) !== false
     // A deactivated user is created revoked and holds no seat.
     if (active) await assertSeatsAvailable(db, orgUuid)
-    const m = await invitedMember(db, orgUuid, { email, externalId })
+    const { member: m, hasAccount } = await invitedMember(db, orgUuid, { email, externalId })
     if (!active) m.status = Status.Revoked
     await batch(db, [
-      ...insertMemberStatements(db, m, `organization:${orgUuid}`),
+      ...insertMemberStatements(db, m, `organization:${orgUuid}`, hasAccount),
       ev(db, c, {
         type: EventType.OrganizationUserInvited,
         organizationUserUuid: m.uuid,
@@ -820,6 +836,7 @@ function register(p: string) {
     await assertNotLastOwner(db, orgUuid, m)
     await batch(db, [
       bumpOrgRevision(db, orgUuid, Date.now()),
+      ...(m.userUuid ? dropMemberStateFor(db, m.userUuid, orgUuid) : []),
       db.delete(schema.usersOrganizations).where(eq(schema.usersOrganizations.uuid, m.uuid)),
       ev(db, c, {
         type: EventType.OrganizationUserRemoved,

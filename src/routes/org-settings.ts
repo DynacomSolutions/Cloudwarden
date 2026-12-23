@@ -192,10 +192,16 @@ const COLLECTION_SETTING_EVENTS = [
 
 orgSettings.put('/api/organizations/:orgId/collection-management', async (c) => {
   const body = await parseBody(c, collectionManagementSchema)
-  await requireAdmin(c)
+  const actor = await requireAdmin(c)
   const db = createDb(c.env.DB)
   const now = Date.now()
   const before = await requireOrg(db, org(c))
+  if (
+    before.allowAdminAccessToAllCollectionItems !== body.allowAdminAccessToAllCollectionItems &&
+    actor.atype !== Role.Owner
+  ) {
+    throw new ApiError(403, 'Only owners can change admin access to all collection items.')
+  }
   // One event per setting that changed, and a summary event when any did.
   const changed = COLLECTION_SETTING_EVENTS.filter(([key]) => before[key] !== body[key])
   const events = [

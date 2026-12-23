@@ -9,6 +9,7 @@ import { sha256B64u } from '../auth/crypto'
 import { createDb, type Db, schema } from '../db'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
+import { MAX_IMPORT_BODY } from '../limits'
 import { EventType, Status } from '../orgs/constants'
 import { eventStatement, listEvents } from '../orgs/events'
 import { batch } from '../orgs/util'
@@ -1764,7 +1765,7 @@ const importSchema = z.object({
  * bumps the revision so clients resync.
  */
 secretsManager.post('/api/sm/:orgId/import', async (c) => {
-  const body = await parseBody(c, importSchema)
+  const body = await parseBody(c, importSchema, MAX_IMPORT_BODY)
   const db = db_(c)
   const ctx = await ctxFor(c, db, param(c, 'orgId'))
   requireUser(ctx)

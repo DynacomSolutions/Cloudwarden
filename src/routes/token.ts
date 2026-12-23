@@ -12,6 +12,7 @@ import {
 import { verifyMasterPassword } from '../auth/passwords'
 import {
   type DeviceInput,
+  REFRESH_TOKEN_GRACE_MS,
   REFRESH_TOKEN_TTL_MS,
   registerDevice,
   tokenResponse,
@@ -34,6 +35,7 @@ import { rateLimit, resetBudget, spendBudget, tooManyRequests } from '../ratelim
 import { MACHINE_SCOPE, machineLoginGrant } from '../sm/auth'
 import { consumeCode, findRedeemableCode } from '../sso/flow'
 import { requiredSsoIdentifier } from '../sso/policy'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES } from '../validation'
 import {
   checkSendPassword,
   requestSendCode,
@@ -351,6 +353,30 @@ async function authorizationCodeGrant(c: Ctx, form: Form) {
   return c.json(body)
 }
 
+interface RefreshSlot {
+  current: string
+  prev: string | null
+  prevUntil: number
+}
+
+/**
+ * Parses `devices.refresh_token`, stored as either `<currentHash>` or
+ * `<currentHash>|<previousHash>|<graceUntilMs>` during a 60s rotation grace window.
+ */
+function parseRefreshSlot(stored: string): RefreshSlot | null {
+  if (!stored) return null
+  const parts = stored.split('|')
+  if (parts.length === 1) return { current: parts[0] as string, prev: null, prevUntil: 0 }
+  if (parts.length === 3) {
+    const [current, prev, rawUntil] = parts
+    const prevUntil = Number(rawUntil)
+    if (current && prev && Number.isFinite(prevUntil)) {
+      return { current, prev, prevUntil }
+    }
+  }
+  return null
+}
+
 async function refreshGrant(c: Ctx, form: Form) {
   const db = createDb(c.env.DB)
   const invalid = () => oauthError(c, 'invalid_grant', 'invalid_grant', 'Invalid refresh token.')
@@ -365,11 +391,20 @@ async function refreshGrant(c: Ctx, form: Form) {
     .from(schema.devices)
     .where(eq(schema.devices.uuid, deviceUuid))
     .limit(1)
+  const now = Date.now()
+  const slot = device ? parseRefreshSlot(device.refreshToken) : null
+  const matchedCurrent = slot !== null && safeEqualStrings(slot.current, hash)
+  const matchedGrace =
+    !matchedCurrent &&
+    slot !== null &&
+    slot.prev !== null &&
+    now <= slot.prevUntil &&
+    safeEqualStrings(slot.prev, hash)
   if (
     !device ||
-    device.refreshToken === '' ||
-    !safeEqualStrings(device.refreshToken, hash) ||
-    Date.now() - device.updatedAt > REFRESH_TOKEN_TTL_MS
+    !slot ||
+    (!matchedCurrent && !matchedGrace) ||
+    now - device.updatedAt > REFRESH_TOKEN_TTL_MS
   ) {
     return invalid()
   }
@@ -385,15 +420,20 @@ async function refreshGrant(c: Ctx, form: Form) {
     return invalid()
   }
 
-  // Rotate the refresh token. The WHERE clause makes a replayed token lose the race, and matching
-  // the stamp read above stops a concurrent rebind (Key Connector enrolment) being overwritten.
+  // Rotate the refresh token. A normal rotation keeps the previous hash valid for a short grace
+  // window so a dropped response does not sign the device out; redeeming the grace token consumes
+  // it immediately so replays fail. Matching the stored slot and stamp in WHERE stops races.
   const next = randomB64u(32)
+  const nextHash = await sha256B64u(next)
+  const nextSlot = matchedCurrent
+    ? `${nextHash}|${slot.current}|${now + REFRESH_TOKEN_GRACE_MS}`
+    : nextHash
   const result = await db
     .update(schema.devices)
     .set({
-      refreshToken: await sha256B64u(next),
+      refreshToken: nextSlot,
       refreshStamp: user.securityStamp,
-      updatedAt: Date.now(),
+      updatedAt: now,
     })
     .where(
       and(
@@ -510,6 +550,7 @@ async function sendAccessGrant(c: Ctx, form: Form) {
 }
 
 token.post('/identity/connect/token', rateLimit('token', 30), async (c) => {
+  await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
   const body = await c.req.parseBody().catch(() => ({}))
   const form: Form = {}
   for (const [k, v] of Object.entries(body)) if (typeof v === 'string') form[k] = v

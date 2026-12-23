@@ -15,6 +15,8 @@ import type { prfOptionJson } from './passkeys'
 export const ACCESS_TOKEN_TTL_SECONDS = 3600
 /** Refresh tokens expire this long after the device last logged in or refreshed. */
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000
+/** Grace period during which the previous refresh token is still accepted once after rotation. */
+export const REFRESH_TOKEN_GRACE_MS = 60 * 1000
 
 export interface DeviceInput {
   identifier: string

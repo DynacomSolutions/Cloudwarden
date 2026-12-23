@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { ApiError } from '../errors'
-import { type KdfParams, kdfProblem } from '../validation'
+import { type KdfParams, kdfProblem, type StoredKdf } from '../validation'
 
 /** Nested KDF object used by clients 2026.9 and later. */
 export const nestedKdf = z.object({
@@ -42,6 +42,7 @@ export function checkNested(
   auth: AuthenticationData,
   unlock: UnlockData,
   email: string,
+  opts?: { allowLegacy?: boolean; storedKdf?: StoredKdf },
 ): KdfParams {
   const a = toKdfParams(auth.kdf)
   const u = toKdfParams(unlock.kdf)
@@ -55,7 +56,7 @@ export function checkNested(
   if (norm(auth.salt) !== norm(email) || norm(unlock.salt) !== norm(email)) {
     throw new ApiError(400, 'The salt must match the account email.')
   }
-  const problem = kdfProblem(a)
+  const problem = kdfProblem(a, opts)
   if (problem) throw new ApiError(400, problem)
   return a
 }

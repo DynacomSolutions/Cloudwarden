@@ -37,6 +37,7 @@ import {
 import { clientKey, overLimit } from '../ratelimit'
 import { sendInvite } from '../routes/org-users'
 import { isUuid } from '../sm/auth'
+import { assertBodyWithin, DEFAULT_MAX_JSON_BYTES } from '../validation'
 import { chunk } from '../vault/ciphers'
 import { matches, parseFilter, ScimError } from './filter'
 import { applyPatch, PATCH_SCHEMA, type PatchOp, scimBool } from './patch'
@@ -251,6 +252,11 @@ function listResponse(c: Ctx, resources: Json[]) {
 }
 
 async function readJson(c: Ctx): Promise<Json> {
+  await assertBodyWithin(
+    c,
+    DEFAULT_MAX_JSON_BYTES,
+    () => new ScimError(413, 'Request body is too large.'),
+  )
   const raw = await c.req.json().catch(() => null)
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ScimError(400, 'The request body must be a JSON object.', 'invalidSyntax')

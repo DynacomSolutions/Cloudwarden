@@ -12,6 +12,8 @@ export interface Bindings {
   EMAIL?: SendEmail
   /** Workers Rate Limiting binding. When unbound, rate limiting is skipped. */
   LOGIN_LIMITER?: RateLimit
+  /** Workers Rate Limiting binding for icon cache misses (120/min). */
+  ICON_LIMITER?: RateLimit
 
   // Vars
   DOMAIN: string

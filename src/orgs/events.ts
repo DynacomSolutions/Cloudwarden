@@ -115,6 +115,48 @@ export function eventStatementIf(
   )
 }
 
+/** Like `eventStatement`, but inserts only when `cipherUuid` carries revision `ts`. */
+export function eventStatementIfCipher(
+  db: Db,
+  c: Context<Env>,
+  e: EventInput,
+  cipherUuid: string,
+  ts: number,
+  actor: string | null = c.var.user?.uuid ?? null,
+) {
+  const meta = requestMeta(c)
+  const str = (v: string | null | undefined, col: string) =>
+    sql<string | null>`${v ?? null}`.as(col)
+  const num = (v: number | null | undefined, col: string) =>
+    sql<number | null>`${v ?? null}`.as(col)
+  return db.insert(schema.events).select(
+    db
+      .select({
+        uuid: sql<string>`${crypto.randomUUID()}`.as('uuid'),
+        eventType: sql<number>`${e.type}`.as('event_type'),
+        userUuid: str(e.userUuid, 'user_uuid'),
+        organizationUuid: str(e.organizationUuid, 'organization_uuid'),
+        cipherUuid: str(e.cipherUuid, 'cipher_uuid'),
+        collectionUuid: str(e.collectionUuid, 'collection_uuid'),
+        groupUuid: str(e.groupUuid, 'group_uuid'),
+        policyUuid: str(e.policyUuid, 'policy_uuid'),
+        organizationUserUuid: str(e.organizationUserUuid, 'organization_user_uuid'),
+        actingUserUuid: str(e.actingUserUuid ?? actor, 'acting_user_uuid'),
+        secretUuid: str(e.secretUuid, 'secret_uuid'),
+        projectUuid: str(e.projectUuid, 'project_uuid'),
+        serviceAccountUuid: str(e.serviceAccountUuid, 'service_account_uuid'),
+        grantedServiceAccountUuid: str(e.grantedServiceAccountUuid, 'granted_service_account_uuid'),
+        sendUuid: str(e.sendUuid, 'send_uuid'),
+        systemUser: num(e.systemUser, 'system_user'),
+        deviceType: num(e.deviceType ?? meta.deviceType, 'device_type'),
+        ipAddress: str(meta.ipAddress, 'ip_address'),
+        eventDate: sql<number>`${e.date ?? Date.now()}`.as('event_date'),
+      })
+      .from(schema.ciphers)
+      .where(and(eq(schema.ciphers.uuid, cipherUuid), eq(schema.ciphers.updatedAt, ts))),
+  )
+}
+
 /** What `userEventStatements` can add to the rows it writes. */
 export type UserEventExtra = Pick<EventInput, 'deviceType' | 'sendUuid'> & {
   /** Set to null for an event that nobody signed in raised (a recipient opening a Send). */

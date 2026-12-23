@@ -80,6 +80,11 @@ it('pushes notification read/deleted filters and pagination into SQL', async () 
   const notifQuery2 = queries2.find((q) => /from "notifications"/i.test(q))
   expect(notifQuery2).toMatch(/\blimit\b/i)
   expect(notifQuery2).toMatch(/\boffset\b/i)
+
+  // Oversized continuationToken outside Number.isSafeInteger returns empty 200 safely (no 500).
+  const huge = await user.call('/api/notifications?continuationToken=99999999999999999999')
+  expect(huge.status).toBe(200)
+  expect(await huge.json()).toEqual({ object: 'list', data: [], continuationToken: null })
 })
 
 it('paginates SCIM Users and Groups in SQL and avoids loading all org users per group', async () => {

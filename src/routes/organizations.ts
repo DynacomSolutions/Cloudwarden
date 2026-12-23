@@ -8,6 +8,7 @@ import { createDb, runBatch, schema } from '../db'
 import { later } from '../email/send'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
+import { errorKind, log } from '../log'
 import {
   bumpOrgRevision,
   getMember,
@@ -259,7 +260,16 @@ export async function eraseOrganization(
     ...(options.extraStatements ?? []),
   ])
   if (options.awaitBlobs) {
-    await deleteBlobsNow(c.env, blobKeys)
+    try {
+      await deleteBlobsNow(c.env, blobKeys)
+    } catch (err) {
+      log(
+        'error',
+        'org.delete_blobs_failed',
+        { errorKind: errorKind(err), count: blobKeys.length },
+        c.env,
+      )
+    }
   } else {
     deleteBlobs(c, blobKeys)
   }

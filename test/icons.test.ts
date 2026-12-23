@@ -253,6 +253,14 @@ describe('fetchIcon', () => {
     expect(parseIconLinks(pastCap, new URL('https://example.com/'))).toEqual([])
   })
 
+  it('preserves tag offsets when Turkish dotted I precedes <link>', () => {
+    const urls = parseIconLinks(
+      `<head><title>İstanbul İİİ</title><LINK rel="icon" href="/tr.png"></head>`,
+      new URL('https://example.com/'),
+    )
+    expect(urls.map(String)).toEqual(['https://example.com/tr.png'])
+  })
+
   it('parses 64 KB+ hostile unclosed <link input in linear time (< 50 ms)', () => {
     const base = new URL('https://example.com/')
     const hostile1 = '<link '.repeat(12_000)

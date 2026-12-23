@@ -674,6 +674,34 @@ describe('admin API organisations', () => {
     expect(await env.ATTACHMENTS.head(reportKey)).toBeNull()
   })
 
+  it('returns 204 when R2 blob deletion fails during admin org delete', async () => {
+    const failingR2 = new Proxy(env.ATTACHMENTS, {
+      get(target, prop, receiver) {
+        if (prop === 'delete') {
+          return async () => {
+            throw new Error('R2 transient failure')
+          }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const a = await person('delorgr2', true, { ATTACHMENTS: failingR2 })
+    const owner = await actor(unique('orgownerr2'))
+    const org = await createOrg(owner, 'Doomed R2')
+    const reportKey = `org-reports/${org.id}/report-r2.bin`
+    await env.ATTACHMENTS.put(reportKey, new Uint8Array([1, 2, 3]))
+
+    expect((await a.call(`${P}/organizations/${org.id}`, 'DELETE')).status).toBe(204)
+
+    // D1 organisation row is gone even though R2 delete threw (orphan sweep cleans up blobs).
+    const row = await env.DB.prepare('SELECT COUNT(*) n FROM organizations WHERE uuid = ?1')
+      .bind(org.id)
+      .first<{ n: number }>()
+    expect(row?.n).toBe(0)
+    await env.ATTACHMENTS.delete(reportKey)
+  })
+
   it('protects granted instance admins from disable, deauthorize, remove-2fa and delete', async () => {
     const owner = await person('guardowner', true)
     const granted = await person('guardadmin', false)

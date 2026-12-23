@@ -278,19 +278,30 @@ function pageResponse(c: Ctx, totalResults: number, start: number, page: Json[])
   })
 }
 
-function userFilterSql(f: Filter): SQL | null {
+// SQLite lower() only folds ASCII, and D1 caps bound parameters per query (~100).
+// Fall back to the in-memory filter path for non-ASCII values or deep `and` chains.
+const MAX_SQL_FILTER_CLAUSES = 40
+const hasNonAscii = (s: string) => {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return true
+  }
+  return false
+}
+
+function userFilterSql(f: Filter, budget = { left: MAX_SQL_FILTER_CLAUSES }): SQL | null {
   const uo = schema.usersOrganizations
   if (f.kind === 'and') {
-    const left = userFilterSql(f.left)
-    const right = userFilterSql(f.right)
+    const left = userFilterSql(f.left, budget)
+    const right = left ? userFilterSql(f.right, budget) : null
     return left && right ? (and(left, right) ?? null) : null
   }
+  if (--budget.left < 0) return null
   if (f.kind !== 'cmp' || f.op !== 'eq') return null
   if (f.path.urn && f.path.urn.toLowerCase() !== USER_SCHEMA.toLowerCase()) return null
   const attr = f.path.attr.toLowerCase()
   const sub = f.path.sub?.toLowerCase()
   if ((attr === 'username' && !sub) || (attr === 'emails' && sub === 'value')) {
-    if (typeof f.value !== 'string') return null
+    if (typeof f.value !== 'string' || hasNonAscii(f.value)) return null
     return sql`lower(coalesce(${schema.users.email}, ${uo.email}, '')) = ${f.value.toLowerCase()}`
   }
   if (attr === 'externalid' && !sub && typeof f.value === 'string') {
@@ -305,18 +316,20 @@ function userFilterSql(f: Filter): SQL | null {
   return null
 }
 
-function groupFilterSql(f: Filter): SQL | null {
+function groupFilterSql(f: Filter, budget = { left: MAX_SQL_FILTER_CLAUSES }): SQL | null {
   const g = schema.groups
   if (f.kind === 'and') {
-    const left = groupFilterSql(f.left)
-    const right = groupFilterSql(f.right)
+    const left = groupFilterSql(f.left, budget)
+    const right = left ? groupFilterSql(f.right, budget) : null
     return left && right ? (and(left, right) ?? null) : null
   }
+  if (--budget.left < 0) return null
   if (f.kind !== 'cmp' || f.op !== 'eq') return null
   if (f.path.urn && f.path.urn.toLowerCase() !== GROUP_SCHEMA.toLowerCase()) return null
   const attr = f.path.attr.toLowerCase()
   if (f.path.sub) return null
   if (attr === 'displayname' && typeof f.value === 'string') {
+    if (hasNonAscii(f.value)) return null
     return sql`lower(${g.name}) = ${f.value.toLowerCase()}`
   }
   if (attr === 'externalid' && typeof f.value === 'string') {

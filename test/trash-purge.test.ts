@@ -165,3 +165,82 @@ it('runs trash purge on the hourly scheduled trigger', async () => {
     await db.select().from(schema.ciphers).where(eq(schema.ciphers.uuid, cipherId)),
   ).toHaveLength(0)
 })
+
+it('preserves attachment row and R2 blob when a trashed cipher is restored between read and delete', async () => {
+  const s = await createSession(`trash-race-${crypto.randomUUID().slice(0, 8)}@example.com`)
+  const db = createDb(env.DB)
+
+  const purgedId = await createCipher(s.access_token, '2.race-purged')
+  const restoredId = await createCipher(s.access_token, '2.race-restored')
+  const purgedAtt = await attachBlob(s.access_token, purgedId)
+  const restoredAtt = await attachBlob(s.access_token, restoredId)
+
+  expect(
+    (await authed('/api/ciphers/delete', s.access_token, 'PUT', { ids: [purgedId, restoredId] }))
+      .status,
+  ).toBe(200)
+
+  const now = Date.now()
+  await db
+    .update(schema.ciphers)
+    .set({ deletedAt: now - 31 * DAY })
+    .where(eq(schema.ciphers.uuid, purgedId))
+  await db
+    .update(schema.ciphers)
+    .set({ deletedAt: now - 31 * DAY })
+    .where(eq(schema.ciphers.uuid, restoredId))
+
+  // Restore one cipher after purge reads candidate attachments and before the DELETE batch runs.
+  // Because purgedId has a cascaded attachment row, D1 meta.changes equals 2 (matching ids.length),
+  // which previously tricked purge into deleting restoredAtt's R2 blob too.
+  let sawAttachmentRead = false
+  let restored = false
+  const racingDb = new Proxy(env.DB, {
+    get(target, prop, receiver) {
+      if (prop === 'prepare') {
+        return (query: string) => {
+          if (query.includes('attachments') && query.includes('cipher_uuid')) {
+            sawAttachmentRead = true
+          }
+          return target.prepare(query)
+        }
+      }
+      if (prop === 'batch') {
+        return async <T = unknown>(stmts: D1PreparedStatement[]) => {
+          if (sawAttachmentRead && !restored) {
+            restored = true
+            await db
+              .update(schema.ciphers)
+              .set({ deletedAt: null })
+              .where(eq(schema.ciphers.uuid, restoredId))
+          }
+          return target.batch<T>(stmts)
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+
+  const result = await purgeExpired({ ...env, DB: racingDb }, now)
+  expect(restored).toBe(true)
+  expect(result.ciphers).toBe(1)
+
+  // Purged cipher, attachment row, and R2 blob are deleted.
+  expect(
+    await db.select().from(schema.ciphers).where(eq(schema.ciphers.uuid, purgedId)),
+  ).toHaveLength(0)
+  expect(
+    await db.select().from(schema.attachments).where(eq(schema.attachments.id, purgedAtt.id)),
+  ).toHaveLength(0)
+  expect(await env.ATTACHMENTS.head(purgedAtt.key)).toBeNull()
+
+  // Restored cipher, attachment row, and R2 blob all survive.
+  expect(
+    await db.select().from(schema.ciphers).where(eq(schema.ciphers.uuid, restoredId)),
+  ).toHaveLength(1)
+  expect(
+    await db.select().from(schema.attachments).where(eq(schema.attachments.id, restoredAtt.id)),
+  ).toHaveLength(1)
+  expect(await env.ATTACHMENTS.head(restoredAtt.key)).not.toBeNull()
+})

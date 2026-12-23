@@ -870,7 +870,14 @@ export async function resyncAll(env: Bindings, budgetMs = RESYNC_BUDGET_MS): Pro
   const activePeers = peers.filter(isActive)
   const activeIds = new Set(activePeers.map((p) => p.uuid))
   const cursors = await loadResyncCursors(db)
-  const before = JSON.stringify(cursors)
+  let saved = JSON.stringify(cursors)
+  const persistIfChanged = async () => {
+    const next = JSON.stringify(cursors)
+    if (next !== saved) {
+      await saveResyncCursors(db, cursors, Date.now())
+      saved = next
+    }
+  }
   for (const id of Object.keys(cursors)) {
     if (!activeIds.has(id)) delete cursors[id]
   }
@@ -906,16 +913,21 @@ export async function resyncAll(env: Bindings, budgetMs = RESYNC_BUDGET_MS): Pro
       }
     }
     const finishedTail = await runSlice(startCursor)
-    if (!finishedTail) continue
+    if (!finishedTail) {
+      await persistIfChanged()
+      continue
+    }
     if (startCursor) {
       const finishedWrap = await runSlice('', startCursor)
-      if (!finishedWrap) continue
+      if (!finishedWrap) {
+        await persistIfChanged()
+        continue
+      }
     }
     delete cursors[peer.uuid]
+    await persistIfChanged()
   }
-  if (JSON.stringify(cursors) !== before) {
-    await saveResyncCursors(db, cursors, Date.now())
-  }
+  await persistIfChanged()
 }
 
 /** Unpairing or a removed peer: purge every replica that came from it and tell the devices. */

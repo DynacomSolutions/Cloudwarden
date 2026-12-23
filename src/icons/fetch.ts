@@ -171,10 +171,15 @@ function isLinkBoundary(code: number): boolean {
   )
 }
 
+/** Lowercases ASCII A-Z only so string length and index positions always match 1:1. */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32))
+}
+
 /** Candidate icon URLs from `<link rel=icon>` tags in `<head>`, best first. */
 export function parseIconLinks(html: string, base: URL): URL[] {
   const capped = html.length > MAX_HTML_BYTES ? html.slice(0, MAX_HTML_BYTES) : html
-  const lower = capped.toLowerCase()
+  const lower = asciiLower(capped)
   const headEnd = lower.search(HEAD_END)
   const limit = headEnd === -1 ? capped.length : headEnd
 

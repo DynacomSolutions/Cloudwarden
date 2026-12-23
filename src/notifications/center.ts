@@ -79,6 +79,9 @@ export async function listNotifications(db: Db, userUuid: string, o: ListOptions
     conditions.push(o.read ? isNotNull(s.readAt) : isNull(s.readAt))
   }
   const start = (o.page - 1) * o.pageSize
+  if (!Number.isSafeInteger(o.page) || o.page < 1 || !Number.isSafeInteger(start) || start < 0) {
+    return { object: 'list', data: [], continuationToken: null }
+  }
   const rows = await db
     .select({ n, readAt: s.readAt, deletedAt: s.deletedAt })
     .from(n)

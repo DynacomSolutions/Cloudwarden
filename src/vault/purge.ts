@@ -148,10 +148,14 @@ async function purgeTrashedCiphers(env: Bindings, now: number): Promise<number> 
     if (rows.length === 0) break
 
     const ids = rows.map((r) => r.uuid)
-    const attRows: { id: string; key: string }[] = []
+    const attRows: { id: string; cipherUuid: string; key: string }[] = []
     for (const part of chunk(ids)) {
       const att = await db
-        .select({ id: schema.attachments.id, key: schema.attachments.r2Key })
+        .select({
+          id: schema.attachments.id,
+          cipherUuid: schema.attachments.cipherUuid,
+          key: schema.attachments.r2Key,
+        })
         .from(schema.attachments)
         .where(inArray(schema.attachments.cipherUuid, part))
       attRows.push(...att)
@@ -171,7 +175,8 @@ async function purgeTrashedCiphers(env: Bindings, now: number): Promise<number> 
             isNotNull(schema.ciphers.deletedAt),
             lte(schema.ciphers.deletedAt, cutoff),
           ),
-        ),
+        )
+        .returning({ uuid: schema.ciphers.uuid }),
     )
     const userBumpStmts = chunk(userUuids).map((part) =>
       db
@@ -191,27 +196,35 @@ async function purgeTrashedCiphers(env: Bindings, now: number): Promise<number> 
         ),
     )
 
-    const results = (await runBatch(db, [...deleteStmts, ...userBumpStmts, ...orgBumpStmts])) as {
-      meta?: { changes?: number }
-    }[]
-    const deleted = results
-      .slice(0, deleteStmts.length)
-      .reduce((n, r) => n + (r?.meta?.changes ?? 0), 0)
+    const results = (await runBatch(db, [
+      ...deleteStmts,
+      ...userBumpStmts,
+      ...orgBumpStmts,
+    ])) as unknown[]
+    const deletedIds = new Set<string>()
+    for (const partResult of results.slice(0, deleteStmts.length)) {
+      if (Array.isArray(partResult)) {
+        for (const row of partResult as { uuid?: string }[]) {
+          if (row?.uuid) deletedIds.add(row.uuid)
+        }
+      }
+    }
+    const deleted = deletedIds.size
 
     if (attRows.length > 0 && deleted > 0) {
-      let keysToDelete = attRows.map((a) => a.key)
-      if (deleted < ids.length) {
-        // A cipher was restored concurrently: keep blobs whose attachment rows survived cascade.
-        const surviving = new Set<string>()
-        for (const part of chunk(attRows.map((a) => a.id))) {
-          const left = await db
-            .select({ id: schema.attachments.id })
-            .from(schema.attachments)
-            .where(inArray(schema.attachments.id, part))
-          for (const row of left) surviving.add(row.id)
-        }
-        keysToDelete = attRows.filter((a) => !surviving.has(a.id)).map((a) => a.key)
+      // Always verify which attachment rows still exist in D1 before deleting R2 blobs.
+      // D1 meta.changes uses total_changes() which counts FK-cascaded rows, so never rely on it.
+      const surviving = new Set<string>()
+      for (const part of chunk(attRows.map((a) => a.id))) {
+        const left = await db
+          .select({ id: schema.attachments.id })
+          .from(schema.attachments)
+          .where(inArray(schema.attachments.id, part))
+        for (const row of left) surviving.add(row.id)
       }
+      const keysToDelete = attRows
+        .filter((a) => deletedIds.has(a.cipherUuid) && !surviving.has(a.id))
+        .map((a) => a.key)
       await deleteBlobsNow(env, keysToDelete)
     }
 

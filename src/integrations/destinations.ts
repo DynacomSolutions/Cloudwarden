@@ -101,8 +101,9 @@ export function guardedFetcher(fetcher: Fetcher, resolve: Resolver): Fetcher {
       timedOut = true
       ctl.abort()
     }, REQUEST_TIMEOUT_MS)
+    const signal = init?.signal ? AbortSignal.any([ctl.signal, init.signal]) : ctl.signal
     try {
-      return await fetcher(input, { ...init, signal: ctl.signal })
+      return await fetcher(input, { ...init, signal })
     } catch (err) {
       if (timedOut) throw new DeliveryError('The destination did not answer within 10 seconds.')
       throw err

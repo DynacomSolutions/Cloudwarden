@@ -250,7 +250,7 @@ Shapes come from `apis/secret_versions_api.rs`, `apis/secrets_manager_porting_ap
 
 ## Doppler inbound sync
 
-Confirmed Organisation Owners with Secrets Manager access can opt in to one-way server-side sync pairs from Doppler into Secrets Manager projects (`src/sm/doppler.ts`, `src/routes/sm-doppler-sync.ts`, migration `0039`). Owners and admins with Secrets Manager access can inspect configurations, trigger syncs, edit non-credential settings, review conflict reports and delete configurations.
+Confirmed Organisation Owners with Secrets Manager access can opt in to one-way server-side sync pairs from Doppler into Secrets Manager projects (`src/sm/doppler.ts`, `src/routes/sm-doppler-sync.ts`, migration `0040`). Owners and admins with Secrets Manager access can inspect configurations, trigger syncs, edit non-credential settings, review conflict reports and delete configurations.
 
 - **Explicit owner opt-in and trust boundary:** enabling server-side Doppler sync (or GitHub Actions sync) stores the 64 byte organisation symmetric key on the server, sealed at rest with AES-256-GCM under `DATA_ENCRYPTION_KEY` (`src/orgs/sealed.ts`). Organisations that do not enable server-side sync never store their organisation key on the server.
 - **Mandatory encryption key:** Doppler sync refuses to seal or unseal credentials unless `DATA_ENCRYPTION_KEY` (at least 32 characters) is configured (`503` on create or update). It never falls back to `JWT_SECRET`.

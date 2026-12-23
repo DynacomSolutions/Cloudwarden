@@ -1183,7 +1183,8 @@ export const instanceSettings = sqliteTable('instance_settings', {
 
 // Federated organisations (TASKS #300); the tables live with the feature.
 export * from '../federation/schema'
-
+// GitHub Actions secret and variable sync (mo-5pc8yw).
+export * from '../github-sync/schema'
 // Privileged access management (docs/privileged-access.md).
 export * from '../pam/schema'
 

@@ -20,6 +20,8 @@ export const ACCEPTED = new Set([
   'GHSA-ph9p-34f9-6g65', // tmp, build tooling
   'GHSA-96hv-2xvq-fx4p', // ws, dev server and signalr client in Node
   'GHSA-37g9-w4hg-h9qr', // ws, dev server and signalr client in Node
+  'GHSA-wp8c-jm64-5g84', // parse5 via jsdom, build/test tooling (major bump required)
+  'GHSA-p4f5-76q4-ffq7', // vite pinned by @angular/build, dev server tooling
 ])
 
 /** High or critical advisories in an `npm audit --json` report that are not accepted. */

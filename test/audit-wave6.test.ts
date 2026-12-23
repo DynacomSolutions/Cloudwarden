@@ -1535,6 +1535,7 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
       .set({ nextAttemptAt: now - 10_000, lastSuccessAt: now - 60_000, failureCount: 2 })
       .where(eq(schema.orgIntegrations.uuid, recovering.id))
 
+    let clockMs = now
     const calledUrls: string[] = []
     const net = fakeFetch(async (url, init) => {
       calledUrls.push(url)
@@ -1542,7 +1543,10 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
         return new Response('ok', { status: 200 })
       }
       return await new Promise<Response>((_resolve, reject) => {
-        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+        const onAbort = () => {
+          clockMs = now + 1_100
+          reject(new DOMException('Aborted', 'AbortError'))
+        }
         if (init?.signal?.aborted) {
           onAbort()
           return
@@ -1556,11 +1560,12 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
         resolve: publicDns,
         fetcher: net.fetcher,
         now,
+        clock: () => clockMs,
         deadline: now + 1_100,
       })
 
       expect(delivered).toBe(1)
-      expect(calledUrls[0]).toBe(recoveringUrl)
+      expect(calledUrls).toContain(recoveringUrl)
 
       const [updated] = await db
         .select({

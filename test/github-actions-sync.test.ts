@@ -3,10 +3,22 @@
 // error handling, audit trail, OpenAPI contract checks, and scheduled/change sweeps.
 import { env } from 'cloudflare:workers'
 import { blake2b as nobleBlake2b } from '@noble/hashes/blake2.js'
+import { eq } from 'drizzle-orm'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { utf8 } from '../src/auth/crypto'
-import { upsertActionsSecret } from '../src/github-sync/client'
-import { executeTargetSync, sweepGithubActionsSync, syncBackoffMs } from '../src/github-sync/engine'
+import { createDb, schema } from '../src/db'
+import {
+  fetchActionsPublicKey,
+  GithubSyncError,
+  MAX_GITHUB_RESPONSE_BYTES,
+  upsertActionsSecret,
+} from '../src/github-sync/client'
+import {
+  executeTargetSync,
+  pruneExpiredGithubActionsSyncRuns,
+  sweepGithubActionsSync,
+  syncBackoffMs,
+} from '../src/github-sync/engine'
 import {
   blake2b,
   boxEasy,
@@ -26,7 +38,7 @@ import {
 import worker, { app } from '../src/index'
 import { DeliveryError, guardedFetcher } from '../src/integrations/destinations'
 import { BASE, form } from './helpers'
-import { type Actor, actor, addMember, createOrg } from './org-helpers'
+import { type Actor, actor, addMember, createOrg, mail } from './org-helpers'
 import { findOperation, responseErrors } from './spec'
 
 const hexToBytes = (hex: string): Uint8Array => {
@@ -77,6 +89,7 @@ async function encryptType2(plaintext: string, key64: Uint8Array): Promise<strin
 }
 
 const NIL_UUID = '00000000-0000-4000-8000-000000000000'
+const TEST_DEK = 'test-data-encryption-key-0123456789abcdef'
 
 interface RecordedCall {
   method: string
@@ -182,6 +195,7 @@ async function callWithMock(
   transport: { fetch(request: Request): Promise<Response> },
   method = 'GET',
   body?: unknown,
+  envOverrides: Record<string, unknown> = {},
 ) {
   const req = new Request(`${BASE}${path}`, {
     method,
@@ -195,7 +209,11 @@ async function callWithMock(
     waitUntil() {},
     passThroughOnException() {},
   } as unknown as ExecutionContext
-  return app.fetch(req, { ...env, GITHUB_SYNC_TRANSPORT: transport }, ctx)
+  return app.fetch(
+    req,
+    { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: transport, ...envOverrides },
+    ctx,
+  )
 }
 
 function assertMatchesOpenApi(method: string, path: string, status: number, body: unknown) {
@@ -458,11 +476,12 @@ describe('GitHub Actions sync API and engine', () => {
   }
 
   beforeAll(async () => {
-    owner = await actor('ghsync-owner@example.com')
-    adminWithSm = await actor('ghsync-admin-sm@example.com')
-    adminNoSm = await actor('ghsync-admin-nosm@example.com')
-    regularMember = await actor('ghsync-member@example.com')
-    outsider = await actor('ghsync-outsider@example.com')
+    const syncEnv = { DATA_ENCRYPTION_KEY: TEST_DEK }
+    owner = await actor('ghsync-owner@example.com', mail, syncEnv)
+    adminWithSm = await actor('ghsync-admin-sm@example.com', mail, syncEnv)
+    adminNoSm = await actor('ghsync-admin-nosm@example.com', mail, syncEnv)
+    regularMember = await actor('ghsync-member@example.com', mail, syncEnv)
+    outsider = await actor('ghsync-outsider@example.com', mail, syncEnv)
 
     orgId = (await createOrg(owner, 'GH Sync Org')).id
     otherOrgId = (await createOrg(outsider, 'Other GH Sync Org')).id
@@ -718,7 +737,7 @@ describe('GitHub Actions sync API and engine', () => {
     )
       .bind(created.id)
       .first<{ sealed_credentials: string }>()
-    expect(dbRow?.sealed_credentials).toMatch(/^v1\./)
+    expect(dbRow?.sealed_credentials).toMatch(/^v1\.d\./)
     expect(dbRow?.sealed_credentials).not.toContain(githubToken)
     expect(dbRow?.sealed_credentials).not.toContain(smAccessToken)
 
@@ -1065,7 +1084,11 @@ describe('GitHub Actions sync API and engine', () => {
       .run()
 
     const mock = makeGithubMock()
-    const envWithMock = { ...env, GITHUB_SYNC_TRANSPORT: mock.transport }
+    const envWithMock = {
+      ...env,
+      DATA_ENCRYPTION_KEY: TEST_DEK,
+      GITHUB_SYNC_TRANSPORT: mock.transport,
+    }
     const count1 = await sweepGithubActionsSync(envWithMock)
     expect(count1).toBe(2) // cronTarget (due) + changeTarget (org revision > null)
     expect(mock.storedSecrets.get('CRON_SECRET')?.value).toBe('ghp_registry_secret_12345')
@@ -1109,5 +1132,706 @@ describe('GitHub Actions sync API and engine', () => {
     await owner.call(`${syncBase()}/${cronTarget.id}`, 'DELETE')
     await owner.call(`${syncBase()}/${disabledTarget.id}`, 'DELETE')
     await owner.call(`${syncBase()}/${changeTarget.id}`, 'DELETE')
+  })
+
+  // =========================================================================
+  // 4. Security hardening tests (M1-M6, L1-L4)
+  // =========================================================================
+
+  it('M1: requires a fresh githubToken whenever scope, owner, repo, or apiBaseUrl changes', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Retarget Guard Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'repo-one',
+      mappings: [{ secretId: secretRegistryTokenId, targetName: 'REG_TOKEN', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_original_token', smAccessToken },
+    })
+
+    // Owner changed without fresh token -> 400
+    const ownerChange = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Retarget Guard Target',
+      scope: 'repository',
+      owner: 'other-org',
+      repo: 'repo-one',
+      mappings: created.mappings,
+      credentials: { githubToken: '' },
+    })
+    expect(ownerChange.status).toBe(400)
+    expect(((await ownerChange.json()) as any).validationErrors).toHaveProperty(
+      'credentials.githubToken',
+    )
+
+    // Repo changed without fresh token -> 400
+    const repoChange = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Retarget Guard Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'repo-two',
+      mappings: created.mappings,
+      credentials: {},
+    })
+    expect(repoChange.status).toBe(400)
+    expect(((await repoChange.json()) as any).validationErrors).toHaveProperty(
+      'credentials.githubToken',
+    )
+
+    // Scope changed without fresh token -> 400
+    const scopeChange = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Retarget Guard Target',
+      scope: 'organization',
+      owner: 'example-org',
+      repo: null,
+      defaultVisibility: 'private',
+      mappings: created.mappings,
+    })
+    expect(scopeChange.status).toBe(400)
+    expect(((await scopeChange.json()) as any).validationErrors).toHaveProperty(
+      'credentials.githubToken',
+    )
+
+    // Supplying a fresh githubToken allows retargeting scope/owner/repo
+    const retargetOk = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Retargeted Org Target',
+      scope: 'organization',
+      owner: 'other-org',
+      repo: null,
+      defaultVisibility: 'private',
+      mappings: created.mappings,
+      credentials: { githubToken: 'ghp_new_org_token' },
+    })
+    expect(retargetOk.status).toBe(200)
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('M2 & M3: enforces config_revision and lease_token across concurrent PUT and lease takeover', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Concurrency Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'concurrency-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'FIRST_SECRET', kind: 'secret' },
+        { secretId: secretRegistryUserId, targetName: 'SECOND_SECRET', kind: 'secret' },
+      ],
+      credentials: { githubToken: 'ghp_concurrent_pat', smAccessToken },
+      scheduleCron: '0 */6 * * *',
+      syncOnChange: true,
+    })
+
+    const db = createDb(env.DB)
+    const [initialRow] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+    expect(initialRow?.configRevision).toBe(1)
+
+    // 1. Stale target copy (wrong configRevision) cannot acquire a lease on scheduled sync
+    const staleCopy = { ...(initialRow as NonNullable<typeof initialRow>), configRevision: 999 }
+    const envWithMock = {
+      ...env,
+      DATA_ENCRYPTION_KEY: TEST_DEK,
+      GITHUB_SYNC_TRANSPORT: makeGithubMock().transport,
+    }
+    const staleRun = await executeTargetSync(envWithMock, staleCopy, 'scheduled', null)
+    expect(staleRun).toBeNull()
+
+    // 2. Concurrent PUT mid-run: bumps config_revision so in-flight sync aborts remaining pushes
+    //    and never overwrites the new PUT configuration or status fields.
+    const baseMock = makeGithubMock()
+    let triggeredConcurrentPut = false
+    const concurrentPutTransport = {
+      async fetch(request: Request): Promise<Response> {
+        const res = await baseMock.transport.fetch(request)
+        if (
+          !triggeredConcurrentPut &&
+          request.method === 'PUT' &&
+          request.url.endsWith('/FIRST_SECRET')
+        ) {
+          triggeredConcurrentPut = true
+          const upd = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+            name: 'Updated During Sync',
+            scope: 'repository',
+            owner: 'example-org',
+            repo: 'concurrency-repo',
+            mappings: [
+              { secretId: secretRegistryTokenId, targetName: 'FIRST_SECRET', kind: 'secret' },
+            ],
+            scheduleCron: '0 */12 * * *',
+            syncOnChange: true,
+          })
+          expect(upd.status).toBe(200)
+        }
+        return res
+      },
+    }
+
+    const syncRes = await callWithMock(
+      owner,
+      `${syncBase()}/${created.id}/sync`,
+      concurrentPutTransport,
+      'POST',
+    )
+    expect(syncRes.status).toBe(200)
+    const run = (await syncRes.json()) as any
+    expect(run.status).toBe('partial')
+    expect(run.secretsSynced).toBe(1)
+    expect(run.failedCount).toBe(1)
+    expect(baseMock.storedSecrets.has('FIRST_SECRET')).toBe(true)
+    // SECOND_SECRET was NOT pushed because lease re-verification saw config_revision changed
+    expect(baseMock.storedSecrets.has('SECOND_SECRET')).toBe(false)
+
+    // Verify PUT's state was NOT clobbered and lease was released cleanly
+    const [afterPut] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+    expect(afterPut?.name).toBe('Updated During Sync')
+    expect(afterPut?.configRevision).toBe(2)
+    expect(afterPut?.failureCount).toBe(0)
+    expect(afterPut?.lastError).toBeNull()
+    expect(afterPut?.leaseUntil).toBe(0)
+    expect(afterPut?.leaseToken).toBeNull()
+
+    // 3. Lease takeover by another runner: if lease_token changes mid-run, old runner aborts and
+    //    NEVER clears or overwrites the new runner's lease_token or lease_until.
+    await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Takeover Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'concurrency-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'TAKEOVER_ONE', kind: 'secret' },
+        { secretId: secretRegistryUserId, targetName: 'TAKEOVER_TWO', kind: 'secret' },
+      ],
+    })
+    const takeoverMock = makeGithubMock()
+    const newOwnerToken = 'other-runner-lease-token'
+    const newOwnerUntil = Date.now() + 300_000
+    let simulatedTakeover = false
+    const takeoverTransport = {
+      async fetch(request: Request): Promise<Response> {
+        const res = await takeoverMock.transport.fetch(request)
+        if (
+          !simulatedTakeover &&
+          request.method === 'PUT' &&
+          request.url.endsWith('/TAKEOVER_ONE')
+        ) {
+          simulatedTakeover = true
+          await env.DB.prepare(
+            'update gh_actions_sync_targets set lease_token = ?, lease_until = ? where uuid = ?',
+          )
+            .bind(newOwnerToken, newOwnerUntil, created.id)
+            .run()
+        }
+        return res
+      },
+    }
+
+    const takeoverRes = await callWithMock(
+      owner,
+      `${syncBase()}/${created.id}/sync`,
+      takeoverTransport,
+      'POST',
+    )
+    expect(takeoverRes.status).toBe(200)
+    const takeoverRun = (await takeoverRes.json()) as any
+    expect(takeoverRun.status).toBe('partial')
+    expect(takeoverMock.storedSecrets.has('TAKEOVER_ONE')).toBe(true)
+    expect(takeoverMock.storedSecrets.has('TAKEOVER_TWO')).toBe(false)
+
+    // New runner's lease MUST remain intact
+    const [afterTakeover] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+    expect(afterTakeover?.leaseToken).toBe(newOwnerToken)
+    expect(afterTakeover?.leaseUntil).toBe(newOwnerUntil)
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('M4: enforces response body size cap, body-read timeout, and per-run push-loop deadline', async () => {
+    const dest = {
+      scope: 'repository' as const,
+      owner: 'example-org',
+      repo: 'bounded-repo',
+      apiBaseUrl: 'https://api.github.com',
+    }
+
+    // 1. Oversized streamed response without Content-Length (> 16 KiB) is rejected
+    const oversizedFetcher = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const chunk = new Uint8Array(4096).fill(0x41)
+            for (let i = 0; i < 6; i++) controller.enqueue(chunk)
+            controller.close()
+          },
+        }),
+        { status: 200 },
+      )
+    await expect(
+      fetchActionsPublicKey(oversizedFetcher, dest, 'ghp_token', {
+        maxResponseBytes: MAX_GITHUB_RESPONSE_BYTES,
+      }),
+    ).rejects.toThrow(/maximum allowed size/i)
+
+    // 2. Stalled response body (headers arrive immediately, body hangs past timeout) aborts
+    const stalledBodyFetcher = async () =>
+      new Response(
+        new ReadableStream({
+          start() {
+            // Never enqueues or closes
+          },
+        }),
+        { status: 200 },
+      )
+    await expect(
+      fetchActionsPublicKey(stalledBodyFetcher, dest, 'ghp_token', { timeoutMs: 40 }),
+    ).rejects.toThrow(GithubSyncError)
+
+    // 3. Per-run deadline inside push loop stops remaining pushes once exceeded
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Deadline Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'deadline-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'DEADLINE_ONE', kind: 'secret' },
+        { secretId: secretRegistryUserId, targetName: 'DEADLINE_TWO', kind: 'secret' },
+      ],
+      credentials: { githubToken: 'ghp_deadline', smAccessToken },
+    })
+
+    const db = createDb(env.DB)
+    const [targetRow] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+
+    const baseMock = makeGithubMock()
+    let nowMs = 1_700_000_000_000
+    const slowTransport = {
+      async fetch(request: Request): Promise<Response> {
+        const res = await baseMock.transport.fetch(request)
+        if (request.method === 'PUT' && request.url.endsWith('/DEADLINE_ONE')) {
+          // Advance clock past the 1000ms run budget after the first push
+          nowMs += 2000
+        }
+        return res
+      },
+    }
+
+    const run = await executeTargetSync(
+      { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: slowTransport },
+      targetRow as NonNullable<typeof targetRow>,
+      'manual',
+      owner.uuid,
+      { clock: () => nowMs, runBudgetMs: 1000 },
+    )
+    expect(run?.status).toBe('partial')
+    expect(run?.secretsSynced).toBe(1)
+    expect(run?.failedCount).toBe(1)
+    expect(baseMock.storedSecrets.has('DEADLINE_ONE')).toBe(true)
+    expect(baseMock.storedSecrets.has('DEADLINE_TWO')).toBe(false)
+    expect(run?.error).toContain('timed out')
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('M5: writes started run row and 2100 events BEFORE first GitHub push and records destination + changedFields', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Audit Order Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'audit-repo',
+      mappings: [{ secretId: secretRegistryTokenId, targetName: 'AUDIT_SECRET', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_audit_token', smAccessToken },
+    })
+
+    // Check config_created audit row has destination and changedFields
+    const createdRuns = await owner.json(`${syncBase()}/${created.id}/runs`)
+    expect(createdRuns.data[0]).toMatchObject({
+      trigger: 'config_created',
+      destination: {
+        host: 'api.github.com',
+        scope: 'repository',
+        owner: 'example-org',
+        repo: 'audit-repo',
+      },
+    })
+    expect(createdRuns.data[0].changedFields).toContain('mappings')
+
+    // Update name + scheduleCron and verify config_updated changedFields lists only changed fields
+    await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Audit Order Target Renamed',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'audit-repo',
+      mappings: created.mappings,
+      scheduleCron: '0 * * * *',
+    })
+    const updatedRuns = await owner.json(`${syncBase()}/${created.id}/runs`)
+    expect(updatedRuns.data[0]).toMatchObject({
+      trigger: 'config_updated',
+      destination: {
+        host: 'api.github.com',
+        scope: 'repository',
+        owner: 'example-org',
+        repo: 'audit-repo',
+      },
+      changedFields: ['name', 'scheduleCron'],
+    })
+
+    // Count existing 2100 events for secretRegistryTokenId before sync
+    const beforeEvents = await env.DB.prepare(
+      'select count(*) as c from events where organization_uuid = ? and event_type = 2100 and secret_uuid = ?',
+    )
+      .bind(orgId, secretRegistryTokenId)
+      .first<{ c: number }>()
+
+    const baseMock = makeGithubMock()
+    let observedStartedBeforeFirstCall = false
+    let observedEventBeforeFirstCall = false
+    let checkedFirst = false
+    const auditCheckTransport = {
+      async fetch(request: Request): Promise<Response> {
+        if (!checkedFirst) {
+          checkedFirst = true
+          const startedRow = await env.DB.prepare(
+            "select status, destination, finished_at from gh_actions_sync_runs where target_uuid = ? and status = 'started'",
+          )
+            .bind(created.id)
+            .first<{ status: string; destination: string; finished_at: number | null }>()
+          observedStartedBeforeFirstCall =
+            startedRow?.status === 'started' &&
+            startedRow.finished_at === null &&
+            JSON.parse(startedRow.destination).host === 'api.github.com' &&
+            JSON.parse(startedRow.destination).owner === 'example-org' &&
+            JSON.parse(startedRow.destination).repo === 'audit-repo'
+
+          const afterEvents = await env.DB.prepare(
+            'select count(*) as c from events where organization_uuid = ? and event_type = 2100 and secret_uuid = ?',
+          )
+            .bind(orgId, secretRegistryTokenId)
+            .first<{ c: number }>()
+          observedEventBeforeFirstCall = (afterEvents?.c ?? 0) > (beforeEvents?.c ?? 0)
+        }
+        return baseMock.transport.fetch(request)
+      },
+    }
+
+    const syncRes = await callWithMock(
+      owner,
+      `${syncBase()}/${created.id}/sync`,
+      auditCheckTransport,
+      'POST',
+    )
+    expect(syncRes.status).toBe(200)
+    const run = (await syncRes.json()) as any
+    assertMatchesOpenApi('POST', `${syncBase()}/${created.id}/sync`, 200, run)
+    expect(observedStartedBeforeFirstCall).toBe(true)
+    expect(observedEventBeforeFirstCall).toBe(true)
+    expect(run.destination).toEqual({
+      host: 'api.github.com',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'audit-repo',
+    })
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('M6: isolates malformed secrets so unrelated secretId and sourceKey mappings still succeed', async () => {
+    // Insert a readable secret with a corrupted value and another with a corrupted key directly in D1
+    const badValueSecretId = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'CORRUPTED_VALUE_KEY',
+      'valid-initially',
+      [projectAlphaId],
+    )
+    const badKeySecretId = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'CORRUPTED_KEY_SECRET',
+      'never-decrypted',
+      [projectAlphaId],
+    )
+    await env.DB.prepare('update sm_secrets set value = ? where uuid = ?')
+      .bind('2.not-valid-base64|corrupted|mac', badValueSecretId)
+      .run()
+    await env.DB.prepare('update sm_secrets set key = ?, value = ? where uuid = ?')
+      .bind('2.not-valid-base64|corrupted|mac', '2.also-corrupted|bad|mac', badKeySecretId)
+      .run()
+
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Malformed Isolation Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'isolation-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'GOOD_BY_ID', kind: 'secret' },
+        { sourceKey: 'REGISTRY_PUSH_USER', targetName: 'GOOD_BY_KEY', kind: 'variable' },
+        { secretId: badValueSecretId, targetName: 'BROKEN_SECRET', kind: 'secret' },
+      ],
+      credentials: { githubToken: 'ghp_iso_token', smAccessToken },
+    })
+
+    const mock = makeGithubMock()
+    const syncRes = await callWithMock(
+      owner,
+      `${syncBase()}/${created.id}/sync`,
+      mock.transport,
+      'POST',
+    )
+    expect(syncRes.status).toBe(200)
+    const run = (await syncRes.json()) as any
+    expect(run).toMatchObject({
+      status: 'partial',
+      secretsSynced: 1,
+      variablesSynced: 1,
+      failedCount: 1,
+    })
+    expect(mock.storedSecrets.get('GOOD_BY_ID')?.value).toBe('ghp_registry_secret_12345')
+    expect(mock.storedVariables.get('GOOD_BY_KEY')?.value).toBe('ci-robot-v2')
+
+    const byName = Object.fromEntries(run.items.map((i: any) => [i.targetName, i]))
+    expect(byName.BROKEN_SECRET).toMatchObject({
+      action: 'failed',
+      error: 'Secrets Manager secret could not be decrypted.',
+    })
+
+    // Clean up malformed secrets so they do not affect other tests
+    await env.DB.prepare('delete from sm_secrets where uuid in (?, ?)')
+      .bind(badValueSecretId, badKeySecretId)
+      .run()
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('L1: resets lastSyncedRevision on config/mapping PUT so syncOnChange applies changes immediately', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'L1 SyncOnChange Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'l1-repo',
+      mappings: [{ secretId: secretRegistryTokenId, targetName: 'L1_FIRST', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_l1_token', smAccessToken },
+      syncOnChange: true,
+    })
+
+    const mock = makeGithubMock()
+    const envWithMock = {
+      ...env,
+      DATA_ENCRYPTION_KEY: TEST_DEK,
+      GITHUB_SYNC_TRANSPORT: mock.transport,
+    }
+    expect(await sweepGithubActionsSync(envWithMock)).toBe(1)
+    expect(mock.storedSecrets.has('L1_FIRST')).toBe(true)
+    // Already synced at current org revision -> second sweep does nothing
+    expect(await sweepGithubActionsSync(envWithMock)).toBe(0)
+
+    // Update mappings via PUT without changing any SM secret
+    const upd = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'L1 SyncOnChange Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'l1-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'L1_FIRST', kind: 'secret' },
+        { secretId: secretRegistryUserId, targetName: 'L1_ADDED_VAR', kind: 'variable' },
+      ],
+      syncOnChange: true,
+    })
+    expect(upd.status).toBe(200)
+
+    // Next sweep immediately applies the new mapping because lastSyncedRevision was reset
+    expect(await sweepGithubActionsSync(envWithMock)).toBe(1)
+    expect(mock.storedVariables.get('L1_ADDED_VAR')?.value).toBe('ci-robot-v2')
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('L2: requires DATA_ENCRYPTION_KEY and refuses silent JWT_SECRET fallback', async () => {
+    const mock = makeGithubMock()
+    // Missing DATA_ENCRYPTION_KEY on POST returns 503
+    const createNoDek = await callWithMock(
+      owner,
+      syncBase(),
+      mock.transport,
+      'POST',
+      {
+        name: 'No DEK Target',
+        scope: 'repository',
+        owner: 'example-org',
+        repo: 'no-dek-repo',
+        mappings: [{ secretId: secretRegistryTokenId, targetName: 'NO_DEK', kind: 'secret' }],
+        credentials: { githubToken: 'ghp_token', smAccessToken },
+      },
+      { DATA_ENCRYPTION_KEY: undefined },
+    )
+    expect(createNoDek.status).toBe(503)
+
+    // Too-short DATA_ENCRYPTION_KEY also returns 503
+    const createShortDek = await callWithMock(
+      owner,
+      syncBase(),
+      mock.transport,
+      'POST',
+      {
+        name: 'Short DEK Target',
+        scope: 'repository',
+        owner: 'example-org',
+        repo: 'short-dek-repo',
+        mappings: [{ secretId: secretRegistryTokenId, targetName: 'SHORT_DEK', kind: 'secret' }],
+        credentials: { githubToken: 'ghp_token', smAccessToken },
+      },
+      { DATA_ENCRYPTION_KEY: 'too-short' },
+    )
+    expect(createShortDek.status).toBe(503)
+  })
+
+  it('L3: allows PUT with replacement credentials to repair unreadable sealed credentials', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Repairable Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'repair-repo',
+      mappings: [
+        { secretId: secretRegistryTokenId, targetName: 'REPAIRED_SECRET', kind: 'secret' },
+      ],
+      credentials: { githubToken: 'ghp_old_token', smAccessToken },
+    })
+
+    // Corrupt stored sealed_credentials (simulating DEK rotation or ciphertext corruption)
+    await env.DB.prepare('update gh_actions_sync_targets set sealed_credentials = ? where uuid = ?')
+      .bind('v1.d.corrupted-iv.corrupted-ct', created.id)
+      .run()
+
+    // PUT without replacement credentials returns 400 (not 500) asking for replacement credentials
+    const failRepair = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Repairable Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'repair-repo',
+      mappings: created.mappings,
+      credentials: {},
+    })
+    expect(failRepair.status).toBe(400)
+    const failBody = (await failRepair.json()) as any
+    expect(failBody.validationErrors).toHaveProperty('credentials.githubToken')
+    expect(failBody.validationErrors).toHaveProperty('credentials.smAccessToken')
+
+    // PUT WITH replacement credentials succeeds without unsealing the unreadable blob
+    const okRepair = await owner.call(`${syncBase()}/${created.id}`, 'PUT', {
+      name: 'Repaired Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'repair-repo',
+      mappings: created.mappings,
+      credentials: { githubToken: 'ghp_repaired_token', smAccessToken },
+    })
+    expect(okRepair.status).toBe(200)
+
+    const mock = makeGithubMock()
+    const syncRes = await callWithMock(
+      owner,
+      `${syncBase()}/${created.id}/sync`,
+      mock.transport,
+      'POST',
+    )
+    expect(syncRes.status).toBe(200)
+    expect(((await syncRes.json()) as any).status).toBe('succeeded')
+    expect(mock.storedSecrets.get('REPAIRED_SECRET')?.value).toBe('ghp_registry_secret_12345')
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+  })
+
+  it('L4: prunes excess per-target run history and expired historical runs', async () => {
+    const created = await owner.json(syncBase(), 'POST', {
+      name: 'Retention Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'retention-repo',
+      mappings: [{ secretId: secretRegistryTokenId, targetName: 'RET_SECRET', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_ret_token', smAccessToken },
+    })
+
+    const db = createDb(env.DB)
+    const [targetRow] = await db
+      .select()
+      .from(schema.ghActionsSyncTargets)
+      .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+
+    const baseTime = Date.now()
+    // Insert 4 older synthetic runs for this target
+    for (let i = 1; i <= 4; i++) {
+      await db.insert(schema.ghActionsSyncRuns).values({
+        uuid: crypto.randomUUID(),
+        organizationUuid: orgId,
+        targetUuid: created.id,
+        trigger: 'scheduled',
+        actorUuid: null,
+        status: 'succeeded',
+        secretsSynced: 1,
+        variablesSynced: 0,
+        failedCount: 0,
+        items: null,
+        destination: null,
+        changedFields: null,
+        error: null,
+        startedAt: baseTime - i * 10_000,
+        finishedAt: baseTime - i * 10_000 + 50,
+      })
+    }
+
+    const mock = makeGithubMock()
+    await executeTargetSync(
+      { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: mock.transport },
+      targetRow as NonNullable<typeof targetRow>,
+      'manual',
+      owner.uuid,
+      { maxRunsPerTarget: 3, now: baseTime + 1000 },
+    )
+
+    const remainingForTarget = await env.DB.prepare(
+      'select count(*) as c from gh_actions_sync_runs where target_uuid = ?',
+    )
+      .bind(created.id)
+      .first<{ c: number }>()
+    expect(remainingForTarget?.c).toBe(3)
+
+    // Insert an expired row (> 90 days old) and verify pruneExpiredGithubActionsSyncRuns removes it
+    const expiredId = crypto.randomUUID()
+    await db.insert(schema.ghActionsSyncRuns).values({
+      uuid: expiredId,
+      organizationUuid: orgId,
+      targetUuid: created.id,
+      trigger: 'config_deleted',
+      actorUuid: owner.uuid,
+      status: 'succeeded',
+      secretsSynced: 0,
+      variablesSynced: 0,
+      failedCount: 0,
+      items: null,
+      destination: null,
+      changedFields: null,
+      error: null,
+      startedAt: baseTime - 100 * 24 * 3600_000,
+      finishedAt: baseTime - 100 * 24 * 3600_000,
+    })
+
+    const deleted = await pruneExpiredGithubActionsSyncRuns(env, baseTime)
+    expect(deleted).toBeGreaterThanOrEqual(1)
+    const stillThere = await env.DB.prepare('select uuid from gh_actions_sync_runs where uuid = ?')
+      .bind(expiredId)
+      .first()
+    expect(stillThere).toBeNull()
+
+    await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
   })
 })

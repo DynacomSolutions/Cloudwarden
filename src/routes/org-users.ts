@@ -860,12 +860,28 @@ const removeOp: Op = async (c, db, actor, target) => {
 
 async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, number>) {
   const db = createDb(c.env.DB)
-  const actor = await requirePermission(db, c.var.user.uuid, org(c), 'manageUsers')
+  const orgUuid = org(c)
+  const actor = await requirePermission(db, c.var.user.uuid, orgUuid, 'manageUsers')
+  const targets = new Map<string, Member>()
+  for (const part of chunk([...new Set(ids)])) {
+    const rows = await db
+      .select()
+      .from(schema.usersOrganizations)
+      .where(
+        and(
+          eq(schema.usersOrganizations.organizationUuid, orgUuid),
+          inArray(schema.usersOrganizations.uuid, part),
+        ),
+      )
+    for (const r of rows) targets.set(r.uuid, r)
+  }
   const out: { id: string; error: string | null }[] = []
   const statements: unknown[] = []
   for (const id of ids) {
     try {
-      statements.push(...(await op(c, db, actor, await getTarget(db, org(c), id))))
+      const target = targets.get(id)
+      if (!target) throw new ApiError(404, 'User not found.')
+      statements.push(...(await op(c, db, actor, target)))
       out.push({ id, error: null })
     } catch (e) {
       if (!(e instanceof ApiError)) throw e
@@ -873,7 +889,7 @@ async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, numb
       out.push({ id, error: e.message })
     }
   }
-  statements.push(bumpOrgRevision(db, org(c), Date.now()))
+  statements.push(bumpOrgRevision(db, orgUuid, Date.now()))
   await batch(db, statements)
   return out
 }

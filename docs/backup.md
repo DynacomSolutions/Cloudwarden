@@ -59,13 +59,13 @@ backup allows offline guessing of master passwords, so treat it like the databas
 4. Apply the parts in order (pass each file with `@` so large parts do not hit command-line argument limits):
 
    ```sh
-   for f in ./restore-sql/part-*.sql; do pnpm exec cf d1 query <database-id> --sql @"$f"; done
+   for f in ./restore-sql/part-*.sql; do pnpm exec cf d1 query <database-id> --sql @"$f" || break; done
    ```
 
    Without `--out-dir` the script prints one SQL stream to stdout. Tables are ordered by foreign key dependency and every part starts with `PRAGMA defer_foreign_keys = on;`.
 5. The restore script ends with `DELETE FROM "auth_requests"` (so no pending or approved device login request
    survives, even from an older backup that still contained them) and resets `org_integrations.cursor` to the
-   restored `events` rowids so event integrations keep delivering new events after the restore.
+   newest restored event rowid per organisation so event integrations keep delivering new events after the restore.
 6. Point the Worker at the restored database and test a login.
 
 The script refuses a backup whose files do not match the manifest, and rejects table or column names that are not

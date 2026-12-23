@@ -39,6 +39,8 @@ const MAX_RUNS_PER_CONFIG = 50
 const MAX_CONFIGS_PER_SWEEP = 50
 const SWEEP_CONCURRENCY = 4
 const SWEEP_BUDGET_MS = 25_000
+/** Minimum remaining cron budget required to start a new outbound Doppler sync request. */
+export const MIN_SYNC_BUDGET_MS = 2_000
 const BATCH_STATEMENT_LIMIT = 100
 const BACKOFF_BASE_MS = 60_000
 const BACKOFF_MAX_MS = 6 * 3_600_000
@@ -2058,7 +2060,7 @@ export async function sweepDopplerSyncs(
   const clock = options.clock ?? Date.now
   const sweepNow = options.now ?? clock()
   const deadline = options.deadline ?? clock() + SWEEP_BUDGET_MS
-  if (clock() >= deadline) return 0
+  if (deadline - clock() < MIN_SYNC_BUDGET_MS) return 0
   const db = createDb(env.DB)
   const due = await db
     .select()
@@ -2078,7 +2080,7 @@ export async function sweepDopplerSyncs(
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
       const remainingMs = deadline - clock()
-      if (remainingMs <= 0) return
+      if (remainingMs < MIN_SYNC_BUDGET_MS) return
       try {
         await syncDopplerConfig(env, row, {
           trigger: 'scheduled',

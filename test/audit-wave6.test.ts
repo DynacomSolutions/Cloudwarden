@@ -17,13 +17,25 @@ import {
 import { createDb, schema } from '../src/db'
 import {
   LEASE_MS as GH_LEASE_MS,
+  MIN_SYNC_BUDGET_MS as GH_MIN_SYNC_BUDGET_MS,
   sealTargetCredentials,
   sweepGithubActionsSync,
 } from '../src/github-sync/engine'
-import { DELIVERY_CRON, deliverIntegrations } from '../src/integrations/deliver'
+import { backoffMs, DELIVERY_CRON, deliverIntegrations } from '../src/integrations/deliver'
 import { LeaseStatus, RequestStatus } from '../src/pam/constants'
-import { scheduled } from '../src/scheduled'
-import { sealDopplerSecrets, sweepDopplerSyncs } from '../src/sm/doppler'
+import {
+  DOPPLER_SYNC_RESERVE_MS,
+  GITHUB_SYNC_RESERVE_MS,
+  INTEGRATIONS_MAX_BUDGET_MS,
+  MINUTE_CRON_BUDGET_MS,
+  runMinuteCron,
+  scheduled,
+} from '../src/scheduled'
+import {
+  MIN_SYNC_BUDGET_MS as DOPPLER_MIN_SYNC_BUDGET_MS,
+  sealDopplerSecrets,
+  sweepDopplerSyncs,
+} from '../src/sm/doppler'
 import { type Actor, actor, createOrg } from './org-helpers'
 
 const PUBLIC_IP = [9, 9, 9, 9].join('.')
@@ -209,6 +221,113 @@ describe('F-13: SQL event_type filtering and time-budgeted delivery', () => {
       .map((s) => JSON.parse(String(s.init.body)).id)
     expect(allIds).toEqual(expectedIds)
     await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+  })
+
+  it('resets failure count to 1 when a rate-limited receiver already delivered events in the run', async () => {
+    const hook = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Rate Limit Hook',
+      config: { url: 'https://f13-ratelimit.example.com/hook' },
+    })
+    const db = createDb(env.DB)
+    const now = Date.now()
+    // Simulate prior consecutive failures so escalating would reach failureCount = 5 (8 min backoff).
+    await db
+      .update(schema.orgIntegrations)
+      .set({ failureCount: 4, nextAttemptAt: 0 })
+      .where(eq(schema.orgIntegrations.uuid, hook.id))
+
+    for (let i = 0; i < 4; i++) {
+      await db.insert(schema.events).values({
+        uuid: crypto.randomUUID(),
+        eventType: 1400,
+        organizationUuid: orgId,
+        eventDate: now + i,
+      })
+    }
+
+    let calls = 0
+    const net = fakeFetch(() => {
+      calls++
+      if (calls <= 2) return new Response('ok', { status: 200 })
+      return new Response('rate limited', { status: 429 })
+    })
+
+    try {
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now,
+      })
+      expect(delivered).toBe(2)
+
+      const [updated] = await db
+        .select({
+          failureCount: schema.orgIntegrations.failureCount,
+          nextAttemptAt: schema.orgIntegrations.nextAttemptAt,
+          lastSuccessAt: schema.orgIntegrations.lastSuccessAt,
+        })
+        .from(schema.orgIntegrations)
+        .where(eq(schema.orgIntegrations.uuid, hook.id))
+      expect(updated?.failureCount).toBe(1)
+      expect(updated?.nextAttemptAt).toBe(now + backoffMs(1))
+      expect(updated?.lastSuccessAt).toBe(now)
+    } finally {
+      await owner.call(`${integrationsUrl()}/${hook.id}`, 'DELETE')
+    }
+  })
+
+  it('delivers fairly across multiple busy webhooks via round-robin pages', async () => {
+    const hookCount = 8
+    const hooks: { id: string; url: string }[] = []
+    for (let i = 0; i < hookCount; i++) {
+      const url = `https://f13-fair-${i}.example.com/hook`
+      const hook = await owner.json(integrationsUrl(), 'POST', {
+        type: 'webhook',
+        name: `Wave6 Fair Hook ${i}`,
+        config: { url },
+      })
+      hooks.push({ id: hook.id, url })
+    }
+
+    const baseTime = Date.now()
+    const db = createDb(env.DB)
+    for (let i = 0; i < 15; i++) {
+      await db.insert(schema.events).values({
+        uuid: crypto.randomUUID(),
+        eventType: 1400,
+        organizationUuid: orgId,
+        eventDate: baseTime + i,
+      })
+    }
+
+    let currentMs = baseTime
+    // Enough budget for one full 10-event round across all 8 webhooks (80 * 10 ms = 800 ms),
+    // but not enough to drain all 8 * 15 = 120 events.
+    const deadline = baseTime + 850
+    const net = fakeFetch(() => {
+      currentMs += 10
+      return new Response('ok', { status: 200 })
+    })
+
+    try {
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now: baseTime,
+        clock: () => currentMs,
+        deadline,
+      })
+      expect(delivered).toBeGreaterThanOrEqual(hookCount * 10)
+      for (const h of hooks) {
+        const count = net.sent.filter((s) => s.url === h.url).length
+        expect(count).toBeGreaterThanOrEqual(10)
+      }
+    } finally {
+      for (const h of hooks) {
+        await owner.call(`${integrationsUrl()}/${h.id}`, 'DELETE')
+      }
+    }
   })
 })
 
@@ -516,7 +635,30 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
     }
   })
 
-  it('runs PAM sweeps first on the minute cron trigger', async () => {
+  it('runs PAM sweeps first on the minute cron trigger in strict phase order', async () => {
+    const order: string[] = []
+    await runMinuteCron(env, {
+      sweepAccess: async () => {
+        order.push('pam:access')
+      },
+      sweepRotation: async () => {
+        order.push('pam:rotation')
+      },
+      deliverIntegrations: async () => {
+        order.push('integrations')
+        return 0
+      },
+      sweepGithubActionsSync: async () => {
+        order.push('github')
+        return 0
+      },
+      sweepDopplerSyncs: async () => {
+        order.push('doppler')
+        return 0
+      },
+    })
+    expect(order).toEqual(['pam:access', 'pam:rotation', 'integrations', 'github', 'doppler'])
+
     const db = createDb(env.DB)
     const now = Date.now()
     const cipherId = crypto.randomUUID()
@@ -581,6 +723,202 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
       await db.delete(schema.pamLeases).where(eq(schema.pamLeases.uuid, leaseId))
       await db.delete(schema.pamAccessRequests).where(eq(schema.pamAccessRequests.uuid, requestId))
       await db.delete(schema.ciphers).where(eq(schema.ciphers.uuid, cipherId))
+    }
+  })
+
+  it('caps integrations and GitHub sync deadlines so slow webhooks never starve downstream syncs', async () => {
+    const startMs = 1_700_000_000_000
+    let currentMs = startMs
+    const observed: {
+      phase: string
+      startedAt: number
+      deadline: number
+      remainingMs: number
+    }[] = []
+
+    await runMinuteCron(env, {
+      clock: () => currentMs,
+      sweepAccess: async () => {},
+      sweepRotation: async () => {},
+      deliverIntegrations: async (_env, opts) => {
+        const deadline = opts?.deadline ?? 0
+        observed.push({
+          phase: 'integrations',
+          startedAt: currentMs,
+          deadline,
+          remainingMs: deadline - currentMs,
+        })
+        // Consume the entire integrations budget.
+        currentMs = deadline
+        return 0
+      },
+      sweepGithubActionsSync: async (_env, opts) => {
+        const deadline = opts?.deadline ?? 0
+        observed.push({
+          phase: 'github',
+          startedAt: currentMs,
+          deadline,
+          remainingMs: deadline - currentMs,
+        })
+        // Consume the entire GitHub sync budget.
+        currentMs = deadline
+        return 0
+      },
+      sweepDopplerSyncs: async (_env, opts) => {
+        const deadline = opts?.deadline ?? 0
+        observed.push({
+          phase: 'doppler',
+          startedAt: currentMs,
+          deadline,
+          remainingMs: deadline - currentMs,
+        })
+        return 0
+      },
+    })
+
+    expect(observed.map((o) => o.phase)).toEqual(['integrations', 'github', 'doppler'])
+    const [intPhase, ghPhase, dopplerPhase] = observed
+    expect(intPhase?.remainingMs).toBeLessThanOrEqual(INTEGRATIONS_MAX_BUDGET_MS)
+    expect(ghPhase?.remainingMs).toBeGreaterThanOrEqual(GITHUB_SYNC_RESERVE_MS)
+    expect(dopplerPhase?.remainingMs).toBeGreaterThanOrEqual(DOPPLER_SYNC_RESERVE_MS)
+    expect(dopplerPhase?.deadline).toBe(startMs + MINUTE_CRON_BUDGET_MS)
+  })
+
+  it('skips starting GitHub and Doppler syncs when remaining budget is below minimum threshold', async () => {
+    const envWithDek = { ...env, DATA_ENCRYPTION_KEY: TEST_DEK }
+    const db = createDb(env.DB)
+    const now = Date.now()
+
+    const targetId = crypto.randomUUID()
+    const ghSealed = await sealTargetCredentials(envWithDek, targetId, {
+      githubToken: 'ghp_testtoken1234567890',
+      smAccessToken: '0.00000000-0000-4000-8000-000000000003.secret:key',
+    })
+    const ghDueAt = now - 5_000
+    await db.insert(schema.ghActionsSyncTargets).values({
+      uuid: targetId,
+      organizationUuid: orgId,
+      name: 'Low Budget GH Target',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'low-budget-repo',
+      apiBaseUrl: 'https://api.github.com',
+      sealedCredentials: ghSealed,
+      mappings: JSON.stringify([{ kind: 'variable', smSecretName: 'S', targetName: 'T' }]),
+      enabled: true,
+      scheduleCron: '*/5 * * * *',
+      syncOnChange: false,
+      nextRunAt: ghDueAt,
+      leaseUntil: 0,
+      leaseToken: null,
+      failureCount: 0,
+      configRevision: 1,
+      createdAt: now - 60_000,
+      updatedAt: now - 60_000,
+    })
+
+    const projectId = crypto.randomUUID()
+    const configId = crypto.randomUUID()
+    const orgKeyB64 = btoa(String.fromCharCode(...new Uint8Array(64).fill(7)))
+    const dopplerSealed = await sealDopplerSecrets(envWithDek, configId, {
+      serviceToken: 'dp.st.prd.testtoken1234567890',
+      organizationKey: orgKeyB64,
+    })
+    const dopplerDueAt = now - 5_000
+    await db.insert(schema.smProjects).values({
+      uuid: projectId,
+      organizationUuid: orgId,
+      name: '2.abc|def|ghi',
+      createdAt: now,
+      updatedAt: now,
+    })
+    await db.insert(schema.smDopplerSyncConfigs).values({
+      uuid: configId,
+      organizationUuid: orgId,
+      projectUuid: projectId,
+      name: 'Low Budget Doppler',
+      dopplerProject: 'proj',
+      dopplerConfig: 'prd',
+      sealedSecrets: dopplerSealed,
+      enabled: true,
+      scheduleCron: '*/5 * * * *',
+      nextSyncAt: dopplerDueAt,
+      leaseUntil: 0,
+      leaseOwner: null,
+      failureCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    try {
+      const net = fakeFetch()
+      const ghProcessed = await sweepGithubActionsSync(envWithDek, {
+        fetcher: net.fetcher,
+        resolve: publicDns,
+        now,
+        clock: () => now,
+        deadline: now + GH_MIN_SYNC_BUDGET_MS - 1,
+      })
+      const dopplerProcessed = await sweepDopplerSyncs(envWithDek, {
+        fetcher: net.fetcher,
+        now,
+        clock: () => now,
+        deadline: now + DOPPLER_MIN_SYNC_BUDGET_MS - 1,
+      })
+
+      expect(ghProcessed).toBe(0)
+      expect(dopplerProcessed).toBe(0)
+      expect(net.sent).toHaveLength(0)
+
+      const [ghTarget] = await db
+        .select({
+          failureCount: schema.ghActionsSyncTargets.failureCount,
+          nextRunAt: schema.ghActionsSyncTargets.nextRunAt,
+          lastStatus: schema.ghActionsSyncTargets.lastStatus,
+        })
+        .from(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, targetId))
+      expect(ghTarget?.failureCount).toBe(0)
+      expect(ghTarget?.nextRunAt).toBe(ghDueAt)
+      expect(ghTarget?.lastStatus).toBeNull()
+
+      const ghRuns = await db
+        .select({ uuid: schema.ghActionsSyncRuns.uuid })
+        .from(schema.ghActionsSyncRuns)
+        .where(eq(schema.ghActionsSyncRuns.targetUuid, targetId))
+      expect(ghRuns).toHaveLength(0)
+
+      const [dopplerCfg] = await db
+        .select({
+          failureCount: schema.smDopplerSyncConfigs.failureCount,
+          nextSyncAt: schema.smDopplerSyncConfigs.nextSyncAt,
+          lastSyncStatus: schema.smDopplerSyncConfigs.lastSyncStatus,
+        })
+        .from(schema.smDopplerSyncConfigs)
+        .where(eq(schema.smDopplerSyncConfigs.uuid, configId))
+      expect(dopplerCfg?.failureCount).toBe(0)
+      expect(dopplerCfg?.nextSyncAt).toBe(dopplerDueAt)
+      expect(dopplerCfg?.lastSyncStatus).toBe('never')
+
+      const dopplerRuns = await db
+        .select({ uuid: schema.smDopplerSyncRuns.uuid })
+        .from(schema.smDopplerSyncRuns)
+        .where(eq(schema.smDopplerSyncRuns.syncConfigUuid, configId))
+      expect(dopplerRuns).toHaveLength(0)
+    } finally {
+      await db
+        .delete(schema.ghActionsSyncRuns)
+        .where(eq(schema.ghActionsSyncRuns.targetUuid, targetId))
+      await db
+        .delete(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, targetId))
+      await db
+        .delete(schema.smDopplerSyncRuns)
+        .where(eq(schema.smDopplerSyncRuns.syncConfigUuid, configId))
+      await db
+        .delete(schema.smDopplerSyncConfigs)
+        .where(eq(schema.smDopplerSyncConfigs.uuid, configId))
+      await db.delete(schema.smProjects).where(eq(schema.smProjects.uuid, projectId))
     }
   })
 

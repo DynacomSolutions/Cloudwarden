@@ -59,6 +59,8 @@ const BACKOFF_MAX_MS = 6 * 3600_000
 const MAX_TARGETS_PER_RUN = 25
 const CONCURRENCY = 4
 const RUN_BUDGET_MS = 25_000
+/** Minimum remaining cron budget required to start a new outbound GitHub Actions sync. */
+export const MIN_SYNC_BUDGET_MS = 2_000
 const EVENT_SM_SECRET_RETRIEVED = 2100
 export const MAX_RUNS_PER_TARGET = 200
 export const RUN_RETENTION_MS = 90 * 24 * 3600_000
@@ -718,7 +720,7 @@ export async function sweepGithubActionsSync(
   const db = createDb(env.DB_PRIMARY ?? env.DB)
 
   await closeStaleStartedRuns(db, now)
-  if (clock() >= deadline) return 0
+  if (deadline - clock() < MIN_SYNC_BUDGET_MS) return 0
 
   const candidates = await db
     .select({
@@ -769,7 +771,7 @@ export async function sweepGithubActionsSync(
   const worker = async () => {
     for (let next = queue.shift(); next; next = queue.shift()) {
       const remainingMs = deadline - clock()
-      if (remainingMs <= 0) return
+      if (remainingMs < MIN_SYNC_BUDGET_MS) return
       try {
         const res = await executeTargetSync(env, next.target, next.trigger, null, {
           fetcher: options.fetcher,

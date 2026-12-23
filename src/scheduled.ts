@@ -12,6 +12,81 @@ import { purgeExpired } from './vault/purge'
 
 /** Shared wall-clock budget for all outbound network jobs on the minute cron trigger. */
 export const MINUTE_CRON_BUDGET_MS = 25_000
+/** Maximum wall-clock budget allocated to event integrations within one minute-cron run. */
+export const INTEGRATIONS_MAX_BUDGET_MS = 10_000
+/** Minimum wall-clock budget reserved for GitHub Actions sync when earlier phases are busy. */
+export const GITHUB_SYNC_RESERVE_MS = 6_000
+/** Minimum wall-clock budget reserved for Doppler sync when earlier phases are busy. */
+export const DOPPLER_SYNC_RESERVE_MS = 6_000
+
+export interface MinuteCronDeps {
+  clock?: () => number
+  sweepAccess?: typeof sweepAccess
+  sweepRotation?: typeof sweepRotation
+  deliverIntegrations?: typeof deliverIntegrations
+  sweepGithubActionsSync?: typeof sweepGithubActionsSync
+  sweepDopplerSyncs?: typeof sweepDopplerSyncs
+}
+
+/**
+ * Runs the minute-cron phases in priority order: PAM sweeps first, then event integrations,
+ * GitHub Actions sync and Doppler sync under bounded phase deadlines so no slow upstream phase
+ * can starve downstream sync sweeps.
+ */
+export async function runMinuteCron(env: Bindings, deps: MinuteCronDeps = {}): Promise<void> {
+  const clock = deps.clock ?? Date.now
+  const cronDeadline = clock() + MINUTE_CRON_BUDGET_MS
+  const clockOpt = deps.clock ? { clock: deps.clock } : {}
+  const runSweepAccess = deps.sweepAccess ?? sweepAccess
+  const runSweepRotation = deps.sweepRotation ?? sweepRotation
+  const runDeliverIntegrations = deps.deliverIntegrations ?? deliverIntegrations
+  const runSweepGithubActionsSync = deps.sweepGithubActionsSync ?? sweepGithubActionsSync
+  const runSweepDopplerSyncs = deps.sweepDopplerSyncs ?? sweepDopplerSyncs
+
+  // Privileged access runs first so slow outbound webhooks never delay lease expiry or rotations.
+  try {
+    await runSweepAccess(env)
+  } catch (err) {
+    log('error', 'pam_access_sweep.failed', { errorKind: errorKind(err) }, env)
+  }
+  try {
+    await runSweepRotation(env)
+  } catch (err) {
+    log('error', 'pam_rotation_sweep.failed', { errorKind: errorKind(err) }, env)
+  }
+
+  // Cap integrations and reserve budget for GitHub Actions sync and Doppler sync.
+  const integrationsDeadline = Math.min(
+    cronDeadline - GITHUB_SYNC_RESERVE_MS - DOPPLER_SYNC_RESERVE_MS,
+    clock() + INTEGRATIONS_MAX_BUDGET_MS,
+  )
+  if (clock() < integrationsDeadline) {
+    try {
+      await runDeliverIntegrations(env, { ...clockOpt, deadline: integrationsDeadline })
+    } catch (err) {
+      log('error', 'integrations.failed', { errorKind: errorKind(err) }, env)
+    }
+  }
+
+  // Outbound GitHub Actions secret and variable sync (mo-5pc8yw), reserving budget for Doppler.
+  const githubDeadline = cronDeadline - DOPPLER_SYNC_RESERVE_MS
+  if (clock() < githubDeadline) {
+    try {
+      await runSweepGithubActionsSync(env, { ...clockOpt, deadline: githubDeadline })
+    } catch (err) {
+      log('error', 'gh_actions_sync.failed', { errorKind: errorKind(err) }, env)
+    }
+  }
+
+  // Secrets Manager: pull due Doppler project/config pairs into Secrets Manager projects.
+  if (clock() < cronDeadline) {
+    try {
+      await runSweepDopplerSyncs(env, { ...clockOpt, deadline: cronDeadline })
+    } catch (err) {
+      log('error', 'doppler_sync.failed', { errorKind: errorKind(err) }, env)
+    }
+  }
+}
 
 /**
  * Cron entry point. The daily trigger exports D1 to R2 (TASKS #162); the hourly trigger purges
@@ -77,41 +152,7 @@ export const scheduled = async (
     }
   }
   if (doDeliver) {
-    const deadline = Date.now() + MINUTE_CRON_BUDGET_MS
-    // Privileged access runs first so slow outbound webhooks never delay lease expiry or rotations.
-    try {
-      await sweepAccess(env)
-    } catch (err) {
-      log('error', 'pam_access_sweep.failed', { errorKind: errorKind(err) }, env)
-    }
-    try {
-      await sweepRotation(env)
-    } catch (err) {
-      log('error', 'pam_rotation_sweep.failed', { errorKind: errorKind(err) }, env)
-    }
-    if (Date.now() < deadline) {
-      try {
-        await deliverIntegrations(env, { deadline })
-      } catch (err) {
-        log('error', 'integrations.failed', { errorKind: errorKind(err) }, env)
-      }
-    }
-    // Outbound GitHub Actions secret and variable sync (mo-5pc8yw).
-    if (Date.now() < deadline) {
-      try {
-        await sweepGithubActionsSync(env, { deadline })
-      } catch (err) {
-        log('error', 'gh_actions_sync.failed', { errorKind: errorKind(err) }, env)
-      }
-    }
-    // Secrets Manager: pull due Doppler project/config pairs into Secrets Manager projects.
-    if (Date.now() < deadline) {
-      try {
-        await sweepDopplerSyncs(env, { deadline })
-      } catch (err) {
-        log('error', 'doppler_sync.failed', { errorKind: errorKind(err) }, env)
-      }
-    }
+    await runMinuteCron(env)
   }
   if (backupFailed) throw backupError
 }

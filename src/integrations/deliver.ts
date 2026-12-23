@@ -24,6 +24,8 @@ export const DELIVERY_CRON = '* * * * *'
 const LEASE_MS = 5 * 60_000
 const MAX_INTEGRATIONS_PER_RUN = 50
 const MIN_SQL_PAGE_SIZE = 50
+/** Maximum outbound batches sent per integration per round-robin turn so busy webhooks stay fair. */
+const MAX_BATCHES_PER_ROUND = 10
 const BACKOFF_BASE_MS = 30_000
 const BACKOFF_MAX_MS = 6 * 3600_000
 /** Integrations delivered at once, so one slow receiver does not hold up the others. */
@@ -121,112 +123,139 @@ const describe = (err: unknown) =>
       ? 'The destination could not be reached.'
       : 'Delivery failed.'
 
-/** Delivers pending events for one integration; returns the number of events sent. */
-async function deliverOne(
+interface ActiveIntegration {
+  row: IntegrationRow
+  leased: boolean
+  cursor: number
+  sent: number
+  done: boolean
+  failed: boolean
+  batchSize: number
+  pageSize: number
+  wantedTypes: number[] | null
+}
+
+/**
+ * Delivers at most one bounded page of pending events for one integration; returns the number of
+ * events sent during this round. Acquires the lease on the first round and persists progress after
+ * every page so round-robin scheduling stays fair across busy integrations.
+ */
+async function deliverOnePage(
   env: Bindings,
   db: Db,
-  row: IntegrationRow,
+  state: ActiveIntegration,
   fetcher: Fetcher,
   now: number,
   deadline: number,
   clock: () => number,
   tableMaxRowid: number,
 ): Promise<number> {
-  // Take the lease; a concurrent run that read the same row loses here.
-  const lease = await db
-    .update(schema.orgIntegrations)
-    .set({ nextAttemptAt: now + LEASE_MS })
-    .where(
-      and(
-        eq(schema.orgIntegrations.uuid, row.uuid),
-        eq(schema.orgIntegrations.nextAttemptAt, row.nextAttemptAt),
-      ),
-    )
-  if (lease.meta.changes === 0) return 0
+  if (!state.leased) {
+    // Take the lease; a concurrent run that read the same row loses here.
+    const lease = await db
+      .update(schema.orgIntegrations)
+      .set({ nextAttemptAt: now + LEASE_MS })
+      .where(
+        and(
+          eq(schema.orgIntegrations.uuid, state.row.uuid),
+          eq(schema.orgIntegrations.nextAttemptAt, state.row.nextAttemptAt),
+        ),
+      )
+    if (lease.meta.changes === 0) {
+      state.done = true
+      return 0
+    }
+    state.leased = true
+  }
 
-  const dest = DESTINATIONS[row.atype as IntegrationType]
-  const batchSize = dest?.batchSize ?? 100
-  const pageSize = Math.max(batchSize, MIN_SQL_PAGE_SIZE)
-  const wantedTypes = row.eventTypes ? (JSON.parse(row.eventTypes) as number[]) : null
-  let cursor = row.cursor
-  let sent = 0
+  let pageSent = 0
   try {
     // Self-heal a stale cursor left higher than the table's max rowid (e.g. after a DB restore).
-    if (cursor > tableMaxRowid) {
-      cursor = await latestEventCursor(db, row.organizationUuid)
+    if (state.cursor > tableMaxRowid) {
+      state.cursor = await latestEventCursor(db, state.row.organizationUuid)
       await db
         .update(schema.orgIntegrations)
-        .set({ cursor })
-        .where(eq(schema.orgIntegrations.uuid, row.uuid))
+        .set({ cursor: state.cursor })
+        .where(eq(schema.orgIntegrations.uuid, state.row.uuid))
     }
 
-    while (clock() < deadline) {
-      const snapshotMax =
-        wantedTypes !== null ? await latestEventCursor(db, row.organizationUuid) : 0
-      const page = await eventsAfter(db, row.organizationUuid, cursor, pageSize, wantedTypes)
-      if (page.length === 0) {
-        if (wantedTypes !== null && snapshotMax > cursor) {
-          cursor = snapshotMax
-          await db
-            .update(schema.orgIntegrations)
-            .set({ cursor })
-            .where(eq(schema.orgIntegrations.uuid, row.uuid))
-        }
+    if (clock() >= deadline) return 0
+
+    const snapshotMax =
+      state.wantedTypes !== null ? await latestEventCursor(db, state.row.organizationUuid) : 0
+    const page = await eventsAfter(
+      db,
+      state.row.organizationUuid,
+      state.cursor,
+      state.pageSize,
+      state.wantedTypes,
+    )
+    if (page.length === 0) {
+      if (state.wantedTypes !== null && snapshotMax > state.cursor) {
+        state.cursor = snapshotMax
+        await db
+          .update(schema.orgIntegrations)
+          .set({ cursor: state.cursor })
+          .where(eq(schema.orgIntegrations.uuid, state.row.uuid))
+      }
+      state.done = true
+      return 0
+    }
+
+    let hitDeadline = false
+    for (let i = 0; i < page.length; i += state.batchSize) {
+      if (i > 0 && clock() >= deadline) {
+        hitDeadline = true
         break
       }
+      const slice = page.slice(i, i + state.batchSize)
+      await sendEvents(env, state.row, slice.map(eventPayload), fetcher, now)
+      state.cursor = (slice[slice.length - 1] as { rid: number }).rid
+      state.sent += slice.length
+      pageSent += slice.length
+    }
 
-      let hitDeadline = false
-      for (let i = 0; i < page.length; i += batchSize) {
-        if (i > 0 && clock() >= deadline) {
-          hitDeadline = true
-          break
-        }
-        const slice = page.slice(i, i + batchSize)
-        await sendEvents(env, row, slice.map(eventPayload), fetcher, now)
-        cursor = (slice[slice.length - 1] as { rid: number }).rid
-        sent += slice.length
-      }
-
-      if (!hitDeadline && page.length < pageSize && wantedTypes !== null && snapshotMax > cursor) {
-        cursor = snapshotMax
-      }
-      await db
-        .update(schema.orgIntegrations)
-        .set({ cursor })
-        .where(eq(schema.orgIntegrations.uuid, row.uuid))
-      if (hitDeadline || page.length < pageSize) break
+    if (
+      !hitDeadline &&
+      page.length < state.pageSize &&
+      state.wantedTypes !== null &&
+      snapshotMax > state.cursor
+    ) {
+      state.cursor = snapshotMax
     }
     await db
       .update(schema.orgIntegrations)
-      .set({
-        failureCount: 0,
-        nextAttemptAt: 0,
-        lastError: null,
-        ...(sent > 0 ? { lastSuccessAt: now } : {}),
-      })
-      .where(eq(schema.orgIntegrations.uuid, row.uuid))
+      .set({ cursor: state.cursor })
+      .where(eq(schema.orgIntegrations.uuid, state.row.uuid))
+    if (!hitDeadline && page.length < state.pageSize) {
+      state.done = true
+    }
   } catch (err) {
-    const failures = row.failureCount + 1
+    state.failed = true
+    // Reset backoff to the initial step when this run already delivered at least one event
+    // (e.g. a healthy receiver that rate-limited mid-burst with HTTP 429).
+    const failures = state.sent > 0 ? 1 : state.row.failureCount + 1
     await db
       .update(schema.orgIntegrations)
       .set({
-        cursor,
+        cursor: state.cursor,
         failureCount: failures,
         nextAttemptAt: now + backoffMs(failures),
         lastError: describe(err),
+        ...(state.sent > 0 ? { lastSuccessAt: now } : {}),
       })
-      .where(eq(schema.orgIntegrations.uuid, row.uuid))
+      .where(eq(schema.orgIntegrations.uuid, state.row.uuid))
     log(
       'warn',
       'integration.delivery_failed',
-      { integration: row.uuid, type: row.atype, failures, errorKind: errorKind(err) },
+      { integration: state.row.uuid, type: state.row.atype, failures, errorKind: errorKind(err) },
       env,
     )
   }
-  return sent
+  return pageSent
 }
 
-/** Cron entry: delivers pending events for every due integration. */
+/** Cron entry: delivers pending events fairly across due integrations in round-robin rounds. */
 export async function deliverIntegrations(
   env: Bindings,
   options: {
@@ -250,18 +279,68 @@ export async function deliverIntegrations(
     .where(
       and(eq(schema.orgIntegrations.enabled, true), lte(schema.orgIntegrations.nextAttemptAt, now)),
     )
-    .orderBy(schema.orgIntegrations.nextAttemptAt)
+    .orderBy(schema.orgIntegrations.nextAttemptAt, schema.orgIntegrations.lastSuccessAt)
     .limit(MAX_INTEGRATIONS_PER_RUN)
   if (due.length === 0) return 0
   const tableMaxRowid = await latestTableEventCursor(db)
+  const states: ActiveIntegration[] = due.map((row) => {
+    const dest = DESTINATIONS[row.atype as IntegrationType]
+    const batchSize = dest?.batchSize ?? 100
+    const pageSize = Math.max(
+      batchSize,
+      Math.min(MIN_SQL_PAGE_SIZE, batchSize * MAX_BATCHES_PER_ROUND),
+    )
+    const wantedTypes = row.eventTypes ? (JSON.parse(row.eventTypes) as number[]) : null
+    return {
+      row,
+      leased: false,
+      cursor: row.cursor,
+      sent: 0,
+      done: false,
+      failed: false,
+      batchSize,
+      pageSize,
+      wantedTypes,
+    }
+  })
+
   let total = 0
-  const queue = [...due]
-  const worker = async () => {
-    for (let row = queue.shift(); row; row = queue.shift()) {
-      if (clock() >= deadline) return
-      total += await deliverOne(env, db, row, fetcher, now, deadline, clock, tableMaxRowid)
+  try {
+    let active = states
+    while (active.length > 0 && clock() < deadline) {
+      const queue = [...active]
+      const worker = async () => {
+        for (let state = queue.shift(); state; state = queue.shift()) {
+          if (clock() >= deadline) return
+          const sent = await deliverOnePage(
+            env,
+            db,
+            state,
+            fetcher,
+            now,
+            deadline,
+            clock,
+            tableMaxRowid,
+          )
+          total += sent
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, active.length) }, worker))
+      active = active.filter((s) => !s.done && !s.failed)
+    }
+  } finally {
+    for (const state of states) {
+      if (!state.leased || state.failed) continue
+      await db
+        .update(schema.orgIntegrations)
+        .set({
+          failureCount: 0,
+          nextAttemptAt: 0,
+          lastError: null,
+          ...(state.sent > 0 ? { lastSuccessAt: now } : {}),
+        })
+        .where(eq(schema.orgIntegrations.uuid, state.row.uuid))
     }
   }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, due.length) }, worker))
   return total
 }

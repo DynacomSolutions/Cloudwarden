@@ -1,17 +1,19 @@
 // Logic shared by the HTML admin (app.ts) and the JSON admin API (api.ts) (TASKS #150).
 
+import type { Context } from 'hono'
 import { stampRotationStatements } from '../auth/session'
 import { isReservedBlobKey } from '../blob-keys'
-import { createDb } from '../db'
+import { createDb, schema } from '../db'
 import { createEmailTransport, type EmailTransport, inviteEmail } from '../email'
 import { mailStatus, newInviteCode } from '../emailless'
-import type { Bindings } from '../env'
+import type { Bindings, Env } from '../env'
 import { ApiError } from '../errors'
 import { log } from '../log'
 import { AdminEventType } from '../orgs/constants'
 import { assertNotSoleOwner } from '../orgs/members'
 import { SERVER_VERSION } from '../routes/config'
-import { type GrantableRole, instanceRoleOf, isAdminEmail } from './security'
+import { eraseOrganization } from '../routes/organizations'
+import { type GrantableRole, holdsInstanceRole, instanceRoleOf } from './security'
 
 export { AdminEventType }
 
@@ -189,11 +191,11 @@ export class AdminRefusal extends ApiError {
  * through this interface (use the database or CLI for that).
  */
 async function guardTarget(env: Bindings, id: string): Promise<boolean> {
-  const row = await env.DB.prepare('SELECT email FROM users WHERE uuid = ?1')
+  const row = await env.DB.prepare('SELECT email, instance_role FROM users WHERE uuid = ?1')
     .bind(id)
-    .first<{ email: string }>()
+    .first<{ email: string; instance_role: string | null }>()
   if (!row) return false
-  if (isAdminEmail(env.ADMIN_EMAILS, row.email.trim().toLowerCase())) {
+  if (holdsInstanceRole(env, { email: row.email, instanceRole: row.instance_role })) {
     throw new AdminRefusal('admin-target', 'This action cannot be applied to an admin account.')
   }
   return true
@@ -377,31 +379,30 @@ export async function deleteUser(env: Bindings, id: string, audit: Audit): Promi
 }
 
 export async function deleteOrganization(
-  env: Bindings,
+  c: Context<Env>,
   id: string,
   audit: Audit,
 ): Promise<boolean> {
-  const db = env.DB
-  const exists = await db
-    .prepare('SELECT 1 AS x FROM organizations WHERE uuid = ?1')
+  const exists = await c.env.DB.prepare('SELECT 1 AS x FROM organizations WHERE uuid = ?1')
     .bind(id)
     .first()
   if (!exists) return false
-  const { results } = await db
-    .prepare(
-      `SELECT a.r2_key AS k FROM attachments a JOIN ciphers c ON c.uuid = a.cipher_uuid WHERE c.organization_uuid = ?1
-       UNION SELECT r2_key FROM sends WHERE organization_uuid = ?1 AND r2_key IS NOT NULL`,
-    )
-    .bind(id)
-    .all<{ k: string }>()
-  await db.batch([
-    db.prepare('DELETE FROM organizations WHERE uuid = ?1').bind(id),
-    auditStatement(db, audit, AdminEventType.OrganizationDeleted, { organizationUuid: id }),
-  ])
-  await deleteBlobs(
-    env,
-    results.map((r) => r.k),
-  )
+  const db = createDb(c.env.DB)
+  await eraseOrganization(c, db, id, {
+    awaitBlobs: true,
+    extraStatements: [
+      db.insert(schema.events).values({
+        uuid: crypto.randomUUID(),
+        eventType: AdminEventType.OrganizationDeleted,
+        userUuid: null,
+        organizationUuid: id,
+        actingUserUuid: audit.actor,
+        deviceType: audit.deviceType ?? null,
+        ipAddress: audit.ipAddress ?? null,
+        eventDate: nowOf(audit),
+      }),
+    ],
+  })
   return true
 }
 

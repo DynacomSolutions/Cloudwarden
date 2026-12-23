@@ -351,7 +351,7 @@ export function createAdminApi(deps: AdminApiDeps = {}) {
   })
 
   api.delete(`${PREFIX}/organizations/:id`, async (c) => {
-    if (!(await deleteOrganization(c.env, c.req.param('id') ?? '', auditOf(c)))) {
+    if (!(await deleteOrganization(c, c.req.param('id') ?? '', auditOf(c)))) {
       throw notFound('Organization')
     }
     return c.body(null, 204)

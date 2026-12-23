@@ -54,14 +54,21 @@ export const clientKey = (c: Context<Env>): string | undefined => {
   return ip === undefined ? undefined : ipKey(ip)
 }
 
+export type RateLimitBinding = 'LOGIN_LIMITER' | 'ICON_LIMITER'
+
 /**
- * Per-client-address rate limit using the `LOGIN_LIMITER` Workers Rate Limiting binding.
- * `scope` separates counters between routes. Skipped when the binding is not configured.
+ * Per-client-address rate limit using a Workers Rate Limiting binding (`LOGIN_LIMITER` by default).
+ * `scope` separates counters between routes. Falls back to a D1 fixed window when unbound and
+ * `d1Fallback` is set.
  */
 export const rateLimit =
-  (scope: string, d1Fallback?: number): MiddlewareHandler<Env> =>
+  (
+    scope: string,
+    d1Fallback?: number,
+    binding: RateLimitBinding = 'LOGIN_LIMITER',
+  ): MiddlewareHandler<Env> =>
   async (c, next) => {
-    const limiter = c.env.LOGIN_LIMITER
+    const limiter = c.env[binding]
     const header = clientKey(c)
     // An admin set SSO limit replaces the binding (its limit is fixed): enforce it in D1.
     const custom = scope === 'sso' ? await loadSsoRateLimit(c.env) : null

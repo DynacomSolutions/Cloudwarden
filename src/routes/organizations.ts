@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNotNull } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -8,6 +8,7 @@ import { createDb, runBatch, schema } from '../db'
 import { later } from '../email/send'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
+import { errorKind, log } from '../log'
 import {
   bumpOrgRevision,
   getMember,
@@ -25,7 +26,7 @@ import { loadSubscription } from '../orgs/subscription'
 import { authOnce } from '../orgs/util'
 import { orgJson, profileOrganizations } from '../orgs/views'
 import { parseBody } from '../validation'
-import { deleteBlobs } from '../vault/blobs'
+import { deleteBlobs, deleteBlobsNow } from '../vault/blobs'
 import { bumpRevision } from '../vault/ciphers'
 
 export const organizations = new Hono<Env>()
@@ -202,7 +203,15 @@ organizations.post('/api/organizations/:id', updateOrg)
  * Deletes an organisation with its members' links, events and attachment blobs. Federated
  * invitations and replicas of it go too, and the peers of stand-in members are told to resync.
  */
-export async function eraseOrganization(c: Ctx, db: ReturnType<typeof createDb>, id: string) {
+export async function eraseOrganization(
+  c: Ctx,
+  db: ReturnType<typeof createDb>,
+  id: string,
+  options: {
+    extraStatements?: Parameters<ReturnType<typeof createDb>['batch']>[0][number][]
+    awaitBlobs?: boolean
+  } = {},
+) {
   const blobKeys = (
     await db
       .select({ key: schema.attachments.r2Key })
@@ -210,6 +219,15 @@ export async function eraseOrganization(c: Ctx, db: ReturnType<typeof createDb>,
       .innerJoin(schema.ciphers, eq(schema.ciphers.uuid, schema.attachments.cipherUuid))
       .where(eq(schema.ciphers.organizationUuid, id))
   ).map((r) => r.key)
+  const sendKeys = (
+    await db
+      .select({ key: schema.sends.r2Key })
+      .from(schema.sends)
+      .where(and(eq(schema.sends.organizationUuid, id), isNotNull(schema.sends.r2Key)))
+  )
+    .map((r) => r.key)
+    .filter((k): k is string => k !== null)
+  blobKeys.push(...sendKeys)
   // Access Intelligence report blobs sit under one prefix per organisation.
   for (let cursor: string | undefined; ; ) {
     const page = await c.env.ATTACHMENTS.list({ prefix: `org-reports/${id}/`, cursor })
@@ -239,8 +257,22 @@ export async function eraseOrganization(c: Ctx, db: ReturnType<typeof createDb>,
       .delete(schema.federationReplicaOrgs)
       .where(eq(schema.federationReplicaOrgs.organizationUuid, id)),
     db.delete(schema.organizations).where(eq(schema.organizations.uuid, id)),
+    ...(options.extraStatements ?? []),
   ])
-  deleteBlobs(c, blobKeys)
+  if (options.awaitBlobs) {
+    try {
+      await deleteBlobsNow(c.env, blobKeys)
+    } catch (err) {
+      log(
+        'error',
+        'org.delete_blobs_failed',
+        { errorKind: errorKind(err), count: blobKeys.length },
+        c.env,
+      )
+    }
+  } else {
+    deleteBlobs(c, blobKeys)
+  }
   if (federated.length > 0) {
     // Stand-in accounts live on in the peers' replicas until those resync (SyncVault, type 5).
     later(

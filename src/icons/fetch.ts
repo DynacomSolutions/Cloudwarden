@@ -1,6 +1,8 @@
 import { validateHost, validateUrl } from './ssrf'
 
 export const MAX_BYTES = 512 * 1024
+export const MAX_HTML_BYTES = 64 * 1024
+const MAX_LINK_TAG_LENGTH = 2048
 export const REQUEST_TIMEOUT_MS = 5000
 export const OVERALL_TIMEOUT_MS = 15000
 export const MAX_REDIRECTS = 3
@@ -148,19 +150,62 @@ async function readIcon(got: { res: Response } | null): Promise<Icon | null> {
   return { bytes, contentType: sniffed }
 }
 
-const LINK_TAG = /<link\b[^>]*>/gi
+const HEAD_END = /<\/head\s*>/
+const REL_ATTR = /\srel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+const HREF_ATTR = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
 
-function attr(tag: string, name: string): string | null {
-  const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag)
+function attr(tag: string, re: RegExp): string | null {
+  const m = re.exec(tag)
   return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null
 }
 
-/** Candidate icon URLs from `<link rel=icon>` tags, best first. */
+function isLinkBoundary(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 12 ||
+    code === 13 ||
+    code === 47 ||
+    code === 62
+  )
+}
+
+/** Lowercases ASCII A-Z only so string length and index positions always match 1:1. */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32))
+}
+
+/** Candidate icon URLs from `<link rel=icon>` tags in `<head>`, best first. */
 export function parseIconLinks(html: string, base: URL): URL[] {
+  const capped = html.length > MAX_HTML_BYTES ? html.slice(0, MAX_HTML_BYTES) : html
+  const lower = asciiLower(capped)
+  const headEnd = lower.search(HEAD_END)
+  const limit = headEnd === -1 ? capped.length : headEnd
+
   const ranked: { url: URL; rank: number }[] = []
-  for (const tag of html.match(LINK_TAG) ?? []) {
-    const rel = (attr(tag, 'rel') ?? '').toLowerCase().split(/\s+/)
-    const href = attr(tag, 'href')
+  let pos = 0
+  let nextGt = -1
+  while (pos < limit) {
+    const start = lower.indexOf('<link', pos)
+    if (start === -1 || start >= limit) break
+    const after = start + 5
+    if (after >= limit || !isLinkBoundary(lower.charCodeAt(after))) {
+      pos = after
+      continue
+    }
+    if (nextGt < after) {
+      nextGt = capped.indexOf('>', after)
+      if (nextGt === -1 || nextGt >= limit) break
+    }
+    if (nextGt - start > MAX_LINK_TAG_LENGTH) {
+      pos = after
+      continue
+    }
+    const tag = capped.slice(start, nextGt + 1)
+    pos = nextGt + 1
+    const rel = (attr(tag, REL_ATTR) ?? '').toLowerCase().split(/\s+/)
+    const href = attr(tag, HREF_ATTR)
     if (!href || !rel.includes('icon')) continue
     try {
       const url = new URL(href.trim(), base)
@@ -195,7 +240,7 @@ export async function fetchIcon(
     await page.res.body?.cancel().catch(() => {})
     return null
   }
-  const { bytes } = await readCapped(page.res, MAX_BYTES)
+  const { bytes } = await readCapped(page.res, MAX_HTML_BYTES)
   const html = new TextDecoder().decode(bytes)
   for (const candidate of parseIconLinks(html, page.url).slice(0, 3)) {
     const icon = await readIcon(await safeGet(candidate, fetcher, IMAGE_ACCEPT, overall, state))

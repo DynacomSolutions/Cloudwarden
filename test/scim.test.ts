@@ -415,6 +415,43 @@ describe('SCIM service', () => {
     expect((await s(`/Groups/${gid}`)).status).toBe(404)
   })
 
+  it('handles non-ASCII case-insensitive filters and 120-clause and filters', async () => {
+    const g = await s('/Groups', 'POST', {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+      displayName: 'Équipe',
+      externalId: 'grp-equipe',
+    })
+    expect(g.status).toBe(201)
+    const gid = g.body.id
+
+    try {
+      const exact = await s(`/Groups?filter=${encodeURIComponent('displayName eq "Équipe"')}`)
+      expect(exact.status).toBe(200)
+      expect(exact.body.totalResults).toBe(1)
+      expect(exact.body.Resources[0].id).toBe(gid)
+
+      const folded = await s(`/Groups?filter=${encodeURIComponent('displayName eq "équipe"')}`)
+      expect(folded.status).toBe(200)
+      expect(folded.body.totalResults).toBe(1)
+      expect(folded.body.Resources[0].id).toBe(gid)
+
+      const longGroupFilter = Array.from({ length: 120 }, () => 'externalId eq "grp-equipe"').join(
+        ' and ',
+      )
+      const longGroupRes = await s(`/Groups?filter=${encodeURIComponent(longGroupFilter)}`)
+      expect(longGroupRes.status).toBe(200)
+      expect(longGroupRes.body.totalResults).toBe(1)
+      expect(longGroupRes.body.Resources[0].id).toBe(gid)
+
+      const longUserFilter = Array.from({ length: 120 }, () => 'active eq true').join(' and ')
+      const longUserRes = await s(`/Users?filter=${encodeURIComponent(longUserFilter)}`)
+      expect(longUserRes.status).toBe(200)
+      expect(longUserRes.body.totalResults).toBeGreaterThanOrEqual(1)
+    } finally {
+      await s(`/Groups/${gid}`, 'DELETE')
+    }
+  })
+
   it('limits failed SCIM authentication per address and organisation', async () => {
     const restore = freezeRateLimitWindow()
     try {

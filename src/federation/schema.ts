@@ -206,7 +206,10 @@ export const federationItemFolders = sqliteTable(
       .notNull()
       .references(() => folders.uuid, { onDelete: 'cascade' }),
   },
-  (t) => [primaryKey({ columns: [t.userUuid, t.cipherUuid] })],
+  (t) => [
+    primaryKey({ columns: [t.userUuid, t.cipherUuid] }),
+    index('federation_item_folders_folder_idx').on(t.folderUuid),
+  ],
 )
 
 /**
@@ -247,6 +250,8 @@ export const federationQueuedShares = sqliteTable(
   (t) => [
     index('federation_queued_shares_peer_idx').on(t.peerUuid),
     index('federation_queued_shares_collection_idx').on(t.collectionUuid),
+    index('federation_queued_shares_org_idx').on(t.organizationUuid),
+    index('federation_queued_shares_requested_by_idx').on(t.requestedBy),
     uniqueIndex('federation_queued_shares_unique').on(t.peerUuid, t.collectionUuid, t.email),
   ],
 )

@@ -48,8 +48,10 @@ limits that `PUT` stored (`passwordManager.seats`, `maxAutoScaleSeats`, `storage
 `secretsManager.seats`, `maxAutoScaleSeats`, `serviceAccounts`, `maxAutoScaleServiceAccounts`),
 and null for a limit that was never set. A missing or null field in `PUT` changes nothing.
 Values must be whole numbers from 0 up. Seats cannot be fewer than the members that hold one, and
-a maximum cannot be below its seats or machine accounts. The limits are stored and reported. They
-are not enforced.
+a maximum cannot be below its seats or machine accounts. `passwordManager.seats` is enforced when
+adding or inviting members (including invitations, invite links, the Public API, directory import,
+SCIM, SSO provisioning and federation). The other limits (`storage`, autoscale maximums and
+`secretsManager.*`) are stored and reported, not enforced.
 
 Details that follow the published reference:
 

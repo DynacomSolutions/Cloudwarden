@@ -138,6 +138,8 @@ export const pamRotationJobs = sqliteTable(
   },
   (t) => [
     uniqueIndex('pam_rotation_jobs_open_unique').on(t.configUuid).where(sql`${t.status} in (0, 1)`),
+    index('pam_rotation_jobs_config_idx').on(t.configUuid),
+    index('pam_rotation_jobs_claimed_by_idx').on(t.claimedByConnectorUuid),
     index('pam_rotation_jobs_target_idx').on(t.targetSystemUuid, t.status),
     index('pam_rotation_jobs_org_idx').on(t.organizationUuid),
   ],
@@ -162,7 +164,10 @@ export const pamRotationAttempts = sqliteTable(
     createdAt: integer('created_at').notNull(),
     resolvedAt: integer('resolved_at'),
   },
-  (t) => [index('pam_rotation_attempts_job_idx').on(t.jobUuid)],
+  (t) => [
+    index('pam_rotation_attempts_job_idx').on(t.jobUuid),
+    index('pam_rotation_attempts_connector_idx').on(t.connectorUuid),
+  ],
 )
 
 /**

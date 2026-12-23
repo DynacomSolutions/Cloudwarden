@@ -711,7 +711,17 @@ pamLeases.post(`/api/access-requests/${ID}/activate`, async (c) => {
         },
         guard,
       ),
-      auditStatement(db, row.organizationUuid, 'lease_activated', user, leaseId, row.uuid, now),
+      auditStatementIf(
+        db,
+        row.uuid,
+        sql`exists (select 1 from pam_leases where uuid = ${leaseId})`,
+        row.organizationUuid,
+        'lease_activated',
+        user,
+        leaseId,
+        row.uuid,
+        now,
+      ),
       bumpMemberRevision(db, user, now),
     ] as never)
   } catch (err) {
@@ -746,6 +756,17 @@ async function endLease(c: Ctx, db: Db, lease: LeaseRow, ua: UserAccess, reason:
   if (!own && !canDecide(ua, lease.organizationUuid, lease.collectionUuid)) throw notFound('Lease')
   if (!open(lease, now)) throw conflict('The lease is not active.')
   const res = await runBatch(db, [
+    auditStatementIf(
+      db,
+      lease.requestUuid,
+      sql`exists (select 1 from pam_leases where uuid = ${lease.uuid} and status = ${LeaseStatus.Active} and not_after > ${now})`,
+      lease.organizationUuid,
+      own ? 'lease_cancelled' : 'lease_revoked',
+      user,
+      lease.uuid,
+      reason,
+      now,
+    ),
     db
       .update(schema.pamLeases)
       .set({
@@ -761,19 +782,10 @@ async function endLease(c: Ctx, db: Db, lease: LeaseRow, ua: UserAccess, reason:
           sql`${schema.pamLeases.notAfter} > ${now}`,
         ),
       ),
-    auditStatement(
-      db,
-      lease.organizationUuid,
-      own ? 'lease_cancelled' : 'lease_revoked',
-      user,
-      lease.uuid,
-      reason,
-      now,
-    ),
     // The requester's next sync no longer holds the item in full.
     bumpMemberRevision(db, lease.requesterUuid, now),
-  ])
-  if (changes(res[0]) === 0) throw conflict('The lease is not active.')
+  ] as never)
+  if (changes(res[1]) === 0) throw conflict('The lease is not active.')
   defer(c, pushLeaseChange(c.env, lease.requesterUuid, now))
   await rotateAfterAccess(db, lease, now)
 }
@@ -801,20 +813,16 @@ pamLeases.post(`/api/access-requests/${ID}/revoke`, async (c) => {
     return c.body(null, 200)
   }
   // No lease yet: a pending or approved request is withdrawn (by its owner) or cancelled (by an approver).
+  const revokeGuard = and(
+    inArray(schema.pamAccessRequests.status, [RequestStatus.Pending, RequestStatus.Approved]),
+    sql`${schema.pamAccessRequests.expiresAt} > ${now}`,
+    sql`not exists (select 1 from pam_leases where request_uuid = ${row.uuid})`,
+  ) as SQL
   const res = await runBatch(db, [
-    db
-      .update(schema.pamAccessRequests)
-      .set({ status: RequestStatus.Cancelled, resolvedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(schema.pamAccessRequests.uuid, row.uuid),
-          inArray(schema.pamAccessRequests.status, [RequestStatus.Pending, RequestStatus.Approved]),
-          sql`${schema.pamAccessRequests.expiresAt} > ${now}`,
-          sql`not exists (select 1 from pam_leases where request_uuid = ${row.uuid})`,
-        ),
-      ),
-    auditStatement(
+    auditStatementIf(
       db,
+      row.uuid,
+      revokeGuard,
       row.organizationUuid,
       'access_request_cancelled',
       user,
@@ -822,8 +830,12 @@ pamLeases.post(`/api/access-requests/${ID}/revoke`, async (c) => {
       reason,
       now,
     ),
-  ])
-  if (changes(res[0]) === 0) throw conflict('The request cannot be revoked now.')
+    db
+      .update(schema.pamAccessRequests)
+      .set({ status: RequestStatus.Cancelled, resolvedAt: now, updatedAt: now })
+      .where(and(eq(schema.pamAccessRequests.uuid, row.uuid), revokeGuard)),
+  ] as never)
+  if (changes(res[1]) === 0) throw conflict('The request cannot be revoked now.')
   return c.body(null, 200)
 })
 
@@ -928,18 +940,7 @@ pamLeases.post(`/api/leases/${ID}/extend`, async (c) => {
     createdAt: now,
     updatedAt: now,
   }
-  const statements: unknown[] = [
-    db.insert(schema.pamAccessRequests).values(request),
-    auditStatement(
-      db,
-      lease.organizationUuid,
-      'lease_extension_requested',
-      user,
-      lease.uuid,
-      id,
-      now,
-    ),
-  ]
+  const statements: unknown[] = [db.insert(schema.pamAccessRequests).values(request)]
   if (auto) {
     statements.push(
       db.insert(schema.pamAccessDecisions).values({
@@ -966,6 +967,31 @@ pamLeases.post(`/api/leases/${ID}/extend`, async (c) => {
             rule.singleActiveLease ? noExtensionOverlap(duration * 1000) : undefined,
           ),
         ),
+      auditStatementIf(
+        db,
+        id,
+        sql`exists (select 1 from pam_leases where uuid = ${lease.uuid} and last_extension_request_uuid = ${id})`,
+        lease.organizationUuid,
+        'lease_extension_requested',
+        user,
+        lease.uuid,
+        id,
+        now,
+      ),
+    )
+  } else {
+    statements.push(
+      auditStatementIf(
+        db,
+        id,
+        sql`1 = 1`,
+        lease.organizationUuid,
+        'lease_extension_requested',
+        user,
+        lease.uuid,
+        id,
+        now,
+      ),
     )
   }
   let res: D1Result[]
@@ -975,7 +1001,7 @@ pamLeases.post(`/api/leases/${ID}/extend`, async (c) => {
     if (unique(err)) throw conflict('This lease already has a pending extension request.')
     throw err
   }
-  if (auto && changes(res[3]) === 0) {
+  if (auto && changes(res[2]) === 0) {
     await db
       .update(schema.pamAccessRequests)
       .set({ status: RequestStatus.Cancelled, updatedAt: now })

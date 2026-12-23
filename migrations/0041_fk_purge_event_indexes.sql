@@ -1,0 +1,23 @@
+CREATE INDEX `auth_requests_created_idx` ON `auth_requests` (`created_at`);--> statement-breakpoint
+CREATE INDEX `ciphers_deleted_idx` ON `ciphers` (`deleted_at`);--> statement-breakpoint
+CREATE INDEX `events_org_date_idx` ON `events` (`organization_uuid`,`event_date`);--> statement-breakpoint
+CREATE INDEX `notifications_task_idx` ON `notifications` (`task_uuid`);--> statement-breakpoint
+CREATE INDEX `sm_access_policies_org_user_idx` ON `sm_access_policies` (`organization_user_uuid`);--> statement-breakpoint
+CREATE INDEX `sm_access_policies_group_idx` ON `sm_access_policies` (`group_uuid`);--> statement-breakpoint
+CREATE INDEX `sm_secret_versions_editor_org_user_idx` ON `sm_secret_versions` (`editor_organization_user_uuid`);--> statement-breakpoint
+CREATE INDEX `sm_secret_versions_editor_sa_idx` ON `sm_secret_versions` (`editor_service_account_uuid`);--> statement-breakpoint
+CREATE INDEX `sso_codes_org_idx` ON `sso_codes` (`organization_uuid`);--> statement-breakpoint
+CREATE INDEX `sso_codes_user_idx` ON `sso_codes` (`user_uuid`);--> statement-breakpoint
+CREATE INDEX `sso_flows_org_idx` ON `sso_flows` (`organization_uuid`);--> statement-breakpoint
+CREATE INDEX `federation_item_folders_folder_idx` ON `federation_item_folders` (`folder_uuid`);--> statement-breakpoint
+CREATE INDEX `federation_queued_shares_org_idx` ON `federation_queued_shares` (`organization_uuid`);--> statement-breakpoint
+CREATE INDEX `federation_queued_shares_requested_by_idx` ON `federation_queued_shares` (`requested_by`);--> statement-breakpoint
+CREATE INDEX `pam_rotation_attempts_connector_idx` ON `pam_rotation_attempts` (`connector_uuid`);--> statement-breakpoint
+CREATE INDEX `pam_rotation_jobs_config_idx` ON `pam_rotation_jobs` (`config_uuid`);--> statement-breakpoint
+CREATE INDEX `pam_rotation_jobs_claimed_by_idx` ON `pam_rotation_jobs` (`claimed_by_connector_uuid`);--> statement-breakpoint
+CREATE INDEX `pam_access_decisions_decider_idx` ON `pam_access_decisions` (`decider_user_uuid`);--> statement-breakpoint
+CREATE INDEX `pam_access_requests_cipher_idx` ON `pam_access_requests` (`cipher_uuid`);--> statement-breakpoint
+CREATE INDEX `pam_access_requests_status_expires_idx` ON `pam_access_requests` (`status`,`expires_at`);--> statement-breakpoint
+CREATE INDEX `pam_leases_status_not_after_idx` ON `pam_leases` (`status`,`not_after`);--> statement-breakpoint
+CREATE INDEX `sm_doppler_sync_items_org_idx` ON `sm_doppler_sync_items` (`organization_uuid`);--> statement-breakpoint
+CREATE INDEX `sm_doppler_sync_runs_org_idx` ON `sm_doppler_sync_runs` (`organization_uuid`);

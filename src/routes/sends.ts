@@ -13,6 +13,7 @@ import { PushType } from '../notifications/publish'
 import { notifySend } from '../notifications/vault-events'
 import { EventType } from '../orgs/constants'
 import { userEventStatements } from '../orgs/events'
+import { assertSendAllowed } from '../orgs/policies'
 import { batch } from '../orgs/util'
 import { rateLimit } from '../ratelimit'
 import { parseBody } from '../validation'
@@ -256,6 +257,7 @@ sends.post('/api/sends', requireAuth, async (c) => {
   if (body.type === SEND_FILE) throw new ApiError(400, 'File Sends are created with file/v2.')
   const db = createDb(c.env.DB)
   const user = c.var.user
+  await assertSendAllowed(db, user.uuid, body)
   const id = crypto.randomUUID()
   const now = Date.now()
   const auth = await authColumns(body, undefined, canMail(c))
@@ -306,6 +308,7 @@ sends.post('/api/sends/file/v2', requireAuth, async (c) => {
     throw new ApiError(400, 'The request is invalid.', { file: ['File name is required.'] })
   const db = createDb(c.env.DB)
   const user = c.var.user
+  await assertSendAllowed(db, user.uuid, body)
   const id = crypto.randomUUID()
   const fileId = randomB64u(12)
   const now = Date.now()
@@ -343,6 +346,7 @@ sends.put('/api/sends/:id', requireAuth, async (c) => {
   const body: SendBody = await parseBody(c, sendSchema)
   const db = createDb(c.env.DB)
   const user = c.var.user
+  await assertSendAllowed(db, user.uuid, body)
   const existing = await requireOwnedSend(db, user.uuid, c.req.param('id'))
   if (body.type !== existing.atype) throw new ApiError(400, 'The Send type cannot be changed.')
   const now = Date.now()
@@ -368,6 +372,7 @@ sends.put('/api/sends/:id', requireAuth, async (c) => {
 const removeAuth = (all: boolean) => async (c: Ctx) => {
   const db = createDb(c.env.DB)
   const user = c.var.user
+  await assertSendAllowed(db, user.uuid)
   const existing = await requireOwnedSend(db, user.uuid, c.req.param('id') ?? '')
   const now = Date.now()
   await batch(db, [
@@ -426,9 +431,10 @@ sends.get('/api/sends/:id/file/:fileId', requireAuth, async (c) => {
 
 sends.post('/api/sends/:id/file/:fileId', requireAuth, async (c) => {
   const { send, size } = await ownedFileSend(c)
+  const db = createDb(c.env.DB)
+  await assertSendAllowed(db, c.var.user.uuid)
   if (send.uploadedAt != null) throw new ApiError(400, 'The file is already uploaded.')
   if (!send.r2Key) throw new ApiError(404, 'Send not found.')
-  const db = createDb(c.env.DB)
   const started = Date.now()
   const claim = await db
     .update(schema.sends)

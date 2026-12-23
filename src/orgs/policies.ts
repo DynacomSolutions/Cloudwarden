@@ -87,6 +87,26 @@ export async function assertPersonalOwnershipAllowed(db: Db, userUuid: string) {
   }
 }
 
+/** Rejects Send creation or modification when DisableSend or SendOptions policies block it. */
+export async function assertSendAllowed(
+  db: Db,
+  userUuid: string,
+  opts?: { hideEmail?: boolean | null },
+) {
+  if ((await enforcedPolicies(db, userUuid, PolicyType.DisableSend)).length > 0) {
+    throw new ApiError(
+      400,
+      'Due to an enterprise policy, you are only able to delete an existing Send.',
+    )
+  }
+  if (opts?.hideEmail) {
+    const sendOptions = await enforcedPolicies(db, userUuid, PolicyType.SendOptions)
+    if (sendOptions.some((p) => parseData(p.data)?.disableHideEmail === true)) {
+      throw new ApiError(400, 'Due to an enterprise policy, you cannot hide your email on a Send.')
+    }
+  }
+}
+
 /** True when the user has an enabled two-step login provider. */
 export async function hasTwoFactor(db: Db, userUuid: string): Promise<boolean> {
   const [row] = await db

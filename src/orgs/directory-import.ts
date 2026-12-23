@@ -245,7 +245,8 @@ export async function importDirectory(
   // which holds owner authority) may not add members to a group that holds Manage access on a
   // covered collection unless they hold it too (PAM). Checked before any statement runs.
   const gaining: string[] = []
-  const guarded = actor !== null && !isAdminRole(actor)
+  const guarded =
+    actor !== null && (!isAdminRole(actor) || !org.allowAdminAccessToAllCollectionItems)
   const presentByGroup = new Map<string, Set<string>>()
   if (guarded && groups.length > 0) {
     const pairs = await db

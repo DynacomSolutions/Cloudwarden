@@ -15,6 +15,7 @@ import {
   listAccessibleCollections,
   loadUserAccess,
   type Member,
+  manageAll,
   requireMember,
   requireOrg,
   requirePermission,
@@ -84,7 +85,21 @@ const accessLoader = (db: Db, actor: Member): AccessLoader => {
   }
 }
 
-/** Access the caller has to a collection: every collection for editAnyCollection holders. */
+/** Whether the actor holds blanket collection edit access (respecting admin-access setting). */
+async function canEditAnyCollection(db: Db, actor: Member): Promise<boolean> {
+  if (!can(actor, 'editAnyCollection')) return false
+  if (!isAdminRole(actor)) return true
+  return manageAll(db, actor)
+}
+
+/** Whether the actor holds blanket collection delete access (respecting admin-access setting). */
+async function canDeleteAnyCollection(db: Db, actor: Member): Promise<boolean> {
+  if (!can(actor, 'deleteAnyCollection')) return false
+  if (!isAdminRole(actor)) return true
+  return manageAll(db, actor)
+}
+
+/** Access the caller has to a collection: every collection for permitted editAnyCollection holders. */
 async function callerAccess(
   db: Db,
   actor: Member,
@@ -92,7 +107,7 @@ async function callerAccess(
   orgUuid: string,
   load: AccessLoader = accessLoader(db, actor),
 ): Promise<Access | undefined> {
-  if (can(actor, 'editAnyCollection')) return FULL_ACCESS
+  if (await canEditAnyCollection(db, actor)) return FULL_ACCESS
   return collectionAccess(await load(), orgUuid, id)
 }
 
@@ -130,7 +145,7 @@ async function requireManage(
   const a = await callerAccess(db, actor, id, orgUuid, load)
   if (!a) throw new ApiError(404, 'Collection not found.')
   if (!a.manage) throw new ApiError(403, 'You do not have permission to manage this collection.')
-  if (can(actor, 'editAnyCollection')) {
+  if (await canEditAnyCollection(db, actor)) {
     await assertOwnManageOnCovered(db, actor, orgUuid, [id], load)
   }
 }
@@ -158,12 +173,14 @@ export async function requireCollectionManager(
  */
 async function requireDelete(db: Db, c: Ctx, ids: string[]) {
   const actor = await requireMember(db, c.var.user.uuid, org(c))
-  if (can(actor, 'deleteAnyCollection')) {
+  if (await canDeleteAnyCollection(db, actor)) {
     await assertOwnManageOnCovered(db, actor, org(c), ids)
     return
   }
   const o = await requireOrg(db, org(c))
-  if (o.limitCollectionDeletion) throw new ApiError(403, 'You do not have permission to do this.')
+  if (o.limitCollectionDeletion && !isAdminRole(actor)) {
+    throw new ApiError(403, 'You do not have permission to do this.')
+  }
   const load = accessLoader(db, actor)
   for (const id of ids) await requireManage(db, actor, org(c), id, load)
 }
@@ -300,7 +317,8 @@ async function accessDetails(c: Ctx, onlyId?: string) {
   const db = createDb(c.env.DB)
   const actor = await requireMember(db, c.var.user.uuid, orgUuid)
   const ua = await loadUserAccess(db, c.var.user.uuid)
-  const all = can(actor, 'editAnyCollection')
+  const all = await canEditAnyCollection(db, actor)
+  const canListAll = all || isAdminRole(actor)
   const cols = await db
     .select()
     .from(schema.collections)
@@ -310,8 +328,8 @@ async function accessDetails(c: Ctx, onlyId?: string) {
     .filter((col) => !onlyId || col.uuid === onlyId)
     .flatMap((col) => {
       const own = collectionAccess(ua, orgUuid, col.uuid)
-      if (!all && !own?.manage) return []
-      const a = own ?? FULL_ACCESS
+      if (!canListAll && !own?.manage) return []
+      const a = own ?? (all ? FULL_ACCESS : { readOnly: true, hidePasswords: true, manage: false })
       return [
         {
           ...collectionDetailsJson(col, a),
@@ -339,7 +357,7 @@ collectionsRouter.get('/api/organizations/:orgId/collections/access', async (c) 
 collectionsRouter.get('/api/organizations/:orgId/collections', async (c) => {
   const db = createDb(c.env.DB)
   const actor = await requireMember(db, c.var.user.uuid, org(c))
-  if (can(actor, 'editAnyCollection') || isAdminRole(actor)) {
+  if (await canEditAnyCollection(db, actor)) {
     const cols = await db
       .select()
       .from(schema.collections)
@@ -417,8 +435,12 @@ collectionsRouter.post('/api/organizations/:orgId/collections', async (c) => {
   let users = body.users ? dedupeSelections(body.users) : null
   const groups = body.groups ? dedupeSelections(body.groups) : null
   await checkGrants(db, org(c), users, groups)
-  // A creator without blanket access keeps the collection they just made.
-  if (!isAdminRole(actor) && !actor.accessAll && !users?.some((u) => u.id === actor.uuid)) {
+  // A creator without blanket collection edit access keeps the collection they just made.
+  if (
+    !(await canEditAnyCollection(db, actor)) &&
+    !actor.accessAll &&
+    !users?.some((u) => u.id === actor.uuid)
+  ) {
     users = [
       ...(users ?? []),
       { id: actor.uuid, readOnly: false, hidePasswords: false, manage: true },
@@ -471,7 +493,15 @@ collectionsRouter.put('/api/organizations/:orgId/collections/:id/users', async (
   await requireManage(db, actor, org(c), id)
   await checkGrants(db, org(c), users, null)
   await assertGrantsAllowed(db, actor, org(c), [id], users, null)
-  await batch(db, [...replaceAccess(db, id, users, null), bumpOrgRevision(db, org(c), Date.now())])
+  await batch(db, [
+    ...replaceAccess(db, id, users, null),
+    eventStatement(db, c, {
+      type: EventType.CollectionUpdated,
+      organizationUuid: org(c),
+      collectionUuid: id,
+    }),
+    bumpOrgRevision(db, org(c), Date.now()),
+  ])
   return c.body(null, 200)
 })
 

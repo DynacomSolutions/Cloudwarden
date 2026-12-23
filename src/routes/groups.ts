@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -11,8 +11,15 @@ import { eventStatement } from '../orgs/events'
 import { accessOf, assertIdsInOrg, dedupeSelections, type Selection } from '../orgs/members'
 import { authOnce, batch } from '../orgs/util'
 import { groupJson, selectionJson } from '../orgs/views'
-import { assertManageGrantsAllowed, grantorOf } from '../pam/manage-guard'
+import {
+  assertAccessAllGrantAllowed,
+  assertGroupJoinAllowed,
+  assertManageGrantsAllowed,
+  grantorOf,
+  groupGrants,
+} from '../pam/manage-guard'
 import { parseBody } from '../validation'
+import { chunk } from '../vault/ciphers'
 
 export const groupsRouter = new Hono<Env>()
 groupsRouter.use('/api/organizations/*', authOnce)
@@ -58,21 +65,7 @@ async function loadGroup(db: Db, orgUuid: string, id: string) {
   return g
 }
 
-/** Collections where the group holds Manage access now. */
-async function manageGrantsOf(db: Db, groupUuid: string) {
-  const rows = await db
-    .select({ id: schema.collectionsGroups.collectionUuid })
-    .from(schema.collectionsGroups)
-    .where(
-      and(
-        eq(schema.collectionsGroups.groupUuid, groupUuid),
-        eq(schema.collectionsGroups.manage, true),
-      ),
-    )
-  return new Set(rows.map((r) => r.id))
-}
-
-/** Members to add to a group need the same check as new grants: the group's Manage access reaches them. */
+/** Members to add to a group need the same check as new grants: the group's access reaches them. */
 async function assertJoinAllowed(
   db: Db,
   actor: Member,
@@ -80,25 +73,27 @@ async function assertJoinAllowed(
   groupUuid: string,
   users: string[] | null,
   collections: Selection[] | null,
+  accessAll: boolean,
 ) {
-  if (isAdminRole(actor) || !users?.length) return
+  if (!users?.length) return
   const present = new Set(await groupMembers(db, groupUuid))
   if (users.every((u) => present.has(u))) return
-  const held = await manageGrantsOf(db, groupUuid)
-  const manage = collections ? collections.filter((s) => s.manage).map((s) => s.id) : [...held]
-  await assertManageGrantsAllowed(
-    db,
-    grantorOf(actor),
-    orgUuid,
-    manage.map((id) => ({ id, manage: true })),
-  )
+  const grantor = grantorOf(actor)
+  if (accessAll) {
+    await assertAccessAllGrantAllowed(db, grantor, orgUuid)
+    await assertGroupJoinAllowed(db, grantor, orgUuid, [groupUuid])
+    return
+  }
+  const effective = collections
+    ? collections
+    : [...(await groupGrants(db, groupUuid)).entries()].map(([id, a]) => ({ id, ...a }))
+  await assertManageGrantsAllowed(db, grantor, orgUuid, effective)
 }
 
-async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
-  const cols = await db
-    .select()
-    .from(schema.collectionsGroups)
-    .where(eq(schema.collectionsGroups.groupUuid, g.uuid))
+function formatGroupDetails(
+  g: typeof schema.groups.$inferSelect,
+  cols: (typeof schema.collectionsGroups.$inferSelect)[],
+) {
   return {
     ...groupJson(g),
     object: 'groupDetails',
@@ -110,6 +105,14 @@ async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
       }),
     ),
   }
+}
+
+async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
+  const cols = await db
+    .select()
+    .from(schema.collectionsGroups)
+    .where(eq(schema.collectionsGroups.groupUuid, g.uuid))
+  return formatGroupDetails(g, cols)
 }
 
 groupsRouter.get('/api/organizations/:orgId/groups', async (c) => {
@@ -124,11 +127,22 @@ groupsRouter.get('/api/organizations/:orgId/groups', async (c) => {
 groupsRouter.get('/api/organizations/:orgId/groups/details', async (c) => {
   await guard(c)
   const db = createDb(c.env.DB)
-  const rows = await db
-    .select()
-    .from(schema.groups)
-    .where(eq(schema.groups.organizationUuid, org(c)))
-  return c.json(list(await Promise.all(rows.map((g) => groupDetails(db, g)))))
+  const orgUuid = org(c)
+  const [rows, grants] = await Promise.all([
+    db.select().from(schema.groups).where(eq(schema.groups.organizationUuid, orgUuid)),
+    db
+      .select({ grant: schema.collectionsGroups })
+      .from(schema.collectionsGroups)
+      .innerJoin(schema.groups, eq(schema.groups.uuid, schema.collectionsGroups.groupUuid))
+      .where(eq(schema.groups.organizationUuid, orgUuid)),
+  ])
+  const byGroup = new Map<string, (typeof schema.collectionsGroups.$inferSelect)[]>()
+  for (const { grant } of grants) {
+    const existing = byGroup.get(grant.groupUuid)
+    if (existing) existing.push(grant)
+    else byGroup.set(grant.groupUuid, [grant])
+  }
+  return c.json(list(rows.map((g) => formatGroupDetails(g, byGroup.get(g.uuid) ?? []))))
 })
 
 groupsRouter.delete('/api/organizations/:orgId/groups', async (c) => {
@@ -138,7 +152,9 @@ groupsRouter.delete('/api/organizations/:orgId/groups', async (c) => {
   await assertIdsInOrg(db, 'group', org(c), ids)
   await batch(db, [
     bumpOrgRevision(db, org(c), Date.now()),
-    ...ids.map((id) => db.delete(schema.groups).where(eq(schema.groups.uuid, id))),
+    ...chunk([...new Set(ids)]).map((part) =>
+      db.delete(schema.groups).where(inArray(schema.groups.uuid, part)),
+    ),
     ...ids.map((id) =>
       eventStatement(db, c, {
         type: EventType.GroupDeleted,
@@ -216,7 +232,7 @@ groupsRouter.put('/api/organizations/:orgId/groups/:id/users', async (c) => {
   const g = await loadGroup(db, org(c), c.req.param('id'))
   if (g.accessAll && !isAdminRole(actor)) throw new ApiError(403, ADMIN_ONLY)
   if (users.length) await assertIdsInOrg(db, 'member', org(c), users)
-  await assertJoinAllowed(db, actor, org(c), g.uuid, users, null)
+  await assertJoinAllowed(db, actor, org(c), g.uuid, users, null, g.accessAll)
   await batch(db, [
     ...groupStatements(db, g.uuid, users, null, false),
     eventStatement(db, c, {
@@ -259,7 +275,8 @@ groupsRouter.post('/api/organizations/:orgId/groups', async (c) => {
   const users = body.users ? [...new Set(body.users)] : null
   const cols = body.collections ? dedupeSelections(body.collections) : null
   await checkRefs(db, org(c), users, cols)
-  if (!body.accessAll) await assertManageGrantsAllowed(db, grantorOf(actor), org(c), cols ?? [])
+  if (body.accessAll) await assertAccessAllGrantAllowed(db, grantorOf(actor), org(c))
+  else await assertManageGrantsAllowed(db, grantorOf(actor), org(c), cols ?? [])
   const id = crypto.randomUUID()
   const now = Date.now()
   await batch(db, [
@@ -293,14 +310,12 @@ const updateGroup = async (c: Ctx) => {
   // Omitted collections are left as they are; access-all groups carry no explicit grants.
   const cols = body.accessAll ? [] : body.collections ? dedupeSelections(body.collections) : null
   await checkRefs(db, org(c), users, cols)
-  await assertManageGrantsAllowed(
-    db,
-    grantorOf(actor),
-    org(c),
-    cols ?? [],
-    await manageGrantsOf(db, g.uuid),
-  )
-  await assertJoinAllowed(db, actor, org(c), g.uuid, users, cols)
+  const grantor = grantorOf(actor)
+  if (body.accessAll && !g.accessAll) await assertAccessAllGrantAllowed(db, grantor, org(c))
+  if (!body.accessAll && cols !== null) {
+    await assertManageGrantsAllowed(db, grantor, org(c), cols, await groupGrants(db, g.uuid))
+  }
+  await assertJoinAllowed(db, actor, org(c), g.uuid, users, cols, body.accessAll === true)
   const now = Date.now()
   await batch(db, [
     db

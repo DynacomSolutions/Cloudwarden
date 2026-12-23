@@ -192,20 +192,35 @@ const COLLECTION_SETTING_EVENTS = [
 
 orgSettings.put('/api/organizations/:orgId/collection-management', async (c) => {
   const body = await parseBody(c, collectionManagementSchema)
-  await requireAdmin(c)
+  const actor = await requireAdmin(c)
   const db = createDb(c.env.DB)
   const now = Date.now()
   const before = await requireOrg(db, org(c))
+  if (
+    before.allowAdminAccessToAllCollectionItems !== body.allowAdminAccessToAllCollectionItems &&
+    actor.atype !== Role.Owner
+  ) {
+    throw new ApiError(403, 'Only owners can change admin access to all collection items.')
+  }
   // One event per setting that changed, and a summary event when any did.
   const changed = COLLECTION_SETTING_EVENTS.filter(([key]) => before[key] !== body[key])
   const events = [
     ...(changed.length > 0 ? [EventType.OrganizationCollectionManagementUpdated] : []),
     ...changed.map(([key, on, off]) => (body[key] ? on : off)),
   ]
+  const patch =
+    actor.atype === Role.Owner
+      ? { ...body, updatedAt: now }
+      : {
+          limitCollectionCreation: body.limitCollectionCreation,
+          limitCollectionDeletion: body.limitCollectionDeletion,
+          limitItemDeletion: body.limitItemDeletion,
+          updatedAt: now,
+        }
   await runBatch(db, [
     db
       .update(schema.organizations)
-      .set({ ...body, updatedAt: now })
+      .set(patch)
       .where(eq(schema.organizations.uuid, org(c))),
     eventStatement(db, c, { type: EventType.OrganizationUpdated, organizationUuid: org(c) }),
     ...events.map((type) => eventStatement(db, c, { type, organizationUuid: org(c) })),

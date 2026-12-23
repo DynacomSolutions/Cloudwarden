@@ -37,12 +37,25 @@
 import { and, eq, inArray } from 'drizzle-orm'
 import { type Db, schema } from '../db'
 import { ApiError } from '../errors'
-import { collectionAccess, isAdminRole, loadUserAccess, type Member } from '../orgs/access'
+import {
+  type Access,
+  collectionAccess,
+  isAdminRole,
+  loadUserAccess,
+  type Member,
+} from '../orgs/access'
 
 /** Who writes the grant. `userUuid` is null when no account holds the authority (a SCIM key). */
 export interface Grantor {
   admin: boolean
   userUuid: string | null
+}
+
+export interface GrantSelection {
+  id: string
+  readOnly?: boolean
+  hidePasswords?: boolean
+  manage: boolean
 }
 
 export const grantorOf = (m: Member): Grantor => ({
@@ -62,7 +75,20 @@ export const SCIM_GRANTOR: Grantor = { admin: false, userUuid: null }
 export const COVERED_MANAGE_DENIED =
   'An access rule covers this collection. You need Manage access to it.'
 
+export const COLLECTION_MANAGE_DENIED =
+  'You need Manage access to every collection you grant access to.'
+
 const BATCH = 80
+
+/** Whether the organisation restricts owners and admins to collections they are assigned to. */
+async function adminAccessRestricted(db: Db, orgUuid: string): Promise<boolean> {
+  const [org] = await db
+    .select({ allow: schema.organizations.allowAdminAccessToAllCollectionItems })
+    .from(schema.organizations)
+    .where(eq(schema.organizations.uuid, orgUuid))
+    .limit(1)
+  return org?.allow === false
+}
 
 /** Collections of the organisation that an enabled access rule covers. */
 export async function coveredCollections(db: Db, orgUuid: string): Promise<Set<string>> {
@@ -97,30 +123,74 @@ async function assertOwnManage(db: Db, grantor: Grantor, orgUuid: string, ids: s
   }
 }
 
+/** Refuses when `ids` holds any collection that the grantor lacks Manage access to. */
+async function assertOwnManageAll(db: Db, grantor: Grantor, orgUuid: string, ids: string[]) {
+  const unique = [...new Set(ids)]
+  if (unique.length === 0) return
+  if (!grantor.userUuid) throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+  const ua = await loadUserAccess(db, grantor.userUuid)
+  for (const id of unique) {
+    if (collectionAccess(ua, orgUuid, id)?.manage !== true) {
+      throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+    }
+  }
+}
+
+function isEscalatedGrant(prev: Access | undefined, next: GrantSelection): boolean {
+  if (!prev) return true
+  if (next.manage && !prev.manage) return true
+  if (next.readOnly === false && prev.readOnly) return true
+  if (next.hidePasswords === false && prev.hidePasswords) return true
+  return false
+}
+
 /**
- * Manage grants on collections (to a member or a group). `kept` lists collections where the
- * receiver already holds Manage access, which stay allowed.
+ * Granting `accessAll` (to a member or a group) when `allowAdminAccessToAllCollectionItems` is
+ * off requires the actor to hold `accessAll` themselves.
+ */
+export async function assertAccessAllGrantAllowed(db: Db, grantor: Grantor, orgUuid: string) {
+  if (!(await adminAccessRestricted(db, orgUuid))) return
+  if (!grantor.userUuid) throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+  const ua = await loadUserAccess(db, grantor.userUuid)
+  if (!ua.accessAllOrgs.has(orgUuid)) {
+    throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+  }
+}
+
+/**
+ * Collection grants (to a member or a group).
+ * - For non-admins, checks PAM covered collections for new Manage grants.
+ * - When `allowAdminAccessToAllCollectionItems` is off, requires the actor to hold Manage access
+ *   for every new or escalated collection grant (not only Manage ones).
  */
 export async function assertManageGrantsAllowed(
   db: Db,
   grantor: Grantor,
   orgUuid: string,
-  grants: { id: string; manage: boolean }[],
-  kept: Set<string> = new Set(),
+  grants: GrantSelection[],
+  kept: Set<string> | Map<string, Access> = new Set(),
 ) {
-  if (grantor.admin) return
-  await assertOwnManage(
-    db,
-    grantor,
-    orgUuid,
-    grants.filter((s) => s.manage && !kept.has(s.id)).map((s) => s.id),
-  )
+  if (!grantor.admin) {
+    const keptManage = (id: string) =>
+      kept instanceof Map ? kept.get(id)?.manage === true : kept.has(id)
+    await assertOwnManage(
+      db,
+      grantor,
+      orgUuid,
+      grants.filter((s) => s.manage && !keptManage(s.id)).map((s) => s.id),
+    )
+  }
+  if (grantor.userUuid && (await adminAccessRestricted(db, orgUuid))) {
+    const escalated = grants
+      .filter((s) => (kept instanceof Map ? isEscalatedGrant(kept.get(s.id), s) : !kept.has(s.id)))
+      .map((s) => s.id)
+    await assertOwnManageAll(db, grantor, orgUuid, escalated)
+  }
 }
 
 /**
- * Members that join groups, or groups that gain members: the Manage access of each group reaches
- * the new member. `alreadyIn` lists groups the member is in now, which stay allowed. To add
- * members to one group, pass `[groupUuid]` and call only when a member is new.
+ * Members that join groups, or groups that gain members: the group's grants reach the new member.
+ * `alreadyIn` lists groups the member is in now, which stay allowed.
  */
 export async function assertGroupJoinAllowed(
   db: Db,
@@ -129,57 +199,116 @@ export async function assertGroupJoinAllowed(
   groupIds: string[],
   alreadyIn: Set<string> = new Set(),
 ) {
-  if (grantor.admin) return
+  const restricted = grantor.userUuid !== null && (await adminAccessRestricted(db, orgUuid))
+  if (grantor.admin && !restricted) return
   const fresh = [...new Set(groupIds)].filter((g) => !alreadyIn.has(g))
   if (fresh.length === 0) return
   const manage: string[] = []
+  const allCols: string[] = []
   let accessAll = false
   for (let i = 0; i < fresh.length; i += BATCH) {
     const part = fresh.slice(i, i + BATCH)
     const rows = await db
-      .select({ id: schema.collectionsGroups.collectionUuid })
+      .select({
+        id: schema.collectionsGroups.collectionUuid,
+        manage: schema.collectionsGroups.manage,
+      })
       .from(schema.collectionsGroups)
-      .where(
-        and(
-          inArray(schema.collectionsGroups.groupUuid, part),
-          eq(schema.collectionsGroups.manage, true),
-        ),
-      )
-    manage.push(...rows.map((r) => r.id))
+      .where(inArray(schema.collectionsGroups.groupUuid, part))
+    for (const r of rows) {
+      allCols.push(r.id)
+      if (r.manage) manage.push(r.id)
+    }
     const all = await db
       .select({ id: schema.groups.uuid })
       .from(schema.groups)
       .where(and(inArray(schema.groups.uuid, part), eq(schema.groups.accessAll, true)))
     if (all.length) accessAll = true
   }
-  // An access-all group holds Manage access on every collection of the organisation.
-  const ids = accessAll ? [...(await coveredCollections(db, orgUuid))] : manage
-  await assertOwnManage(db, grantor, orgUuid, ids)
+  if (!grantor.admin) {
+    // An access-all group holds Manage access on every collection of the organisation.
+    const ids = accessAll ? [...(await coveredCollections(db, orgUuid))] : manage
+    await assertOwnManage(db, grantor, orgUuid, ids)
+  }
+  if (restricted) {
+    const ua = await loadUserAccess(db, grantor.userUuid as string)
+    if (accessAll && !ua.accessAllOrgs.has(orgUuid)) {
+      throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+    }
+    for (const id of new Set(allCols)) {
+      if (collectionAccess(ua, orgUuid, id)?.manage !== true) {
+        throw new ApiError(403, COLLECTION_MANAGE_DENIED)
+      }
+    }
+  }
 }
 
 /**
- * A restore turns the stored grants of a revoked member on again: their direct Manage grants, the
- * groups they belong to, and access to every collection (`accessAll`). The grantor needs the same
- * authority as for a new grant, so a non-admin cannot restore an account that an admin once gave
- * Manage access to a covered collection.
+ * A restore turns the stored grants of a revoked member on again: their direct grants, the groups
+ * they belong to, and access to every collection (`accessAll`). The grantor needs the same
+ * authority as for a new grant.
  */
 export async function assertRestoreAllowed(db: Db, grantor: Grantor, member: Member) {
-  if (grantor.admin) return
   const orgUuid = member.organizationUuid
+  const restricted = grantor.userUuid !== null && (await adminAccessRestricted(db, orgUuid))
+  if (grantor.admin && !restricted) return
   if (member.accessAll) {
-    await assertOwnManage(db, grantor, orgUuid, [...(await coveredCollections(db, orgUuid))])
+    if (!grantor.admin) {
+      await assertOwnManage(db, grantor, orgUuid, [...(await coveredCollections(db, orgUuid))])
+    }
+    if (restricted) {
+      await assertAccessAllGrantAllowed(db, grantor, orgUuid)
+    }
   }
-  const held = await memberManageGrants(db, member.uuid)
+  const direct = await memberGrants(db, member.uuid)
   await assertManageGrantsAllowed(
     db,
     grantor,
     orgUuid,
-    [...held].map((id) => ({ id, manage: true })),
+    [...direct.entries()].map(([id, a]) => ({ id, ...a })),
   )
   await assertGroupJoinAllowed(db, grantor, orgUuid, [...(await memberGroups(db, member.uuid))])
 }
 
-/** Collections where a member holds a direct Manage grant now (the `kept` set of an update). */
+/** All direct collection grants a member holds now (the `kept` map of an update). */
+export async function memberGrants(db: Db, memberUuid: string): Promise<Map<string, Access>> {
+  const rows = await db
+    .select({
+      id: schema.usersCollections.collectionUuid,
+      readOnly: schema.usersCollections.readOnly,
+      hidePasswords: schema.usersCollections.hidePasswords,
+      manage: schema.usersCollections.manage,
+    })
+    .from(schema.usersCollections)
+    .where(eq(schema.usersCollections.organizationUserUuid, memberUuid))
+  return new Map(
+    rows.map((r) => [
+      r.id,
+      { readOnly: r.readOnly, hidePasswords: r.hidePasswords, manage: r.manage },
+    ]),
+  )
+}
+
+/** All collection grants a group holds now (the `kept` map of an update). */
+export async function groupGrants(db: Db, groupUuid: string): Promise<Map<string, Access>> {
+  const rows = await db
+    .select({
+      id: schema.collectionsGroups.collectionUuid,
+      readOnly: schema.collectionsGroups.readOnly,
+      hidePasswords: schema.collectionsGroups.hidePasswords,
+      manage: schema.collectionsGroups.manage,
+    })
+    .from(schema.collectionsGroups)
+    .where(eq(schema.collectionsGroups.groupUuid, groupUuid))
+  return new Map(
+    rows.map((r) => [
+      r.id,
+      { readOnly: r.readOnly, hidePasswords: r.hidePasswords, manage: r.manage },
+    ]),
+  )
+}
+
+/** Collections where a member holds a direct Manage grant now. */
 export async function memberManageGrants(db: Db, memberUuid: string): Promise<Set<string>> {
   const rows = await db
     .select({ id: schema.usersCollections.collectionUuid })

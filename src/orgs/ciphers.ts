@@ -2,7 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm'
 import type { Db } from '../db'
 import { schema } from '../db'
 import { ApiError } from '../errors'
-import { chunk, cipherJson } from '../vault/ciphers'
+import { chunk, cipherJson, stillAt } from '../vault/ciphers'
 import {
   collectionAccess,
   isAdminRole,
@@ -163,6 +163,47 @@ export function setUserStateStatement(
     })
 }
 
+/** Like `setUserStateStatement`, guarded by the cipher carrying revision `ts`. */
+export function setUserStateStatementsIfAt(
+  db: Db,
+  userUuid: string,
+  cipherUuid: string,
+  patch: { favorite?: boolean; archivedAt?: number | null },
+  ts: number,
+) {
+  const favorite = patch.favorite ?? false
+  const archivedAt = patch.archivedAt ?? null
+  return [
+    db
+      .update(schema.cipherUserState)
+      .set(patch)
+      .where(
+        and(
+          eq(schema.cipherUserState.userUuid, userUuid),
+          eq(schema.cipherUserState.cipherUuid, cipherUuid),
+          stillAt(cipherUuid, ts),
+        ),
+      ),
+    db.insert(schema.cipherUserState).select(
+      db
+        .select({
+          userUuid: sql<string>`${userUuid}`.as('user_uuid'),
+          cipherUuid: sql<string>`${cipherUuid}`.as('cipher_uuid'),
+          favorite: sql<boolean>`${favorite ? 1 : 0}`.as('favorite'),
+          archivedAt: sql<number | null>`${archivedAt}`.as('archived_at'),
+        })
+        .from(schema.ciphers)
+        .where(
+          and(
+            eq(schema.ciphers.uuid, cipherUuid),
+            eq(schema.ciphers.updatedAt, ts),
+            sql`not exists (select 1 from cipher_user_state where user_uuid = ${userUuid} and cipher_uuid = ${cipherUuid})`,
+          ),
+        ),
+    ),
+  ]
+}
+
 /** The user's own folder for each cipher; folders are private even when ciphers are shared. */
 export async function folderLinks(db: Db, userUuid: string): Promise<Map<string, string>> {
   const rows = await db
@@ -311,6 +352,25 @@ export async function linkedCollections(db: Db, cipherUuid: string): Promise<str
   return rows.map((r) => r.id)
 }
 
+/** Collection ids for many ciphers, loaded in chunks. */
+export async function linkedCollectionsByCipher(
+  db: Db,
+  cipherIds: string[],
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>()
+  for (const part of chunk([...new Set(cipherIds)])) {
+    const rows = await db
+      .select({
+        cipher: schema.ciphersCollections.cipherUuid,
+        id: schema.ciphersCollections.collectionUuid,
+      })
+      .from(schema.ciphersCollections)
+      .where(inArray(schema.ciphersCollections.cipherUuid, part))
+    for (const r of rows) out.set(r.cipher, [...(out.get(r.cipher) ?? []), r.id])
+  }
+  return out
+}
+
 /** The user's access to an organisation item, or null when they cannot see it. */
 export async function accessToCipher(
   db: Db,
@@ -328,12 +388,16 @@ export async function accessToCipher(
 }
 
 /** Full access, as held by members who may manage every item (admin endpoints). */
-export async function adminItemAccess(db: Db, cipher: CipherRecord): Promise<ItemAccess> {
+export async function adminItemAccess(
+  db: Db,
+  cipher: CipherRecord,
+  linked?: string[],
+): Promise<ItemAccess> {
   return {
     edit: true,
     viewPassword: true,
     manage: true,
-    collectionIds: await linkedCollections(db, cipher.uuid),
+    collectionIds: linked ?? (await linkedCollections(db, cipher.uuid)),
   }
 }
 
@@ -347,8 +411,9 @@ export async function adminItemAccessFor(
   member: Member,
   cipher: CipherRecord,
   loaded?: UserAccess,
+  linked?: string[],
 ): Promise<ItemAccess> {
-  const full = await adminItemAccess(db, cipher)
+  const full = await adminItemAccess(db, cipher, linked)
   if (isAdminRole(member)) return full
   // Callers that handle many items load the member's access once and pass it in.
   const ua = loaded ?? (await loadUserAccess(db, userUuid))
@@ -415,6 +480,45 @@ export function userFolderStatements(
     )
   return folderId
     ? [unlink, db.insert(schema.foldersCiphers).values({ cipherUuid, folderUuid: folderId })]
+    : [unlink]
+}
+
+/** Like `userFolderStatements`, guarded by the cipher carrying revision `ts`. */
+export function userFolderStatementsIfAt(
+  db: Db,
+  userUuid: string,
+  cipherUuid: string,
+  folderId: string | null,
+  ts: number,
+) {
+  const unlink = db
+    .delete(schema.foldersCiphers)
+    .where(
+      and(
+        eq(schema.foldersCiphers.cipherUuid, cipherUuid),
+        inArray(
+          schema.foldersCiphers.folderUuid,
+          db
+            .select({ id: schema.folders.uuid })
+            .from(schema.folders)
+            .where(eq(schema.folders.userUuid, userUuid)),
+        ),
+        stillAt(cipherUuid, ts),
+      ),
+    )
+  return folderId
+    ? [
+        unlink,
+        db.insert(schema.foldersCiphers).select(
+          db
+            .select({
+              cipherUuid: sql<string>`${cipherUuid}`.as('cipher_uuid'),
+              folderUuid: sql<string>`${folderId}`.as('folder_uuid'),
+            })
+            .from(schema.ciphers)
+            .where(and(eq(schema.ciphers.uuid, cipherUuid), eq(schema.ciphers.updatedAt, ts))),
+        ),
+      ]
     : [unlink]
 }
 

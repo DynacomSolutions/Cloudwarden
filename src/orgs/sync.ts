@@ -1,6 +1,6 @@
 import type { Db } from '../db'
 import type { Bindings } from '../env'
-import { attachmentsByCipher } from '../vault/attachments'
+import { orgAttachmentsByCipher } from '../vault/attachments'
 import { listAccessibleCollections, loadUserAccess } from './access'
 import { listOrgCipherRows, orgCipherJson } from './ciphers'
 import { listUserPolicies, policyJson } from './policies'
@@ -14,14 +14,21 @@ export async function orgSyncData(env: Bindings, db: Db, userUuid: string) {
     listOrgCipherRows(db, userUuid, ua),
     listUserPolicies(db, userUuid),
   ])
-  const attachments = await attachmentsByCipher(
-    env,
-    db,
-    ciphers.map((r) => r.cipher.uuid),
-  )
+  const visible = new Set(ciphers.filter((r) => !r.access.restricted).map((r) => r.cipher.uuid))
+  const attachments =
+    visible.size > 0
+      ? await orgAttachmentsByCipher(
+          env,
+          db,
+          ua.members.map((m) => m.organizationUuid),
+          visible,
+        )
+      : new Map()
   return {
     collections: collections.map((r) => collectionDetailsJson(r.collection, r.access)),
-    ciphers: ciphers.map((r) => orgCipherJson(r, attachments.get(r.cipher.uuid) ?? null)),
+    ciphers: ciphers.map((r) =>
+      orgCipherJson(r, r.access.restricted ? null : (attachments.get(r.cipher.uuid) ?? null)),
+    ),
     policies: policies.map(policyJson),
   }
 }

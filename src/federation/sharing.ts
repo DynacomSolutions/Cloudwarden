@@ -804,6 +804,11 @@ export async function updateExternalAccess(
   const row = await grantee(c, orgUuid, collectionUuid, memberUuid)
   await runBatch(db, [
     ...upsertGrant(c, memberUuid, collectionUuid, access),
+    eventStatement(db, c, {
+      type: EventType.CollectionUpdated,
+      organizationUuid: orgUuid,
+      collectionUuid,
+    }),
     bumpOrgRevision(db, orgUuid, Date.now()),
   ])
   if (row.m.userUuid) {

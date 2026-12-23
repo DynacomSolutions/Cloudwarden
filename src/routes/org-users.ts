@@ -47,13 +47,15 @@ import { assertOrgKeys, resetPasswordPolicy } from '../orgs/recovery'
 import { assertSeatsAvailable } from '../orgs/subscription'
 import { authOnce, batch } from '../orgs/util'
 import {
+  assertAccessAllGrantAllowed,
   assertGroupJoinAllowed,
   assertManageGrantsAllowed,
   assertRestoreAllowed,
+  COLLECTION_MANAGE_DENIED,
   COVERED_MANAGE_DENIED,
   grantorOf,
+  memberGrants,
   memberGroups,
-  memberManageGrants,
 } from '../pam/manage-guard'
 import { activeSso } from '../sso/config'
 import { parseBody } from '../validation'
@@ -276,7 +278,8 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
   if (groupIds.length) await assertIdsInOrg(db, 'group', orgUuid, groupIds)
   // A new member never receives Manage access on a covered collection from a non-admin (PAM).
   const grantor = grantorOf(actor)
-  if (!body.accessAll) await assertManageGrantsAllowed(db, grantor, orgUuid, collections)
+  if (body.accessAll) await assertAccessAllGrantAllowed(db, grantor, orgUuid)
+  else await assertManageGrantsAllowed(db, grantor, orgUuid, collections)
   await assertGroupJoinAllowed(db, grantor, orgUuid, groupIds)
 
   const emails = [...new Set(body.emails.map(normalizeEmail))]
@@ -860,20 +863,38 @@ const removeOp: Op = async (c, db, actor, target) => {
 
 async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, number>) {
   const db = createDb(c.env.DB)
-  const actor = await requirePermission(db, c.var.user.uuid, org(c), 'manageUsers')
+  const orgUuid = org(c)
+  const actor = await requirePermission(db, c.var.user.uuid, orgUuid, 'manageUsers')
+  const targets = new Map<string, Member>()
+  for (const part of chunk([...new Set(ids)])) {
+    const rows = await db
+      .select()
+      .from(schema.usersOrganizations)
+      .where(
+        and(
+          eq(schema.usersOrganizations.organizationUuid, orgUuid),
+          inArray(schema.usersOrganizations.uuid, part),
+        ),
+      )
+    for (const r of rows) targets.set(r.uuid, r)
+  }
   const out: { id: string; error: string | null }[] = []
   const statements: unknown[] = []
   for (const id of ids) {
     try {
-      statements.push(...(await op(c, db, actor, await getTarget(db, org(c), id))))
+      const target = targets.get(id)
+      if (!target) throw new ApiError(404, 'User not found.')
+      statements.push(...(await op(c, db, actor, target)))
       out.push({ id, error: null })
     } catch (e) {
       if (!(e instanceof ApiError)) throw e
-      if (e.message === COVERED_MANAGE_DENIED) statuses?.set(id, e.status)
+      if (e.message === COVERED_MANAGE_DENIED || e.message === COLLECTION_MANAGE_DENIED) {
+        statuses?.set(id, e.status)
+      }
       out.push({ id, error: e.message })
     }
   }
-  statements.push(bumpOrgRevision(db, org(c), Date.now()))
+  statements.push(bumpOrgRevision(db, orgUuid, Date.now()))
   await batch(db, statements)
   return out
 }
@@ -1052,28 +1073,29 @@ const updateMember = async (c: Ctx) => {
       collections.map((s) => s.id),
     )
   if (groupIds.length) await assertIdsInOrg(db, 'group', orgUuid, groupIds)
-  // New Manage grants on covered collections, and new groups that hold them, need own Manage
-  // access (PAM). Grants and groups the member holds already stay allowed.
-  if (!isAdminRole(actor)) {
-    const grantor = grantorOf(actor)
-    if (body.collections !== undefined && body.accessAll !== true) {
-      await assertManageGrantsAllowed(
-        db,
-        grantor,
-        orgUuid,
-        collections,
-        await memberManageGrants(db, target.uuid),
-      )
-    }
-    if (body.groups != null) {
-      await assertGroupJoinAllowed(
-        db,
-        grantor,
-        orgUuid,
-        groupIds,
-        await memberGroups(db, target.uuid),
-      )
-    }
+  // New or escalated collection grants, `accessAll`, and new groups need own Manage access
+  // (PAM for non-admins, and all collections when `allowAdminAccessToAllCollectionItems` is off).
+  const grantor = grantorOf(actor)
+  if (body.accessAll === true && !target.accessAll) {
+    await assertAccessAllGrantAllowed(db, grantor, orgUuid)
+  }
+  if (body.collections !== undefined && body.accessAll !== true) {
+    await assertManageGrantsAllowed(
+      db,
+      grantor,
+      orgUuid,
+      collections,
+      await memberGrants(db, target.uuid),
+    )
+  }
+  if (body.groups != null) {
+    await assertGroupJoinAllowed(
+      db,
+      grantor,
+      orgUuid,
+      groupIds,
+      await memberGroups(db, target.uuid),
+    )
   }
   const now = Date.now()
   const accessAll = body.accessAll === true

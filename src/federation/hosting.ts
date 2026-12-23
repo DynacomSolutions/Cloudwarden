@@ -30,7 +30,12 @@ import {
   type Selection,
   VALID_ROLES,
 } from '../orgs/members'
-import { listUserPolicies, policyJson, twoFactorRequired } from '../orgs/policies'
+import {
+  assertSingleOrgCompliant,
+  listUserPolicies,
+  policyJson,
+  twoFactorRequired,
+} from '../orgs/policies'
 import { assertSeatsAvailable } from '../orgs/subscription'
 import { collectionDetailsJson, profileOrganizations } from '../orgs/views'
 import { assertGroupJoinAllowed, assertManageGrantsAllowed, grantorOf } from '../pam/manage-guard'
@@ -463,6 +468,7 @@ export async function acceptFederatedInvite(
   if (byEmail && byEmail.uuid !== body.userId) {
     throw new ApiError(409, 'This address already has an account on the hosting instance.')
   }
+  await assertSingleOrgCompliant(db, body.userId, row.m.organizationUuid, row.m.atype)
   const now = Date.now()
   const statements: unknown[] = []
   if (!byId) {

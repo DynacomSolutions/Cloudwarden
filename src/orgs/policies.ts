@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, ne, sql } from 'drizzle-orm'
 import type { Db } from '../db'
 import { schema } from '../db'
 import { ApiError } from '../errors'
@@ -251,6 +251,57 @@ export async function enabledPolicy(db: Db, orgUuid: string, type: number) {
     )
     .limit(1)
   return p
+}
+
+/**
+ * Throws when joining `orgUuid` (or creating an organisation when `orgUuid` is null) breaks the
+ * Single Organization policy of either the target organisation or another active organisation the
+ * user already belongs to. Owners and admins are exempt from a Single Organization policy on the
+ * organisation where they hold that role.
+ */
+export async function assertSingleOrgCompliant(
+  db: Db,
+  userUuid: string,
+  orgUuid: string | null,
+  targetRole: number = Role.User,
+) {
+  const others = await db
+    .select({
+      orgUuid: schema.usersOrganizations.organizationUuid,
+      type: schema.usersOrganizations.atype,
+    })
+    .from(schema.usersOrganizations)
+    .where(
+      and(
+        eq(schema.usersOrganizations.userUuid, userUuid),
+        inArray(schema.usersOrganizations.status, [Status.Accepted, Status.Confirmed]),
+        ...(orgUuid ? [ne(schema.usersOrganizations.organizationUuid, orgUuid)] : []),
+      ),
+    )
+  if (others.length === 0) return
+  if (
+    orgUuid !== null &&
+    targetRole !== Role.Owner &&
+    targetRole !== Role.Admin &&
+    (await enabledPolicy(db, orgUuid, PolicyType.SingleOrg))
+  ) {
+    throw new ApiError(
+      400,
+      'Member cannot join this organization vault until they leave all other organization vaults.',
+    )
+  }
+  for (const o of others) {
+    if (
+      o.type !== Role.Owner &&
+      o.type !== Role.Admin &&
+      (await enabledPolicy(db, o.orgUuid, PolicyType.SingleOrg))
+    ) {
+      throw new ApiError(
+        400,
+        "Member cannot join this organization's vault because they are a member of another organization which forbids it.",
+      )
+    }
+  }
 }
 
 /**

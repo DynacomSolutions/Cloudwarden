@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -13,6 +13,7 @@ import { authOnce, batch } from '../orgs/util'
 import { groupJson, selectionJson } from '../orgs/views'
 import { assertManageGrantsAllowed, grantorOf } from '../pam/manage-guard'
 import { parseBody } from '../validation'
+import { chunk } from '../vault/ciphers'
 
 export const groupsRouter = new Hono<Env>()
 groupsRouter.use('/api/organizations/*', authOnce)
@@ -94,11 +95,10 @@ async function assertJoinAllowed(
   )
 }
 
-async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
-  const cols = await db
-    .select()
-    .from(schema.collectionsGroups)
-    .where(eq(schema.collectionsGroups.groupUuid, g.uuid))
+function formatGroupDetails(
+  g: typeof schema.groups.$inferSelect,
+  cols: (typeof schema.collectionsGroups.$inferSelect)[],
+) {
   return {
     ...groupJson(g),
     object: 'groupDetails',
@@ -110,6 +110,14 @@ async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
       }),
     ),
   }
+}
+
+async function groupDetails(db: Db, g: typeof schema.groups.$inferSelect) {
+  const cols = await db
+    .select()
+    .from(schema.collectionsGroups)
+    .where(eq(schema.collectionsGroups.groupUuid, g.uuid))
+  return formatGroupDetails(g, cols)
 }
 
 groupsRouter.get('/api/organizations/:orgId/groups', async (c) => {
@@ -124,11 +132,22 @@ groupsRouter.get('/api/organizations/:orgId/groups', async (c) => {
 groupsRouter.get('/api/organizations/:orgId/groups/details', async (c) => {
   await guard(c)
   const db = createDb(c.env.DB)
-  const rows = await db
-    .select()
-    .from(schema.groups)
-    .where(eq(schema.groups.organizationUuid, org(c)))
-  return c.json(list(await Promise.all(rows.map((g) => groupDetails(db, g)))))
+  const orgUuid = org(c)
+  const [rows, grants] = await Promise.all([
+    db.select().from(schema.groups).where(eq(schema.groups.organizationUuid, orgUuid)),
+    db
+      .select({ grant: schema.collectionsGroups })
+      .from(schema.collectionsGroups)
+      .innerJoin(schema.groups, eq(schema.groups.uuid, schema.collectionsGroups.groupUuid))
+      .where(eq(schema.groups.organizationUuid, orgUuid)),
+  ])
+  const byGroup = new Map<string, (typeof schema.collectionsGroups.$inferSelect)[]>()
+  for (const { grant } of grants) {
+    const existing = byGroup.get(grant.groupUuid)
+    if (existing) existing.push(grant)
+    else byGroup.set(grant.groupUuid, [grant])
+  }
+  return c.json(list(rows.map((g) => formatGroupDetails(g, byGroup.get(g.uuid) ?? []))))
 })
 
 groupsRouter.delete('/api/organizations/:orgId/groups', async (c) => {
@@ -138,7 +157,9 @@ groupsRouter.delete('/api/organizations/:orgId/groups', async (c) => {
   await assertIdsInOrg(db, 'group', org(c), ids)
   await batch(db, [
     bumpOrgRevision(db, org(c), Date.now()),
-    ...ids.map((id) => db.delete(schema.groups).where(eq(schema.groups.uuid, id))),
+    ...chunk([...new Set(ids)]).map((part) =>
+      db.delete(schema.groups).where(inArray(schema.groups.uuid, part)),
+    ),
     ...ids.map((id) =>
       eventStatement(db, c, {
         type: EventType.GroupDeleted,

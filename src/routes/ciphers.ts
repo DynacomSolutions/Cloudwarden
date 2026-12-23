@@ -323,7 +323,7 @@ ciphers.post('/api/ciphers/purge', rateLimit('purge', 10), async (c) => {
 ciphers.get('/api/ciphers', async (c) => {
   const db = createDb(c.env.DB)
   const rows = await listCipherRows(db, c.var.user.uuid)
-  return c.json(list(await cipherResponses(c.env, db, rows)))
+  return c.json(list(await cipherResponses(c.env, db, rows, c.var.user.uuid)))
 })
 
 ciphers.get('/api/ciphers/:id', (c) => respond(c, c.req.param('id')))

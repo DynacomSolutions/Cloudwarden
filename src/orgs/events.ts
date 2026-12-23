@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lt, lte, or, type SQL } from 'drizzle-orm'
+import { and, desc, eq, gte, lt, lte, or, type SQL, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { fromB64u, toB64u, utf8 } from '../auth/crypto'
 import type { Db } from '../db'
@@ -69,6 +69,67 @@ export function eventStatement(
     ipAddress: meta.ipAddress,
     eventDate: e.date ?? Date.now(),
   })
+}
+
+/** Like `eventStatement`, but inserts only when `cipherUuid` carries revision `ts`. */
+export function eventStatementIf(
+  db: Db,
+  c: Context<Env>,
+  e: EventInput,
+  cipherUuid: string,
+  ts: number,
+  actor: string | null = c.var.user?.uuid ?? null,
+) {
+  const meta = requestMeta(c)
+  const uuid = crypto.randomUUID()
+  const eventType = e.type
+  const userUuid = e.userUuid ?? null
+  const organizationUuid = e.organizationUuid ?? null
+  const eventCipherUuid = e.cipherUuid ?? null
+  const collectionUuid = e.collectionUuid ?? null
+  const groupUuid = e.groupUuid ?? null
+  const policyUuid = e.policyUuid ?? null
+  const organizationUserUuid = e.organizationUserUuid ?? null
+  const actingUserUuid = e.actingUserUuid ?? actor
+  const secretUuid = e.secretUuid ?? null
+  const projectUuid = e.projectUuid ?? null
+  const serviceAccountUuid = e.serviceAccountUuid ?? null
+  const grantedServiceAccountUuid = e.grantedServiceAccountUuid ?? null
+  const sendUuid = e.sendUuid ?? null
+  const systemUser = e.systemUser ?? null
+  const deviceType = e.deviceType ?? meta.deviceType
+  const ipAddress = meta.ipAddress
+  const eventDate = e.date ?? Date.now()
+  return db.insert(schema.events).select(
+    db
+      .select({
+        uuid: sql<string>`${uuid}`.as('uuid'),
+        eventType: sql<number>`${eventType}`.as('event_type'),
+        userUuid: sql<string | null>`${userUuid}`.as('user_uuid'),
+        organizationUuid: sql<string | null>`${organizationUuid}`.as('organization_uuid'),
+        cipherUuid: sql<string | null>`${eventCipherUuid}`.as('cipher_uuid'),
+        collectionUuid: sql<string | null>`${collectionUuid}`.as('collection_uuid'),
+        groupUuid: sql<string | null>`${groupUuid}`.as('group_uuid'),
+        policyUuid: sql<string | null>`${policyUuid}`.as('policy_uuid'),
+        organizationUserUuid: sql<string | null>`${organizationUserUuid}`.as(
+          'organization_user_uuid',
+        ),
+        actingUserUuid: sql<string | null>`${actingUserUuid}`.as('acting_user_uuid'),
+        secretUuid: sql<string | null>`${secretUuid}`.as('secret_uuid'),
+        projectUuid: sql<string | null>`${projectUuid}`.as('project_uuid'),
+        serviceAccountUuid: sql<string | null>`${serviceAccountUuid}`.as('service_account_uuid'),
+        grantedServiceAccountUuid: sql<string | null>`${grantedServiceAccountUuid}`.as(
+          'granted_service_account_uuid',
+        ),
+        sendUuid: sql<string | null>`${sendUuid}`.as('send_uuid'),
+        systemUser: sql<number | null>`${systemUser}`.as('system_user'),
+        deviceType: sql<number | null>`${deviceType}`.as('device_type'),
+        ipAddress: sql<string | null>`${ipAddress}`.as('ip_address'),
+        eventDate: sql<number>`${eventDate}`.as('event_date'),
+      })
+      .from(schema.ciphers)
+      .where(and(eq(schema.ciphers.uuid, cipherUuid), eq(schema.ciphers.updatedAt, ts))),
+  )
 }
 
 /** What `userEventStatements` can add to the rows it writes. */

@@ -142,9 +142,11 @@ export const scheduled = async (
       log('error', 'gh_actions_sync.prune_failed', { errorKind: errorKind(err) }, env)
     }
     // Continue any multi-invocation backup checkpointed on an earlier trigger.
-    if (!doBackup) {
+    // Skip during 03:xx UTC because the daily backup cron (17 3 * * *) runs at 03:17 UTC.
+    const scheduledDate = new Date(controller.scheduledTime)
+    if (!doBackup && scheduledDate.getUTCHours() !== 3) {
       try {
-        await resumeBackupIfPending(env, new Date(controller.scheduledTime))
+        await resumeBackupIfPending(env, scheduledDate)
       } catch (err) {
         log('error', 'backup.resume_failed', { errorKind: errorKind(err) }, env)
       }

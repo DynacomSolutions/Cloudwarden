@@ -4,13 +4,22 @@
 import { env } from 'cloudflare:workers'
 import { eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { insertStatement } from '../scripts/restore-backup.mjs'
 import {
   BACKUP_CHECKPOINT_KEY,
   BACKUP_CRON,
+  BACKUP_LOCK_KEY,
   type BackupCheckpoint,
+  exportDatabaseStep,
+  isValidBackupPrefix,
+  MAX_QUERIES_PER_HOURLY_RESUME,
+  MAX_QUERIES_PER_RUN,
+  MAX_STEP_MS,
   PAGE_SIZE,
+  pageSizeForTable,
   resumeBackupIfPending,
   runBackup,
+  WIDE_TABLE_PAGE_SIZE,
 } from '../src/backup'
 import { createDb, schema } from '../src/db'
 import { deliverIntegrations } from '../src/integrations/deliver'
@@ -310,10 +319,20 @@ describe('F-20: scalable and resumable backup pagination', () => {
   afterAll(async () => {
     await env.DB.exec(`DROP TABLE IF EXISTS ${TEST_TABLE}`)
     await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
   })
 
-  it('uses an increased default PAGE_SIZE of 2000 rows', () => {
+  it('uses PAGE_SIZE 2000 for narrow tables and WIDE_TABLE_PAGE_SIZE 200 for wide tables', () => {
     expect(PAGE_SIZE).toBe(2000)
+    expect(WIDE_TABLE_PAGE_SIZE).toBe(200)
+    expect(MAX_QUERIES_PER_RUN).toBe(600)
+    expect(MAX_QUERIES_PER_HOURLY_RESUME).toBe(400)
+    expect(MAX_STEP_MS).toBe(20_000)
+    expect(pageSizeForTable('events')).toBe(2000)
+    expect(pageSizeForTable('ciphers')).toBe(200)
+    expect(pageSizeForTable('users')).toBe(200)
+    expect(pageSizeForTable('sm_secrets')).toBe(200)
+    expect(pageSizeForTable('ciphers', 100)).toBe(100)
   })
 
   it('checkpoints when hitting a low query cap and completes cleanly across invocations with all rows intact', async () => {
@@ -454,5 +473,262 @@ describe('F-20: scalable and resumable backup pagination', () => {
 
     const remaining = await db.select({ uuid: schema.events.uuid }).from(schema.events)
     expect(remaining.map((r) => r.uuid)).toEqual([recentId])
+  })
+
+  it('prevents concurrent exportDatabaseStep calls from corrupting parts or manifest via R2 lease and nonced prefixes', async () => {
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const now = new Date('2026-12-24T03:17:00Z')
+
+    // Launch two concurrent exportDatabaseStep calls at the exact same timestamp.
+    const [a, b] = await Promise.all([
+      exportDatabaseStep(env.DB, env.ATTACHMENTS, now, { pageSize: 200 }),
+      exportDatabaseStep(env.DB, env.ATTACHMENTS, now, { pageSize: 200 }),
+    ])
+
+    // Exactly one call acquires the R2 lease and completes; the overlapping call skips cleanly.
+    const completed = [a, b].filter((r) => r.completed)
+    const skipped = [a, b].filter((r) => !r.completed && r.skipped)
+    expect(completed).toHaveLength(1)
+    expect(skipped).toHaveLength(1)
+
+    const winner = completed[0]
+    expect(winner?.prefix).toMatch(/^backups\/2026-12-24\/run-\d+-[0-9a-f]+\/$/)
+    // Lock is released after completion.
+    expect(await env.ATTACHMENTS.get(BACKUP_LOCK_KEY)).toBeNull()
+
+    // Winner's manifest and parts remain intact and checksum-valid.
+    const manifestObj = await env.ATTACHMENTS.get(`${winner?.prefix}manifest.json`)
+    expect(manifestObj).not.toBeNull()
+    const manifest = JSON.parse((await manifestObj?.text()) ?? '{}') as {
+      tables: { name: string; rows: number; parts: { key: string; sha256: string }[] }[]
+    }
+    const t = manifest.tables.find((x) => x.name === TEST_TABLE)
+    expect(t?.rows).toBe(ROW_COUNT)
+
+    // Stale lock (>10 minutes old) is taken over cleanly.
+    await env.ATTACHMENTS.put(
+      BACKUP_LOCK_KEY,
+      JSON.stringify({ token: 'stale-owner', acquiredAt: '2026-12-24T03:00:00.000Z' }),
+    )
+    const takenOver = await exportDatabaseStep(env.DB, env.ATTACHMENTS, now, { pageSize: 200 })
+    expect(takenOver.completed).toBe(true)
+    expect(takenOver.prefix).not.toBe(winner?.prefix)
+    expect(await env.ATTACHMENTS.get(BACKUP_LOCK_KEY)).toBeNull()
+  })
+
+  it('hourly cron skips resumeBackupIfPending at 03:xx UTC and resumes at 04:xx UTC', async () => {
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const start = new Date('2026-12-24T02:17:00Z')
+    const first = await runBackup(env, start, { pageSize: 100, maxQueries: 4 })
+    expect(first.completed).toBe(false)
+    const cpBefore = await (await env.ATTACHMENTS.get(BACKUP_CHECKPOINT_KEY))?.text()
+    expect(cpBefore).toBeTruthy()
+
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext
+    // Hourly tick at 03:17 UTC must NOT resume the checkpoint (daily cron handles 03:17 UTC).
+    await scheduled(
+      {
+        scheduledTime: Date.parse('2026-12-24T03:17:00Z'),
+        cron: '17 * * * *',
+        type: 'scheduled',
+        noRetry() {},
+      } as ScheduledController,
+      env,
+      ctx,
+    )
+    const cpAfter03 = await (await env.ATTACHMENTS.get(BACKUP_CHECKPOINT_KEY))?.text()
+    expect(cpAfter03).toBe(cpBefore)
+
+    // Hourly tick at 04:17 UTC resumes and completes the checkpointed backup.
+    await scheduled(
+      {
+        scheduledTime: Date.parse('2026-12-24T04:17:00Z'),
+        cron: '17 * * * *',
+        type: 'scheduled',
+        noRetry() {},
+      } as ScheduledController,
+      env,
+      ctx,
+    )
+    expect(await env.ATTACHMENTS.get(BACKUP_CHECKPOINT_KEY)).toBeNull()
+    expect(await env.ATTACHMENTS.get(`${first.prefix}manifest.json`)).not.toBeNull()
+  })
+
+  it('restores cleanly via INSERT OR REPLACE when a row is deleted and re-inserted between backup resume steps', async () => {
+    const dupTable = 'aa_f20_dup_resume'
+    const restoreTable = 'zz_f20_dup_restore'
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    await env.DB.exec(`CREATE TABLE ${dupTable} (uuid TEXT PRIMARY KEY, payload TEXT)`)
+    await env.DB.exec(`CREATE TABLE ${restoreTable} (uuid TEXT PRIMARY KEY, payload TEXT)`)
+    try {
+      const inserts = Array.from({ length: 12 }, (_, i) =>
+        env.DB.prepare(`INSERT INTO ${dupTable} (uuid, payload) VALUES (?, ?)`).bind(
+          `row-${i + 1}`,
+          `v1-${i + 1}`,
+        ),
+      )
+      await env.DB.batch(inserts)
+
+      const start = new Date('2026-12-24T05:17:00Z')
+      // Step 1: listTables (1 query) + first page of aa_f20_dup_resume (4 rows), then checkpoint.
+      const first = await exportDatabaseStep(env.DB, env.ATTACHMENTS, start, {
+        pageSize: 4,
+        maxQueries: 2,
+      })
+      expect(first.completed).toBe(false)
+      if (!first.completed) {
+        expect(first.checkpoint?.tableNames[first.checkpoint.tableIndex]).toBe(dupTable)
+        expect(first.checkpoint?.afterRowid).toBeGreaterThan(0)
+      }
+
+      // Delete row-1 (already exported) and re-insert it with a higher rowid and updated payload.
+      await env.DB.prepare(`DELETE FROM ${dupTable} WHERE uuid = 'row-1'`).run()
+      await env.DB.prepare(`INSERT INTO ${dupTable} (uuid, payload) VALUES ('row-1', 'v2-1')`).run()
+
+      // Step 2: resume and complete the export.
+      const second = await exportDatabaseStep(
+        env.DB,
+        env.ATTACHMENTS,
+        new Date(start.getTime() + 60_000),
+        { pageSize: 200, maxQueries: 500 },
+      )
+      expect(second.completed).toBe(true)
+      if (!second.completed) return
+
+      const tableManifest = second.manifest.tables.find((t) => t.name === dupTable)
+      expect(tableManifest).toBeDefined()
+      const exportedRows: Record<string, unknown>[] = []
+      for (const part of tableManifest?.parts ?? []) {
+        exportedRows.push(...(await readJsonl(part.key)))
+      }
+      // row-1 was exported twice across resume boundaries (v1-1 then v2-1).
+      expect(exportedRows.filter((r) => r.uuid === 'row-1')).toHaveLength(2)
+
+      // Applying restore-backup's INSERT OR REPLACE statements succeeds cleanly with the latest copy.
+      const stmts = exportedRows.map((row) => insertStatement(restoreTable, row))
+      expect(stmts[0]).toMatch(/^INSERT OR REPLACE INTO /)
+      await env.DB.batch(stmts.map((sql) => env.DB.prepare(sql)))
+
+      const restored = await env.DB.prepare(
+        `SELECT uuid, payload FROM ${restoreTable} WHERE uuid = 'row-1'`,
+      ).first<{ uuid: string; payload: string }>()
+      expect(restored).toEqual({ uuid: 'row-1', payload: 'v2-1' })
+      const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${restoreTable}`).first<{
+        n: number
+      }>()
+      expect(count?.n).toBe(12)
+    } finally {
+      await env.DB.exec(`DROP TABLE IF EXISTS ${dupTable}`)
+      await env.DB.exec(`DROP TABLE IF EXISTS ${restoreTable}`)
+    }
+  })
+
+  it('checkpoints on wall-clock step budget and preserves periodic checkpoints across mid-step D1 errors', async () => {
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    const start = new Date('2026-12-24T06:17:00Z')
+
+    // Wall-clock budget: fake clock advances 15ms per check against a 25ms budget.
+    let tick = 1000
+    const clock = () => {
+      tick += 15
+      return tick
+    }
+    const timed = await exportDatabaseStep(env.DB, env.ATTACHMENTS, start, {
+      pageSize: 100,
+      maxQueries: 500,
+      maxStepMs: 25,
+      clock,
+    })
+    expect(timed.completed).toBe(false)
+    if (!timed.completed) {
+      expect(timed.skipped).toBeUndefined()
+      expect(timed.checkpoint).not.toBeNull()
+    }
+
+    // Periodic checkpointing: fail with a D1 error after writing at least one part/table, then resume.
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    let queries = 0
+    const flakyDb = {
+      prepare: (sql: string) => {
+        if (sql.includes(TEST_TABLE) && sql.includes('rowid >')) {
+          queries++
+          if (queries === 3) throw new Error('transient d1 blip')
+        }
+        return env.DB.prepare(sql)
+      },
+    } as unknown as D1Database
+
+    await expect(
+      exportDatabaseStep(flakyDb, env.ATTACHMENTS, start, {
+        pageSize: 100,
+        partBytes: 1024,
+      }),
+    ).rejects.toThrow('transient d1 blip')
+
+    // A periodic checkpoint must have been saved before the transient failure, preserving progress.
+    const savedObj = await env.ATTACHMENTS.get(BACKUP_CHECKPOINT_KEY)
+    expect(savedObj).not.toBeNull()
+    const saved = JSON.parse((await savedObj?.text()) ?? '{}') as BackupCheckpoint
+    expect(saved.completedTables.length > 0 || saved.currentParts.length > 0).toBe(true)
+
+    // Resuming on a healthy DB completes the same backup prefix cleanly with all rows intact.
+    const resumed = await exportDatabaseStep(
+      env.DB,
+      env.ATTACHMENTS,
+      new Date(start.getTime() + 60_000),
+      { pageSize: 100, partBytes: 1024 },
+    )
+    expect(resumed.completed).toBe(true)
+    expect(resumed.prefix).toBe(saved.prefix)
+    if (resumed.completed) {
+      const t = resumed.manifest.tables.find((x) => x.name === TEST_TABLE)
+      expect(t?.rows).toBe(ROW_COUNT)
+    }
+  })
+
+  it('strictly validates checkpoint prefixes and refuses to delete objects outside a valid run prefix', async () => {
+    expect(isValidBackupPrefix('backups/2026-12-24/run-1798082220/')).toBe(true)
+    expect(isValidBackupPrefix('backups/2026-12-24/run-1798082220-deadbeef/')).toBe(true)
+    expect(isValidBackupPrefix('backups/')).toBe(false)
+    expect(isValidBackupPrefix('backups/2026-12-24/')).toBe(false)
+    expect(isValidBackupPrefix('backups/../attachments/')).toBe(false)
+    expect(isValidBackupPrefix('attachments/foo/')).toBe(false)
+
+    await env.ATTACHMENTS.delete(BACKUP_CHECKPOINT_KEY)
+    await env.ATTACHMENTS.delete(BACKUP_LOCK_KEY)
+    await env.ATTACHMENTS.put('backups/keep-me-safe.txt', 'important')
+
+    // Plant an expired checkpoint with an overly broad prefix `backups/`.
+    await env.ATTACHMENTS.put(
+      BACKUP_CHECKPOINT_KEY,
+      JSON.stringify({
+        version: 2,
+        prefix: 'backups/',
+        startedAt: '2020-01-01T00:00:00.000Z',
+        updatedAt: '2020-01-01T00:00:00.000Z',
+        tableNames: ['users'],
+        tableIndex: 0,
+        afterRowid: -1,
+        completedTables: [],
+        currentParts: [],
+        currentRows: 0,
+      }),
+    )
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const res = await runBackup(env, new Date('2026-12-24T07:17:00Z'))
+      expect(res.completed).toBe(true)
+      // Invalid checkpoint was discarded without deleting objects under `backups/`.
+      expect(await env.ATTACHMENTS.get('backups/keep-me-safe.txt')).not.toBeNull()
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+      await env.ATTACHMENTS.delete('backups/keep-me-safe.txt')
+    }
   })
 })

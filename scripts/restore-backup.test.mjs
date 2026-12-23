@@ -41,7 +41,7 @@ test('escapes quotes, nulls, numbers and blobs', () => {
   const sql = insertStatement('users', { uuid: "o'brien", n: 5, x: null, b: { $blob: 'AQID' } })
   assert.equal(
     sql,
-    `INSERT INTO "users" ("uuid", "n", "x", "b") VALUES ('o''brien', 5, NULL, X'010203');`,
+    `INSERT OR REPLACE INTO "users" ("uuid", "n", "x", "b") VALUES ('o''brien', 5, NULL, X'010203');`,
   )
 })
 
@@ -59,8 +59,8 @@ test('builds ordered statements and verifies checksums', () => {
   assert.equal(stmts[0], DEFER_FK_PRAGMA)
   assert.equal(stmts.length, 6)
   // Parent table `users` must be ordered before child table `folders`.
-  const firstUser = stmts.findIndex((s) => s.startsWith('INSERT INTO "users"'))
-  const firstFolder = stmts.findIndex((s) => s.startsWith('INSERT INTO "folders"'))
+  const firstUser = stmts.findIndex((s) => s.startsWith('INSERT OR REPLACE INTO "users"'))
+  const firstFolder = stmts.findIndex((s) => s.startsWith('INSERT OR REPLACE INTO "folders"'))
   assert.ok(firstUser > 0 && firstFolder > firstUser)
   assert.equal(stmts.at(-2), 'DELETE FROM "auth_requests";')
   assert.equal(stmts.at(-1), RESET_INTEGRATION_CURSORS_SQL)
@@ -201,4 +201,59 @@ test('restores a multi-part backup with foreign keys enabled and resets integrat
     .get().cursor
   assert.equal(maxEventRowid, 5)
   assert.equal(restoredCursor, 5)
+})
+
+test('restores duplicate primary keys across resume parts cleanly keeping the latest copy', () => {
+  const now = 1_700_000_000_000
+  const userRow = JSON.stringify({
+    uuid: 'u-dup',
+    email: 'dup@example.com',
+    name: 'Dup User',
+    password_hash: 'h',
+    salt: 's',
+    password_iterations: 600000,
+    akey: 'k',
+    security_stamp: 'st',
+    created_at: now,
+    updated_at: now,
+  })
+  // Simulate a cipher deleted and re-inserted with the same UUID between backup resume steps:
+  // part 1 holds the older copy and part 2 holds the newer copy with a higher rowid.
+  const olderCipher = JSON.stringify({
+    uuid: 'c-dup',
+    user_uuid: 'u-dup',
+    organization_uuid: null,
+    atype: 1,
+    name: 'old-name',
+    data: '{"v":1}',
+    created_at: now,
+    updated_at: now,
+  })
+  const newerCipher = JSON.stringify({
+    uuid: 'c-dup',
+    user_uuid: 'u-dup',
+    organization_uuid: null,
+    atype: 1,
+    name: 'new-name',
+    data: '{"v":2}',
+    created_at: now,
+    updated_at: now + 60_000,
+  })
+  const dir = makeBackup({
+    users: [`${userRow}\n`],
+    ciphers: [`${olderCipher}\n`, `${newerCipher}\n`],
+  })
+
+  const stmts = buildStatements(dir, { migrationsDir: MIGRATIONS_DIR })
+  const db = new DatabaseSync(':memory:')
+  for (const f of readdirSync(MIGRATIONS_DIR)
+    .filter((x) => x.endsWith('.sql'))
+    .sort()) {
+    db.exec(readFileSync(join(MIGRATIONS_DIR, f), 'utf8'))
+  }
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`)
+
+  const row = db.prepare("SELECT name, data FROM ciphers WHERE uuid = 'c-dup'").get()
+  assert.deepEqual({ ...row }, { name: 'new-name', data: '{"v":2}' })
 })

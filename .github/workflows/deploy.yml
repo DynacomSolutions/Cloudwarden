@@ -76,6 +76,7 @@ jobs:
       ADMIN_ENABLED: ${{ vars.ADMIN_ENABLED }}
       SIGNUPS_ALLOWED: ${{ vars.SIGNUPS_ALLOWED }}
       FEDERATION_ENABLED: ${{ vars.FEDERATION_ENABLED }}
+      EVENT_RETENTION_DAYS: ${{ vars.EVENT_RETENTION_DAYS }}
     steps:
       - name: Mask deploy configuration
         # Tools such as the Cloudflare CLI print config values truncated (for example "Cloudwarden <noreply@exa..."),

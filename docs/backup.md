@@ -6,15 +6,20 @@ A Cron Trigger (`17 3 * * *`, daily at 03:17 UTC, set in `cloudflare.config.ts`)
 ## Layout
 
 ```
-backups/<YYYY-MM-DD>/run-<epoch seconds>/<table>.<NNNN>.jsonl   one JSON object per row, about 5 MB per part
-backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered parts, row counts, SHA-256; written last
+backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/<table>.<NNNN>.jsonl   one JSON object per row, about 5 MB per part
+backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/manifest.json          tables, ordered parts, row counts, SHA-256; written last
 ```
 
-- Tables are read in pages of 2,000 rows ordered by `rowid` and flushed to R2 as part files of about 5 MB, so memory
-  use does not grow with table size. BLOB columns are written as `{"$blob":"<base64>"}`.
-- Scheduled runs track D1 query usage and checkpoint progress to `backups/.in-progress.json` when approaching the
-  per-invocation query budget (700 queries, leaving headroom below Cloudflare's 1,000 D1 queries/invocation paid cap).
-  The hourly cron resumes any pending checkpoint until all tables finish, then writes `manifest.json`, deletes the
+- Tables are read in pages ordered by `rowid` (2,000 rows per page for narrow tables, 200 rows per page for wide
+  tables such as `ciphers`, `sends`, `organizations`, `users`, `org_integrations`, `pam_rotations` and `sm_secrets`)
+  and flushed to R2 as part files of about 5 MB, so memory use stays bounded within the Worker limit. BLOB columns are
+  written as `{"$blob":"<base64>"}`.
+- Scheduled runs hold a conditional R2 lease (`backups/.lock`, 10-minute stale expiry) and give each run a random hex
+  nonce in its directory prefix so concurrent invocations cannot overwrite or delete each other's parts. Runs track both
+  D1 query usage (600 queries on the daily run, 400 on hourly resume to leave headroom for purge and federation resync)
+  and wall-clock time (20 seconds per invocation), persisting `backups/.in-progress.json` after each completed part or
+  table flushed to R2 so mid-step timeouts or errors preserve progress. The hourly cron resumes any pending checkpoint
+  (skipping 03:xx UTC when the daily trigger runs) until all tables finish, then writes `manifest.json`, deletes the
   checkpoint and prunes expired backups. Checkpoints older than 24 hours are discarded and their incomplete parts are
   removed so a stalled run never blocks future backups.
 - Before starting the daily export, the daily trigger prunes audit events older than `EVENT_RETENTION_DAYS` (default
@@ -40,11 +45,15 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered 
 
 ## Consistency
 
-The export is not a point-in-time snapshot. Pages and tables are read at slightly different moments, so rows written
-during a run can appear in one table and not in a related one (for example a cipher whose folder link is missing).
-The restore script defers foreign key checks, but orphaned references can still fail the final commit. For a
-consistent copy use D1 Time Travel (`cf cli search "d1 time travel restore"`) and treat these exports as a portable
-fallback, ideally taken at the quiet hour the schedule uses.
+The export is not a point-in-time snapshot. Pages and tables are read at slightly different moments, and a checkpointed
+backup can span multiple hourly invocations. Rows written during a run can appear in one table and not in a related one
+(for example a cipher whose folder link is missing), and a row that is deleted and re-inserted between resume steps can
+receive a higher `rowid` and appear again in a later part. To handle resume duplicates cleanly,
+`scripts/restore-backup.mjs` emits `INSERT OR REPLACE INTO` statements so the latest exported copy wins instead of
+failing with a `UNIQUE constraint failed` error. The restore script also defers foreign key checks, though orphaned
+references can still fail the final commit. For a consistent copy use D1 Time Travel
+(`cf cli search "d1 time travel restore"`) and treat these exports as a portable fallback, ideally taken at the quiet
+hour the schedule uses.
 
 ## Security
 

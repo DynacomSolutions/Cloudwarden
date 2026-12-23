@@ -135,7 +135,7 @@ export function insertStatement(table, row) {
   if (!IDENT.test(table)) throw new Error('invalid table name in backup')
   const cols = Object.keys(row)
   for (const c of cols) if (!IDENT.test(c)) throw new Error('invalid column name in backup')
-  return `INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map((c) => sqlValue(row[c])).join(', ')});`
+  return `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map((c) => sqlValue(row[c])).join(', ')});`
 }
 
 export function tableStatements(table, jsonl) {

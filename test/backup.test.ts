@@ -50,7 +50,7 @@ describe('D1 export to R2', () => {
   it('exports all rows across pages and part files with a manifest', async () => {
     // Tiny part size forces many parts, proving no whole-table buffering.
     const { prefix, manifest } = await exportDatabase(env.DB, env.ATTACHMENTS, NOW, 100, 4096)
-    expect(prefix).toBe('backups/2026-10-01/run-1790824620/')
+    expect(prefix).toMatch(/^backups\/2026-10-01\/run-1790824620-[0-9a-f]+\/$/)
     const t = manifest.tables.find((x) => x.name === 'zz_backup_test')
     expect(t?.rows).toBe(1203)
     expect(t?.parts.length ?? 0).toBeGreaterThan(3)
@@ -238,10 +238,9 @@ describe('D1 export to R2', () => {
     }
   })
 
-  it('a rerun replaces a stale manifest and a failed run leaves no parts', async () => {
+  it('a failed run leaves no parts under its run prefix', async () => {
     const later = new Date(NOW.getTime() + 60_000)
-    const prefix = 'backups/2026-10-01/run-1790824680/'
-    await env.ATTACHMENTS.put(`${prefix}manifest.json`, 'stale')
+    const prefixBase = 'backups/2026-10-01/run-1790824680-'
     const failing = {
       prepare: (sql: string) => {
         if (sql.includes('zz_backup_test') && sql.includes('rowid >')) throw new Error('boom')
@@ -249,8 +248,7 @@ describe('D1 export to R2', () => {
       },
     } as unknown as D1Database
     await expect(exportDatabase(failing, env.ATTACHMENTS, later)).rejects.toThrow('boom')
-    expect(await env.ATTACHMENTS.get(`${prefix}manifest.json`)).toBeNull()
-    const left = (await env.ATTACHMENTS.list({ prefix })).objects.map((o) => o.key)
+    const left = (await env.ATTACHMENTS.list({ prefix: prefixBase })).objects.map((o) => o.key)
     expect(left).toEqual([])
   })
 
@@ -294,7 +292,7 @@ describe('D1 export to R2', () => {
 
   it('runBackup reports totals', async () => {
     const res = await runBackup(env, NOW)
-    expect(res.prefix).toBe('backups/2026-10-01/run-1790824620/')
+    expect(res.prefix).toMatch(/^backups\/2026-10-01\/run-1790824620-[0-9a-f]+\/$/)
     expect(res.rows).toBeGreaterThanOrEqual(1203)
   })
 })

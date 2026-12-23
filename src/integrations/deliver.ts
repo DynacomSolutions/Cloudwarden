@@ -346,7 +346,9 @@ export async function deliverIntegrations(
         sql`(exists (select 1 from events e where e.organization_uuid = ${schema.orgIntegrations.organizationUuid} and e.rowid > ${schema.orgIntegrations.cursor}) or ${schema.orgIntegrations.cursor} > (select coalesce(max(rowid), 0) from events))`,
       ),
     )
-    .orderBy(schema.orgIntegrations.nextAttemptAt, schema.orgIntegrations.lastSuccessAt)
+    .orderBy(
+      sql`max(${schema.orgIntegrations.nextAttemptAt}, coalesce(${schema.orgIntegrations.lastSuccessAt}, 0))`,
+    )
     .limit(MAX_INTEGRATIONS_PER_RUN)
   if (due.length === 0) return 0
   // Read the table-wide max rowid AFTER selecting due integrations so a brand-new integration and

@@ -1491,4 +1491,94 @@ describe('F-21: shared cron budget, PAM priority, stale GH runs and candidate or
       await db.delete(schema.smProjects).where(eq(schema.smProjects.uuid, projectId))
     }
   })
+
+  it('prioritises a recovering integration with past nextAttemptAt over recently succeeded slow webhooks', async () => {
+    const db = createDb(env.DB)
+    const now = Date.now()
+    const slow1Url = 'https://f21-starve-slow-1.example.com/hook'
+    const slow2Url = 'https://f21-starve-slow-2.example.com/hook'
+    const recoveringUrl = 'https://f21-starve-recovering.example.com/hook'
+
+    const slow1 = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Starve Slow 1',
+      config: { url: slow1Url },
+    })
+    const slow2 = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Starve Slow 2',
+      config: { url: slow2Url },
+    })
+    const recovering = await owner.json(integrationsUrl(), 'POST', {
+      type: 'webhook',
+      name: 'Wave6 Starve Recovering',
+      config: { url: recoveringUrl },
+    })
+
+    await db.insert(schema.events).values({
+      uuid: crypto.randomUUID(),
+      eventType: 1400,
+      organizationUuid: orgId,
+      eventDate: now,
+    })
+
+    await db
+      .update(schema.orgIntegrations)
+      .set({ nextAttemptAt: 0, lastSuccessAt: now - 1_000, failureCount: 0 })
+      .where(eq(schema.orgIntegrations.uuid, slow1.id))
+    await db
+      .update(schema.orgIntegrations)
+      .set({ nextAttemptAt: 0, lastSuccessAt: now - 2_000, failureCount: 0 })
+      .where(eq(schema.orgIntegrations.uuid, slow2.id))
+    await db
+      .update(schema.orgIntegrations)
+      .set({ nextAttemptAt: now - 10_000, lastSuccessAt: now - 60_000, failureCount: 2 })
+      .where(eq(schema.orgIntegrations.uuid, recovering.id))
+
+    const calledUrls: string[] = []
+    const net = fakeFetch(async (url, init) => {
+      calledUrls.push(url)
+      if (url === recoveringUrl) {
+        return new Response('ok', { status: 200 })
+      }
+      return await new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+        if (init?.signal?.aborted) {
+          onAbort()
+          return
+        }
+        init?.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    })
+
+    try {
+      const delivered = await deliverIntegrations(env, {
+        resolve: publicDns,
+        fetcher: net.fetcher,
+        now,
+        deadline: now + 1_100,
+      })
+
+      expect(delivered).toBe(1)
+      expect(calledUrls[0]).toBe(recoveringUrl)
+
+      const [updated] = await db
+        .select({
+          failureCount: schema.orgIntegrations.failureCount,
+          nextAttemptAt: schema.orgIntegrations.nextAttemptAt,
+          lastSuccessAt: schema.orgIntegrations.lastSuccessAt,
+          lastError: schema.orgIntegrations.lastError,
+        })
+        .from(schema.orgIntegrations)
+        .where(eq(schema.orgIntegrations.uuid, recovering.id))
+      expect(updated?.failureCount).toBe(0)
+      expect(updated?.nextAttemptAt).toBe(0)
+      expect(updated?.lastSuccessAt).toBe(now)
+      expect(updated?.lastError).toBeNull()
+    } finally {
+      for (const id of [slow1.id, slow2.id, recovering.id]) {
+        await owner.call(`${integrationsUrl()}/${id}`, 'DELETE')
+      }
+    }
+  })
 })

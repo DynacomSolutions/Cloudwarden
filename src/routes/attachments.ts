@@ -1,4 +1,4 @@
-import { and, count, eq, gt, isNull, lt, or } from 'drizzle-orm'
+import { and, count, eq, gt, isNull, lt, or, type SQL, sql } from 'drizzle-orm'
 import type { Context, Hono } from 'hono'
 import { z } from 'zod'
 import { changes, createDb, runBatch, schema } from '../db'
@@ -7,7 +7,7 @@ import { ApiError } from '../errors'
 import { MAX_ENC_NAME } from '../limits'
 import { PushType } from '../notifications/publish'
 import { notifyCipher } from '../notifications/vault-events'
-import { bumpOrgRevision, canManageAllCiphers, requireMember } from '../orgs/access'
+import { bumpOrgRevision, manageAll, requireMember } from '../orgs/access'
 import {
   accessToCipher,
   adminItemAccessFor,
@@ -30,12 +30,13 @@ import {
 } from '../vault/attachments'
 import {
   attachmentKey,
+  attachmentVersionKey,
   baseUrl,
   deleteBlobs,
   MAX_PENDING_PER_CIPHER,
   MAX_UPLOAD_BYTES,
-  MULTIPART_OVERHEAD,
   readBlobToken,
+  storeMultipartFormUpload,
   storeMultipartUpload,
   UPLOAD_CLAIM_TTL_MS,
   verifyBlobToken,
@@ -85,7 +86,7 @@ async function authorise(c: Ctx, cipherId: string, write: boolean, admin = false
   }
   if (admin) {
     const member = await requireMember(db, c.var.user.uuid, cipher.organizationUuid)
-    if (!canManageAllCiphers(member)) {
+    if (!(await manageAll(db, member))) {
       throw new ApiError(403, 'You do not have permission to do this.')
     }
     return restrict({
@@ -96,11 +97,11 @@ async function authorise(c: Ctx, cipherId: string, write: boolean, admin = false
   let access = await accessToCipher(db, c.var.user.uuid, cipher)
   if (!access) {
     // Owners and admins reach every item of their organisation (the admin upload's second step
-    // posts to the plain URL).
+    // posts to the plain URL) when admin access to all collection items is enabled.
     const member = await requireMember(db, c.var.user.uuid, cipher.organizationUuid).catch(
       () => null,
     )
-    if (!member || !canManageAllCiphers(member)) throw new ApiError(404, 'Cipher not found.')
+    if (!member || !(await manageAll(db, member))) throw new ApiError(404, 'Cipher not found.')
     access = await adminItemAccessFor(db, c.var.user.uuid, member, cipher)
   }
   if (access.restricted) return restrict({ cipher, access })
@@ -147,16 +148,17 @@ async function uploadData(c: Ctx, loaded: Loaded, attachmentId: string) {
 }
 
 /** Moves the cipher and revision dates forward; organisation items also move every member's. */
-function touchStatements(c: Ctx, loaded: Loaded, now: number) {
+function touchStatements(c: Ctx, loaded: Loaded, now: number, guard?: SQL) {
   const db = createDb(c.env.DB)
   const orgUuid = loaded.cipher.organizationUuid
+  const cipherWhere = eq(schema.ciphers.uuid, loaded.cipher.uuid)
   return [
     db
       .update(schema.ciphers)
       .set({ updatedAt: now })
-      .where(eq(schema.ciphers.uuid, loaded.cipher.uuid)),
-    bumpRevision(db, c.var.user.uuid, now),
-    ...(orgUuid ? [bumpOrgRevision(db, orgUuid, now)] : []),
+      .where(guard ? and(cipherWhere, guard) : cipherWhere),
+    bumpRevision(db, c.var.user.uuid, now, guard),
+    ...(orgUuid ? [bumpOrgRevision(db, orgUuid, now, guard)] : []),
   ]
 }
 
@@ -240,41 +242,53 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
     return c.json(await uploadData(c, loaded, attachmentId))
   })
 
-  // Legacy single step upload: multipart with a `key` field and the file. Buffered in memory.
+  // Legacy single step upload: multipart with a `key` field and the file, streamed directly to R2.
   // `attachment-admin` is the same upload for members who manage every item of the organisation.
   const legacyUpload = (admin: boolean) => async (c: Ctx) => {
     const cipherId = c.req.param('id') ?? ''
     const db = createDb(c.env.DB)
     const loaded = await authorise(c, cipherId, true, admin)
-    // Reject before parsing: formData() buffers the whole body in memory.
-    const length = Number(c.req.header('Content-Length') ?? Number.NaN)
-    if (Number.isNaN(length)) throw new ApiError(411, 'Content-Length is required.')
-    if (length > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD) throw tooLarge()
-    const form = await c.req.formData().catch(() => null)
-    const file = form?.get('data')
-    const key = form?.get('key')
-    if (!form || typeof file === 'string' || !file || typeof key !== 'string' || !key) {
-      throw new ApiError(400, 'The request is invalid.')
-    }
-    if (file.size < 1 || file.size > MAX_UPLOAD_BYTES) throw tooLarge()
     const attachmentId = crypto.randomUUID().replaceAll('-', '')
     const r2Key = attachmentKey(cipherId, attachmentId)
-    await c.env.ATTACHMENTS.put(r2Key, await file.arrayBuffer())
+    const uploaded = await storeMultipartFormUpload(c, r2Key)
+    if (
+      !uploaded.key ||
+      uploaded.key.length > MAX_ENC_NAME ||
+      uploaded.fileName.length > MAX_ENC_NAME
+    ) {
+      await c.env.ATTACHMENTS.delete(r2Key).catch(() => {})
+      throw new ApiError(400, 'The request is invalid.')
+    }
     const now = Date.now()
-    await runBatch(db, [
-      db.insert(schema.attachments).values({
-        id: attachmentId,
-        cipherUuid: cipherId,
-        fileName: file.name,
-        fileSize: file.size,
-        key,
-        r2Key,
-        uploadedAt: now,
-        createdAt: now,
-      }),
-      ...attachmentEvent(c, loaded, EventType.CipherAttachmentCreated),
-      ...touchStatements(c, loaded, now),
-    ])
+    try {
+      await runBatch(db, [
+        db.insert(schema.attachments).values({
+          id: attachmentId,
+          cipherUuid: cipherId,
+          fileName: uploaded.fileName,
+          fileSize: uploaded.size,
+          key: uploaded.key,
+          r2Key,
+          uploadedAt: now,
+          createdAt: now,
+        }),
+        ...attachmentEvent(c, loaded, EventType.CipherAttachmentCreated),
+        ...touchStatements(c, loaded, now),
+      ])
+    } catch (e) {
+      // Re-read the row from primary before deleting: on an ambiguous D1 error the batch may have committed.
+      const primaryDb = createDb(c.env.DB_PRIMARY ?? c.env.DB)
+      const row = await primaryDb
+        .select({ id: schema.attachments.id })
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, attachmentId))
+        .limit(1)
+        .catch(() => null)
+      if (row !== null && row.length === 0) {
+        await c.env.ATTACHMENTS.delete(r2Key).catch(() => {})
+      }
+      throw e
+    }
     await announce(c, loaded, now)
     return c.json(await cipherJsonFor(c, loaded))
   }
@@ -341,28 +355,54 @@ export function registerAttachmentRoutes(r: Hono<Env>) {
     }
     const att = await requireAttachment(db, cipherId, attachmentId)
     if (att.uploadedAt == null) throw new ApiError(404, 'Attachment not found.')
-    const length = Number(c.req.header('Content-Length') ?? Number.NaN)
-    if (Number.isNaN(length)) throw new ApiError(411, 'Content-Length is required.')
-    if (length > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD) throw tooLarge()
-    const form = await c.req.formData().catch(() => null)
-    const file = form?.get('data')
-    const key = form?.get('key')
-    if (!form || typeof file === 'string' || !file)
+    // Write to a fresh R2 key so a failed DB batch never corrupts the existing blob.
+    const newR2Key = attachmentVersionKey(cipherId, attachmentId)
+    const uploaded = await storeMultipartFormUpload(c, newR2Key)
+    if (
+      (uploaded.key && uploaded.key.length > MAX_ENC_NAME) ||
+      uploaded.fileName.length > MAX_ENC_NAME
+    ) {
+      await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
       throw new ApiError(400, 'The request is invalid.')
-    if (file.size < 1 || file.size > MAX_UPLOAD_BYTES) throw tooLarge()
-    await c.env.ATTACHMENTS.put(att.r2Key, await file.arrayBuffer())
+    }
     const now = Date.now()
-    await runBatch(db, [
-      db
-        .update(schema.attachments)
-        .set({
-          fileSize: file.size,
-          fileName: file.name || att.fileName,
-          ...(typeof key === 'string' && key ? { key } : {}),
-        })
-        .where(eq(schema.attachments.id, att.id)),
-      ...touchStatements(c, loaded, now),
-    ])
+    const swapped = sql`exists (select 1 from ${schema.attachments} where ${schema.attachments.id} = ${att.id} and ${schema.attachments.r2Key} = ${newR2Key})`
+    let committed = false
+    try {
+      const results = await runBatch(db, [
+        db
+          .update(schema.attachments)
+          .set({
+            r2Key: newR2Key,
+            fileSize: uploaded.size,
+            fileName: uploaded.fileName || att.fileName,
+            ...(uploaded.key ? { key: uploaded.key } : {}),
+          })
+          .where(and(eq(schema.attachments.id, att.id), eq(schema.attachments.r2Key, att.r2Key))),
+        ...touchStatements(c, loaded, now, swapped),
+      ])
+      if (changes(results[0]) === 0) {
+        await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
+        throw new ApiError(409, 'The attachment was modified concurrently.')
+      }
+      committed = true
+    } catch (e) {
+      if (!committed && !(e instanceof ApiError && e.status === 409)) {
+        // Re-read the row from primary before deleting: on an ambiguous D1 error the batch may have committed.
+        const primaryDb = createDb(c.env.DB_PRIMARY ?? c.env.DB)
+        const row = await primaryDb
+          .select({ r2Key: schema.attachments.r2Key })
+          .from(schema.attachments)
+          .where(eq(schema.attachments.id, att.id))
+          .limit(1)
+          .catch(() => null)
+        if (row !== null && row[0]?.r2Key !== newR2Key) {
+          await c.env.ATTACHMENTS.delete(newR2Key).catch(() => {})
+        }
+      }
+      throw e
+    }
+    deleteBlobs(c, [att.r2Key])
     await announce(c, loaded, now)
     return c.body(null, 200)
   })

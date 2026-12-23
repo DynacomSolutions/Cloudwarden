@@ -17,6 +17,11 @@ export const DOWNLOAD_TTL_SECONDS = 300
 // Every key built from ids passes the reserved-prefix guard so nothing can reach `backups/`.
 export const attachmentKey = (cipherId: string, attachmentId: string) =>
   assertUserBlobKey(`attachments/${cipherId}/${attachmentId}`)
+export const attachmentVersionKey = (
+  cipherId: string,
+  attachmentId: string,
+  version = crypto.randomUUID().replaceAll('-', ''),
+) => assertUserBlobKey(`attachments/${cipherId}/${attachmentId}/${version}`)
 export const sendFileKey = (sendId: string, fileId: string) =>
   assertUserBlobKey(`sends/${sendId}/${fileId}`)
 
@@ -251,6 +256,238 @@ export async function storeMultipartUploadWithin(
     await upload.abort().catch(() => {})
     if (e instanceof ApiError) throw e
     throw new ApiError(400, 'The uploaded file could not be stored.')
+  }
+}
+
+const MAX_FORM_FIELD_BYTES = 16 * 1024
+
+function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0]?.byteLength === total) return chunks[0]
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const ch of chunks) {
+    out.set(ch, offset)
+    offset += ch.byteLength
+  }
+  return out
+}
+
+function parseContentDisposition(headersText: string): {
+  name: string | null
+  fileName: string | null
+} {
+  const lines = headersText.split('\r\n')
+  const cd = lines.find((l) => /^content-disposition\s*:/i.test(l))
+  if (!cd) return { name: null, fileName: null }
+  const nameMatch = /;\s*name=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(cd)
+  const name = nameMatch ? (nameMatch[1]?.replace(/\\(.)/g, '$1') ?? nameMatch[2] ?? null) : null
+  const fnStar = /;\s*filename\*\s*=\s*(?:[^']*)'[^']*'([^;\s]+)/i.exec(cd)
+  if (fnStar?.[1] !== undefined) {
+    try {
+      return { name, fileName: decodeURIComponent(fnStar[1]) }
+    } catch {
+      return { name, fileName: fnStar[1] }
+    }
+  }
+  const fnMatch = /;\s*filename=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(cd)
+  const fileName = fnMatch ? (fnMatch[1]?.replace(/\\(.)/g, '$1') ?? fnMatch[2] ?? null) : null
+  return { name, fileName }
+}
+
+export interface StreamedFormUpload {
+  fileName: string
+  size: number
+  key: string | null
+}
+
+/**
+ * Streams a multipart/form-data upload containing a `data` file part and an optional `key` text
+ * field directly into R2, in either field order. Memory stays bounded to at most one R2 multipart
+ * chunk (8 MiB) instead of buffering the whole request via `formData()` + `arrayBuffer()`.
+ */
+export async function storeMultipartFormUpload(
+  c: Context<Env>,
+  r2Key: string,
+  opts: { maxBytes?: number; partBytes?: number; maxFieldBytes?: number } = {},
+): Promise<StreamedFormUpload> {
+  const maxBytes = opts.maxBytes ?? MAX_UPLOAD_BYTES
+  const partBytes = opts.partBytes ?? STREAM_PART_BYTES
+  const maxFieldBytes = opts.maxFieldBytes ?? MAX_FORM_FIELD_BYTES
+  const length = Number(c.req.header('Content-Length') ?? Number.NaN)
+  if (Number.isNaN(length)) throw new ApiError(411, 'Content-Length is required.')
+  if (length > maxBytes + MULTIPART_OVERHEAD) throw new ApiError(413, 'The file is too large.')
+  const type = c.req.header('Content-Type') ?? ''
+  const boundary = /^multipart\/form-data;.*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type)
+  const b = boundary?.[1] ?? boundary?.[2]
+  if (!b || !c.req.raw.body) throw new ApiError(400, 'The request is invalid.')
+
+  const enc = new TextEncoder()
+  const dec = new TextDecoder()
+  const delim = enc.encode(`\r\n--${b}`)
+  const headerEnd = enc.encode('\r\n\r\n')
+  const malformed = () => new ApiError(400, 'Malformed multipart body.')
+  const tooLarge = () => new ApiError(413, 'The file is too large.')
+
+  let state: 'preamble' | 'boundary-tail' | 'headers' | 'body' | 'done' = 'preamble'
+  let pending: Uint8Array = enc.encode('\r\n')
+  let partKind: 'file' | 'key' | 'skip' = 'skip'
+
+  let seenFile = false
+  let fileName = ''
+  let fileSize = 0
+  let keyValue: string | null = null
+  let fieldChunks: Uint8Array[] = []
+  let fieldLen = 0
+  let skippedBytes = 0
+
+  let upload: R2MultipartUpload | null = null
+  const parts: R2UploadedPart[] = []
+  let partChunks: Uint8Array[] = []
+  let partFilled = 0
+  let stored = false
+
+  const writeFileBytes = async (slice: Uint8Array) => {
+    if (slice.byteLength === 0) return
+    fileSize += slice.byteLength
+    if (fileSize > maxBytes) throw tooLarge()
+    let at = 0
+    while (at < slice.byteLength) {
+      const space = partBytes - partFilled
+      const take = Math.min(space, slice.byteLength - at)
+      partChunks.push(slice.slice(at, at + take))
+      partFilled += take
+      at += take
+      if (partFilled === partBytes) {
+        upload ??= await c.env.ATTACHMENTS.createMultipartUpload(r2Key)
+        parts.push(await upload.uploadPart(parts.length + 1, concatBytes(partChunks, partFilled)))
+        partChunks = []
+        partFilled = 0
+      }
+    }
+  }
+
+  const finishFile = async () => {
+    if (fileSize < 1) throw tooLarge()
+    const tail = concatBytes(partChunks, partFilled)
+    partChunks = []
+    partFilled = 0
+    if (upload) {
+      if (tail.byteLength > 0) {
+        parts.push(await upload.uploadPart(parts.length + 1, tail))
+      }
+      await upload.complete(parts)
+    } else {
+      await c.env.ATTACHMENTS.put(r2Key, tail)
+    }
+    stored = true
+  }
+
+  const feedPartBytes = async (slice: Uint8Array) => {
+    if (slice.byteLength === 0) return
+    if (partKind === 'file') {
+      await writeFileBytes(slice)
+    } else if (partKind === 'key') {
+      fieldLen += slice.byteLength
+      if (fieldLen > maxFieldBytes) throw new ApiError(400, 'The request is invalid.')
+      fieldChunks.push(slice.slice())
+    } else {
+      skippedBytes += slice.byteLength
+      if (skippedBytes > maxBytes + MULTIPART_OVERHEAD) throw tooLarge()
+    }
+  }
+
+  const finishPart = async () => {
+    if (partKind === 'file') {
+      await finishFile()
+    } else if (partKind === 'key') {
+      keyValue = dec.decode(concatBytes(fieldChunks, fieldLen))
+      fieldChunks = []
+      fieldLen = 0
+    }
+  }
+
+  const reader = c.req.raw.body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (state === 'done' || value.byteLength === 0) continue
+      const next = new Uint8Array(pending.length + value.length)
+      next.set(pending)
+      next.set(value, pending.length)
+      pending = next
+
+      for (;;) {
+        if (state === 'preamble') {
+          const i = indexOf(pending, delim)
+          if (i < 0) {
+            pending = pending.slice(Math.max(0, pending.length - delim.length))
+            break
+          }
+          pending = pending.slice(i + delim.length)
+          state = 'boundary-tail'
+        } else if (state === 'boundary-tail') {
+          if (pending.length < 2) break
+          if (pending[0] === 0x2d && pending[1] === 0x2d) {
+            pending = new Uint8Array(0)
+            state = 'done'
+            break
+          }
+          if (pending[0] === 0x0d && pending[1] === 0x0a) {
+            pending = pending.slice(2)
+            state = 'headers'
+          } else {
+            throw malformed()
+          }
+        } else if (state === 'headers') {
+          const i = indexOf(pending, headerEnd)
+          if (i < 0) {
+            if (pending.length > 8192) throw malformed()
+            break
+          }
+          const hdr = dec.decode(pending.subarray(0, i))
+          pending = pending.slice(i + headerEnd.length)
+          const cd = parseContentDisposition(hdr)
+          if (cd.name === 'data' && cd.fileName !== null && !seenFile) {
+            seenFile = true
+            fileName = cd.fileName
+            partKind = 'file'
+          } else if (cd.name === 'key' && cd.fileName === null) {
+            fieldChunks = []
+            fieldLen = 0
+            partKind = 'key'
+          } else {
+            partKind = 'skip'
+          }
+          state = 'body'
+        } else if (state === 'body') {
+          const i = indexOf(pending, delim)
+          if (i >= 0) {
+            if (i > 0) await feedPartBytes(pending.subarray(0, i))
+            await finishPart()
+            pending = pending.slice(i + delim.length)
+            state = 'boundary-tail'
+          } else {
+            const safe = pending.length - (delim.length - 1)
+            if (safe > 0) {
+              await feedPartBytes(pending.subarray(0, safe))
+              pending = pending.slice(safe)
+            }
+            break
+          }
+        } else {
+          break
+        }
+      }
+    }
+    if (state !== 'done' || !seenFile) throw new ApiError(400, 'The request is invalid.')
+    return { fileName, size: fileSize, key: keyValue }
+  } catch (e) {
+    await reader.cancel().catch(() => {})
+    if (upload && !stored) await upload.abort().catch(() => {})
+    if (stored) await c.env.ATTACHMENTS.delete(r2Key).catch(() => {})
+    if (e instanceof ApiError) throw e
+    throw new ApiError(400, 'The request is invalid.')
   }
 }
 

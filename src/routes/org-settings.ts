@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -24,6 +24,7 @@ import { eventStatement } from '../orgs/events'
 import { notifyOrgKeys } from '../orgs/notify'
 import {
   assertAutoConfirmEligible,
+  assertSingleOrgCompliant,
   assertTwoFactorCompliant,
   enabledPolicy,
   parseData,
@@ -539,37 +540,7 @@ async function checkJoin(
     )
   }
   await assertSeatsAvailable(db, org.uuid)
-  const others = await db
-    .select({
-      orgUuid: schema.usersOrganizations.organizationUuid,
-      type: schema.usersOrganizations.atype,
-    })
-    .from(schema.usersOrganizations)
-    .where(
-      and(
-        eq(schema.usersOrganizations.userUuid, user.uuid),
-        inArray(schema.usersOrganizations.status, [Status.Accepted, Status.Confirmed]),
-        ne(schema.usersOrganizations.organizationUuid, org.uuid),
-      ),
-    )
-  if (others.length > 0 && (await enabledPolicy(db, org.uuid, PolicyType.SingleOrg))) {
-    throw new ApiError(
-      400,
-      'Member cannot join this organization vault until they leave all other organization vaults.',
-    )
-  }
-  for (const o of others) {
-    if (
-      o.type !== Role.Owner &&
-      o.type !== Role.Admin &&
-      (await enabledPolicy(db, o.orgUuid, PolicyType.SingleOrg))
-    ) {
-      throw new ApiError(
-        400,
-        "Member cannot join this organization's vault because they are a member of another organization which forbids it.",
-      )
-    }
-  }
+  await assertSingleOrgCompliant(db, user.uuid, org.uuid)
   if (confirming) await assertAutoConfirmEligible(db, org.uuid, user.uuid, user.email)
   const reset = await enabledPolicy(db, org.uuid, PolicyType.ResetPassword)
   if (reset && parseData(reset.data)?.autoEnrollEnabled === true && !body.resetPasswordKey) {

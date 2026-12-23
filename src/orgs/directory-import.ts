@@ -211,12 +211,15 @@ export async function importDirectory(
     if (invited.length >= MAX_INVITES) {
       throw new ApiError(400, `An import invites at most ${MAX_INVITES} new members at a time.`)
     }
-    const m = await invitedMember(db, orgUuid, { email, externalId: entry.externalId })
+    const { member: m, hasAccount } = await invitedMember(db, orgUuid, {
+      email,
+      externalId: entry.externalId,
+    })
     byEmail.set(email, m)
     byExternal.set(entry.externalId, m)
     invited.push(m)
     statements.push(
-      ...insertMemberStatements(db, m, `organization:${orgUuid}`),
+      ...insertMemberStatements(db, m, `organization:${orgUuid}`, hasAccount),
       ev({
         type: EventType.OrganizationUserInvited,
         organizationUserUuid: m.uuid,

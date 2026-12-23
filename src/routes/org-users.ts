@@ -1,10 +1,10 @@
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, type SQL, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { signPurposeToken, verifyPurposeToken } from '../auth/purpose-token'
 import { findUserByEmail, normalizeEmail } from '../auth/users'
-import { createDb, type Db, runBatch, schema } from '../db'
+import { changes, createDb, type Db, runBatch, schema } from '../db'
 import { createEmailTransport, orgAcceptedEmail, orgConfirmedEmail, orgInviteEmail } from '../email'
 import { later, sendNotice } from '../email/send'
 import { mailConfigured } from '../emailless'
@@ -19,27 +19,30 @@ import {
   requireOrg,
   requirePermission,
 } from '../orgs/access'
-import { dropMemberStateFor } from '../orgs/ciphers'
+import { dropMemberStateStatements } from '../orgs/ciphers'
 import { EventType, PolicyType, Role, Status } from '../orgs/constants'
-import { eventStatement } from '../orgs/events'
+import { eventStatement, eventStatementIf } from '../orgs/events'
 import {
   accessOf,
   assertCanAssign,
   assertCanGrant,
   assertIdsInOrg,
+  assertNotFederatedOwner,
   assertNotLastOwner,
   canListMembers,
   dedupeSelections,
+  deleteMemberGuard,
   getTarget,
   loadMemberLists,
   memberJson,
   permissionsColumn,
-  statusAfterRestore,
+  prepareRestoreMember,
   VALID_ROLES,
 } from '../orgs/members'
 import { notifyOrgKeys } from '../orgs/notify'
 import {
   assertAutoConfirmEligible,
+  assertSingleOrgCompliant,
   assertTwoFactorCompliant,
   enabledPolicy,
 } from '../orgs/policies'
@@ -49,7 +52,6 @@ import { authOnce, batch } from '../orgs/util'
 import {
   assertGroupJoinAllowed,
   assertManageGrantsAllowed,
-  assertRestoreAllowed,
   COVERED_MANAGE_DENIED,
   grantorOf,
   memberGroups,
@@ -285,7 +287,7 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
   }
   await assertSeatsAvailable(db, orgUuid, emails.length)
   const now = Date.now()
-  const members: Member[] = []
+  const members: { member: Member; hasAccount: boolean }[] = []
   for (const email of emails) {
     const [account] = await db
       .select({ uuid: schema.users.uuid })
@@ -306,9 +308,9 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
       throw new ApiError(400, 'User already invited.', {
         emails: [`${email} is already a member.`],
       })
-    members.push({
+    const member: Member = {
       uuid: crypto.randomUUID(),
-      userUuid: account?.uuid ?? null,
+      userUuid: null,
       organizationUuid: orgUuid,
       email,
       permissions: permissionsColumn(body.type, body.permissions),
@@ -323,12 +325,16 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
       accessPam: false,
       createdAt: now,
       updatedAt: now,
-    })
+    }
+    if (account) {
+      await assertNotFederatedOwner(db, { uuid: member.uuid, userUuid: account.uuid }, body.type)
+    }
+    members.push({ member, hasAccount: account !== undefined })
   }
   await runBatch(db, [
-    ...members.flatMap((m) => [
+    ...members.flatMap(({ member: m, hasAccount }) => [
       db.insert(schema.usersOrganizations).values(m),
-      ...(m.userUuid
+      ...(hasAccount
         ? []
         : [
             // Lets an address without an account register while signups are closed.
@@ -362,7 +368,7 @@ orgUsers.post('/api/organizations/:orgId/users/invite', async (c) => {
       }),
     ]),
   ])
-  for (const m of members) await sendInvite(c, orgRow, m)
+  for (const { member } of members) await sendInvite(c, orgRow, member)
   return c.body(null, 200)
 })
 
@@ -423,6 +429,7 @@ orgUsers.post('/api/organizations/:orgId/users/:id/accept', async (c) => {
   if (target.status !== Status.Invited) throw new ApiError(400, 'Invitation already accepted.')
   if (target.userUuid && target.userUuid !== user.uuid) throw new ApiError(400, 'Invalid token.')
   await assertTwoFactorCompliant(db, user.uuid, orgUuid)
+  await assertSingleOrgCompliant(db, user.uuid, orgUuid, target.atype)
   // Account recovery auto-enrolment: the client wraps the user key with the organisation
   // public key while accepting (TASKS #240).
   const recovery = await resetPasswordPolicy(db, orgUuid)
@@ -506,7 +513,7 @@ async function confirmStatements(
   id: string,
   key: string,
   auto = false,
-): Promise<{ error: string } | { statements: unknown[]; userUuid: string }> {
+): Promise<{ error: string } | { statements: unknown[]; updateOffset: number; userUuid: string }> {
   const target = await getTarget(db, actor.organizationUuid, id).catch(() => null)
   if (!target) return { error: 'User not found.' }
   if (target.status !== Status.Accepted || !target.userUuid)
@@ -514,6 +521,7 @@ async function confirmStatements(
   try {
     assertCanAssign(actor, target.atype)
     await assertTwoFactorCompliant(db, target.userUuid, actor.organizationUuid)
+    await assertSingleOrgCompliant(db, target.userUuid, actor.organizationUuid, target.atype)
     if (auto) {
       // Stand-in accounts of other instances are confirmed by hand, with the fingerprint phrase.
       const [fed] = await db
@@ -533,22 +541,41 @@ async function confirmStatements(
     return { error: (e as ApiError).message }
   }
   const now = Date.now()
+  const guard = and(
+    eq(schema.usersOrganizations.uuid, id),
+    eq(schema.usersOrganizations.organizationUuid, actor.organizationUuid),
+    eq(schema.usersOrganizations.status, Status.Accepted),
+  ) as SQL
   return {
     userUuid: target.userUuid,
+    updateOffset: 1,
     statements: [
+      eventStatementIf(
+        db,
+        c,
+        {
+          type: auto
+            ? EventType.OrganizationUserAutomaticallyConfirmed
+            : EventType.OrganizationUserConfirmed,
+          organizationUuid: actor.organizationUuid,
+          organizationUserUuid: id,
+          userUuid: target.userUuid,
+        },
+        guard,
+      ),
       db
         .update(schema.usersOrganizations)
         .set({ status: Status.Confirmed, akey: key, updatedAt: now })
-        .where(eq(schema.usersOrganizations.uuid, id)),
-      eventStatement(db, c, {
-        type: auto
-          ? EventType.OrganizationUserAutomaticallyConfirmed
-          : EventType.OrganizationUserConfirmed,
-        organizationUuid: actor.organizationUuid,
-        organizationUserUuid: id,
-        userUuid: target.userUuid,
-      }),
-      db.update(schema.users).set({ updatedAt: now }).where(eq(schema.users.uuid, target.userUuid)),
+        .where(guard),
+      db
+        .update(schema.users)
+        .set({ updatedAt: now })
+        .where(
+          and(
+            eq(schema.users.uuid, target.userUuid),
+            sql`exists (select 1 from users_organizations where uuid = ${id} and status = ${Status.Confirmed} and updated_at = ${now})`,
+          ),
+        ),
     ],
   }
 }
@@ -562,20 +589,26 @@ orgUsers.post('/api/organizations/:orgId/users/confirm', async (c) => {
   const actor = await requirePermission(db, c.var.user.uuid, org(c), 'manageUsers')
   const out: { id: string; error: string | null }[] = []
   const statements: unknown[] = []
-  const confirmed: string[] = []
+  const pending: { outIdx: number; updateIdx: number; userUuid: string }[] = []
   for (const k of body.keys) {
     const r = await confirmStatements(c, db, actor, k.id, k.key)
     if ('error' in r) out.push({ id: k.id, error: r.error })
     else {
+      const updateIdx = statements.length + r.updateOffset
       statements.push(...r.statements)
-      confirmed.push(r.userUuid)
+      pending.push({ outIdx: out.length, updateIdx, userUuid: r.userUuid })
       out.push({ id: k.id, error: null })
     }
   }
-  await batch(db, statements)
-  for (const u of confirmed) {
-    notifyOrgKeys(c, u)
-    later(c, announceConfirmed(c, org(c), u))
+  const results = await batch(db, statements)
+  for (const p of pending) {
+    if (changes(results[p.updateIdx]) === 0) {
+      const entry = out[p.outIdx]
+      if (entry) entry.error = 'User is not ready to be confirmed.'
+    } else {
+      notifyOrgKeys(c, p.userUuid)
+      later(c, announceConfirmed(c, org(c), p.userUuid))
+    }
   }
   return bulkOk(out, c)
 })
@@ -589,7 +622,10 @@ orgUsers.post('/api/organizations/:orgId/users/:id/confirm', async (c) => {
   const actor = await requirePermission(db, c.var.user.uuid, org(c), 'manageUsers')
   const r = await confirmStatements(c, db, actor, c.req.param('id'), body.key)
   if ('error' in r) throw new ApiError(r.error === 'User not found.' ? 404 : 400, r.error)
-  await batch(db, r.statements)
+  const results = await batch(db, r.statements)
+  if (changes(results[r.updateOffset]) === 0) {
+    throw new ApiError(409, 'User is not ready to be confirmed.')
+  }
   notifyOrgKeys(c, r.userUuid)
   later(c, announceConfirmed(c, org(c), r.userUuid))
   return c.body(null, 200)
@@ -665,6 +701,7 @@ orgUsers.post('/api/organizations/:orgId/users/:id/accept-init', async (c) => {
   const orgRow = await requireOrg(db, orgUuid)
   if (orgRow.publicKey) throw new ApiError(400, 'Organization already has keys.')
   await assertTwoFactorCompliant(db, user.uuid, orgUuid)
+  await assertSingleOrgCompliant(db, user.uuid, orgUuid, target.atype)
   const now = Date.now()
   const collectionUuid = crypto.randomUUID()
   try {
@@ -766,18 +803,26 @@ orgUsers.post('/api/organizations/:orgId/users/bulk-auto-confirm', async (c) => 
   await requireAutoConfirmPolicy(db, org(c))
   const out: { id: string; error: string | null }[] = []
   const statements: unknown[] = []
-  const confirmed: string[] = []
+  const pending: { outIdx: number; updateIdx: number; userUuid: string }[] = []
   for (const k of body.keys) {
     const r = await confirmStatements(c, db, actor, k.id, k.key, true)
     if ('error' in r) out.push({ id: k.id, error: r.error })
     else {
+      const updateIdx = statements.length + r.updateOffset
       statements.push(...r.statements)
-      confirmed.push(r.userUuid)
+      pending.push({ outIdx: out.length, updateIdx, userUuid: r.userUuid })
       out.push({ id: k.id, error: null })
     }
   }
-  await batch(db, statements)
-  for (const u of confirmed) notifyOrgKeys(c, u)
+  const results = await batch(db, statements)
+  for (const p of pending) {
+    if (changes(results[p.updateIdx]) === 0) {
+      const entry = out[p.outIdx]
+      if (entry) entry.error = 'User is not ready to be confirmed.'
+    } else {
+      notifyOrgKeys(c, p.userUuid)
+    }
+  }
   return bulkOk(out, c)
 })
 
@@ -791,21 +836,35 @@ orgUsers.post('/api/organizations/:orgId/users/:id/auto-confirm', async (c) => {
   await requireAutoConfirmPolicy(db, org(c))
   const r = await confirmStatements(c, db, actor, c.req.param('id'), body.key, true)
   if ('error' in r) throw new ApiError(r.error === 'User not found.' ? 404 : 400, r.error)
-  await batch(db, r.statements)
+  const results = await batch(db, r.statements)
+  if (changes(results[r.updateOffset]) === 0) {
+    throw new ApiError(409, 'User is not ready to be confirmed.')
+  }
   notifyOrgKeys(c, r.userUuid)
   return c.body(null, 200)
 })
 
 // ----- revoke, restore, remove (bulk first: static paths before `/:id`) -----
 
-type Op = (c: Ctx, db: Db, actor: Member, target: Member) => Promise<unknown[]>
+interface OpState {
+  removedOwners: Set<string>
+  removedIds: Set<string>
+  restoredIds: Set<string>
+  restoredSeats: number
+}
 
-const revokeOp: Op = async (c, db, actor, target) => {
+type OpResult = unknown[] | { statements: unknown[]; guard?: { offset: number; error: string } }
+type Op = (c: Ctx, db: Db, actor: Member, target: Member, state: OpState) => Promise<OpResult>
+
+const revokeOp: Op = async (c, db, actor, target, state) => {
   assertCanAssign(actor, target.atype)
   if (target.userUuid === actor.userUuid) throw new ApiError(400, 'You cannot revoke yourself.')
   if (target.status === Status.Revoked) throw new ApiError(400, 'User is already revoked.')
   if (target.status === Status.Invited) throw new ApiError(400, 'Invited users cannot be revoked.')
-  await assertNotLastOwner(db, target.organizationUuid, target)
+  await assertNotLastOwner(db, target.organizationUuid, target, state.removedOwners)
+  if (target.atype === Role.Owner && target.status === Status.Confirmed) {
+    state.removedOwners.add(target.uuid)
+  }
   return [
     db
       .update(schema.usersOrganizations)
@@ -820,17 +879,27 @@ const revokeOp: Op = async (c, db, actor, target) => {
   ]
 }
 
-const restoreOp: Op = async (c, db, actor, target) => {
-  assertCanAssign(actor, target.atype)
-  if (target.status !== Status.Revoked) throw new ApiError(400, 'User is not revoked.')
-  if (target.userUuid) await assertTwoFactorCompliant(db, target.userUuid, target.organizationUuid)
-  // Revoking keeps the grants of the member: a restore turns them back on (PAM).
-  await assertRestoreAllowed(db, grantorOf(actor), target)
+const restoreOp: Op = async (c, db, actor, target, state) => {
+  if (state.restoredIds.has(target.uuid)) throw new ApiError(400, 'User is not revoked.')
+  const nextStatus = await prepareRestoreMember(
+    db,
+    actor,
+    target,
+    grantorOf(actor),
+    state.restoredSeats,
+  )
+  state.restoredIds.add(target.uuid)
+  state.restoredSeats++
   return [
     db
       .update(schema.usersOrganizations)
-      .set({ status: statusAfterRestore(target), updatedAt: Date.now() })
-      .where(eq(schema.usersOrganizations.uuid, target.uuid)),
+      .set({ status: nextStatus, updatedAt: Date.now() })
+      .where(
+        and(
+          eq(schema.usersOrganizations.uuid, target.uuid),
+          eq(schema.usersOrganizations.status, Status.Revoked),
+        ),
+      ),
     eventStatement(db, c, {
       type: EventType.OrganizationUserRestored,
       organizationUuid: target.organizationUuid,
@@ -840,22 +909,46 @@ const restoreOp: Op = async (c, db, actor, target) => {
   ]
 }
 
-const removeOp: Op = async (c, db, actor, target) => {
+const removeOp: Op = async (c, db, actor, target, state) => {
   assertCanAssign(actor, target.atype)
-  await assertNotLastOwner(db, target.organizationUuid, target)
+  if (state.removedIds.has(target.uuid)) throw new ApiError(404, 'User not found.')
+  await assertNotLastOwner(db, target.organizationUuid, target, state.removedOwners)
+  state.removedIds.add(target.uuid)
+  const isConfirmedOwner = target.atype === Role.Owner && target.status === Status.Confirmed
+  if (isConfirmedOwner) state.removedOwners.add(target.uuid)
   const now = Date.now()
-  return [
-    // Bumped before the delete: afterwards the member is no longer in the organisation.
-    bumpOrgRevision(db, target.organizationUuid, now),
-    ...(target.userUuid ? dropMemberStateFor(db, target.userUuid, target.organizationUuid) : []),
-    db.delete(schema.usersOrganizations).where(eq(schema.usersOrganizations.uuid, target.uuid)),
-    eventStatement(db, c, {
-      type: EventType.OrganizationUserRemoved,
-      organizationUuid: target.organizationUuid,
-      organizationUserUuid: target.uuid,
-      userUuid: target.userUuid,
-    }),
-  ]
+  const guard = deleteMemberGuard(target)
+  return {
+    guard: {
+      offset: 2,
+      error: isConfirmedOwner
+        ? 'Organization must have at least one confirmed owner.'
+        : 'User not found.',
+    },
+    statements: [
+      // Bumped before the delete: afterwards the member is no longer in the organisation.
+      bumpOrgRevision(db, target.organizationUuid, now),
+      eventStatementIf(
+        db,
+        c,
+        {
+          type: EventType.OrganizationUserRemoved,
+          organizationUuid: target.organizationUuid,
+          organizationUserUuid: target.uuid,
+          userUuid: target.userUuid,
+        },
+        guard,
+      ),
+      db.delete(schema.usersOrganizations).where(guard),
+      ...(target.userUuid
+        ? dropMemberStateStatements(
+            db,
+            target.userUuid,
+            sql`(select ${target.organizationUuid} where not exists (select 1 from users_organizations where uuid = ${target.uuid}))`,
+          )
+        : []),
+    ],
+  }
 }
 
 async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, number>) {
@@ -863,9 +956,29 @@ async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, numb
   const actor = await requirePermission(db, c.var.user.uuid, org(c), 'manageUsers')
   const out: { id: string; error: string | null }[] = []
   const statements: unknown[] = []
+  const guarded: { outIdx: number; stmtIdx: number; error: string }[] = []
+  const state: OpState = {
+    removedOwners: new Set(),
+    removedIds: new Set(),
+    restoredIds: new Set(),
+    restoredSeats: 0,
+  }
   for (const id of ids) {
     try {
-      statements.push(...(await op(c, db, actor, await getTarget(db, org(c), id))))
+      const res = await op(c, db, actor, await getTarget(db, org(c), id), state)
+      const base = statements.length
+      if (Array.isArray(res)) {
+        statements.push(...res)
+      } else {
+        statements.push(...res.statements)
+        if (res.guard) {
+          guarded.push({
+            outIdx: out.length,
+            stmtIdx: base + res.guard.offset,
+            error: res.guard.error,
+          })
+        }
+      }
       out.push({ id, error: null })
     } catch (e) {
       if (!(e instanceof ApiError)) throw e
@@ -874,7 +987,13 @@ async function runOps(c: Ctx, ids: string[], op: Op, statuses?: Map<string, numb
     }
   }
   statements.push(bumpOrgRevision(db, org(c), Date.now()))
-  await batch(db, statements)
+  const results = await batch(db, statements)
+  for (const g of guarded) {
+    if (changes(results[g.stmtIdx]) === 0) {
+      const entry = out[g.outIdx]
+      if (entry) entry.error = g.error
+    }
+  }
   return out
 }
 
@@ -1028,6 +1147,7 @@ const updateMember = async (c: Ctx) => {
   assertCanAssign(actor, target.atype)
   assertCanAssign(actor, body.type)
   assertCanGrant(actor, body)
+  await assertNotFederatedOwner(db, target, body.type)
   // Owners may edit themselves (guarded by the last-owner check); nobody else may.
   if (target.uuid === actor.uuid && actor.atype !== Role.Owner) {
     throw new ApiError(403, 'You cannot change your own access.')

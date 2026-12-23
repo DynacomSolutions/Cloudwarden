@@ -34,7 +34,7 @@ import {
 } from '../orgs/domains'
 import { eventStatement, userEventStatements } from '../orgs/events'
 import { assertNotSoleOwner } from '../orgs/members'
-import { assertTwoFactorCompliant, parseData } from '../orgs/policies'
+import { assertSingleOrgCompliant, assertTwoFactorCompliant, parseData } from '../orgs/policies'
 import { assertOrgKeys, resetPasswordPolicy } from '../orgs/recovery'
 import { authOnce, batch } from '../orgs/util'
 import { rateLimit } from '../ratelimit'
@@ -1097,12 +1097,14 @@ const acceptInvite = async (
   db: Db,
   user: Pick<User, 'uuid'>,
   org: { uuid: string },
-  member: { uuid: string; status: number },
+  member: { uuid: string; status: number; atype: number },
   accept: boolean,
 ) => {
   if (!accept || member.status !== Status.Invited) return []
-  // The same gate as accepting an invitation by link: a policy may demand two-step login.
+  // The same gates as accepting an invitation by link: policies may demand two-step login or
+  // forbid membership in more than one organisation.
   await assertTwoFactorCompliant(db, user.uuid, org.uuid)
+  await assertSingleOrgCompliant(db, user.uuid, org.uuid, member.atype)
   return [
     db
       .update(schema.usersOrganizations)

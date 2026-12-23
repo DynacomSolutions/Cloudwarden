@@ -109,11 +109,158 @@ export async function overLimit(c: Context<Env>, scope: string, subject: string)
   return !success
 }
 
-export const tooManyRequests = (c: Context<Env>) =>
-  c.json(errorBody('Too many requests. Try again later.'), 429, { 'Retry-After': '60' })
+export const tooManyRequests = (c: Context<Env>, retryAfterSeconds = 60) =>
+  c.json(errorBody('Too many requests. Try again later.'), 429, {
+    'Retry-After': String(Math.max(1, Math.ceil(retryAfterSeconds))),
+  })
 
 export const FAILURE_BUDGET = 10
 export const FAILURE_WINDOW_MS = 15 * 60_000
+
+/** Per-(IP + email) failed password attempts allowed before exponential backoff begins. */
+export const LOGIN_PAIR_FREE_ATTEMPTS = 5
+/** Initial exponential backoff duration (ms) applied once `LOGIN_PAIR_FREE_ATTEMPTS` is reached. */
+export const LOGIN_BACKOFF_BASE_MS = 15_000
+/** Maximum exponential backoff duration (ms) per (IP + email) pair. */
+export const LOGIN_BACKOFF_MAX_MS = 15 * 60_000
+/** Per-IP failed password attempts allowed across all emails within `FAILURE_WINDOW_MS`. */
+export const LOGIN_IP_FAILURE_BUDGET = 20
+
+export const loginPairKey = (ip: string, email: string) => `pwfail:pair:${ip}:${email}`
+export const loginUntilKey = (ip: string, email: string) => `pwfail:until:${ip}:${email}`
+export const loginIpKey = (ip: string) => `pwfail:ip:${ip}`
+
+export type LoginThrottleResult =
+  | { allowed: true; windowStart: number }
+  | { allowed: false; retryAfterSeconds: number }
+
+/**
+ * Durable password-login failure throttling in D1:
+ * 1. Per-(IP + email) failure counter with exponential backoff (15s, 30s, 60s, 120s, 240s, 480s,
+ *    capped at 15m) after `LOGIN_PAIR_FREE_ATTEMPTS`, so a remote attacker cannot lock out a
+ *    victim signing in from another IP.
+ * 2. Per-IP failure budget (`LOGIN_IP_FAILURE_BUDGET` per 15m) bounding password spraying across
+ *    many emails from one IP.
+ *
+ * Spends atomically before password verification so parallel attempts cannot overshoot, and keys
+ * identically whether or not the account exists. Call `resetLoginThrottle` on password success.
+ */
+export async function spendLoginThrottle(
+  db: D1Database,
+  ip: string | undefined,
+  email: string,
+  now = Date.now(),
+): Promise<LoginThrottleResult> {
+  const windowStart = Math.floor(now / FAILURE_WINDOW_MS) * FAILURE_WINDOW_MS
+  const pairIp = ip ?? 'unknown'
+  const pairKey = loginPairKey(pairIp, email)
+  const untilKey = loginUntilKey(pairIp, email)
+
+  // Step 1: Atomically claim a per-(IP + email) attempt and schedule exponential backoff once the
+  // free attempts are spent. Running all three statements in one D1 batch keeps the check and the
+  // backoff write in a single transaction so parallel attempts cannot overshoot.
+  const [pairRes, , untilRes] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO admin_rate_limits (key, window_start, count)
+         SELECT ?1, ?2, 1
+         WHERE NOT EXISTS (
+           SELECT 1 FROM admin_rate_limits WHERE key = ?3 AND count > ?4
+         )
+         ON CONFLICT (key, window_start) DO UPDATE SET count = count + 1
+         RETURNING count`,
+      )
+      .bind(pairKey, windowStart, untilKey, now),
+    db
+      .prepare(
+        `INSERT INTO admin_rate_limits (key, window_start, count)
+         SELECT ?3, ?2, ?4 + CASE
+           WHEN count = ?5 THEN ${LOGIN_BACKOFF_BASE_MS}
+           WHEN count = ?5 + 1 THEN ${LOGIN_BACKOFF_BASE_MS * 2}
+           WHEN count = ?5 + 2 THEN ${LOGIN_BACKOFF_BASE_MS * 4}
+           WHEN count = ?5 + 3 THEN ${LOGIN_BACKOFF_BASE_MS * 8}
+           WHEN count = ?5 + 4 THEN ${LOGIN_BACKOFF_BASE_MS * 16}
+           WHEN count = ?5 + 5 THEN ${LOGIN_BACKOFF_BASE_MS * 32}
+           ELSE ${LOGIN_BACKOFF_MAX_MS}
+         END
+         FROM admin_rate_limits
+         WHERE key = ?1 AND window_start = ?2 AND count >= ?5
+         ON CONFLICT (key, window_start) DO UPDATE SET count = excluded.count
+         WHERE admin_rate_limits.count <= ?4`,
+      )
+      .bind(pairKey, windowStart, untilKey, now, LOGIN_PAIR_FREE_ATTEMPTS),
+    db
+      .prepare('SELECT MAX(count) AS blocked_until FROM admin_rate_limits WHERE key = ?1')
+      .bind(untilKey),
+  ])
+
+  const pairCount = (pairRes?.results as { count: number }[] | undefined)?.[0]?.count
+  if (pairCount === undefined) {
+    const blockedUntil =
+      (untilRes?.results as { blocked_until: number | null }[] | undefined)?.[0]?.blocked_until ??
+      now + LOGIN_BACKOFF_BASE_MS
+    const retryAfterSeconds = Math.max(1, Math.ceil((blockedUntil - now) / 1000))
+    return { allowed: false, retryAfterSeconds }
+  }
+
+  // Step 2: Enforce the per-IP spray budget across all emails when client IP is present
+  // (always set by Cloudflare in production via CF-Connecting-IP).
+  let ipAllowed = true
+  if (ip) {
+    const ipRow = await db
+      .prepare(
+        `INSERT INTO admin_rate_limits (key, window_start, count) VALUES (?1, ?2, 1)
+         ON CONFLICT (key, window_start) DO UPDATE SET count = count + 1
+         WHERE count < ?3
+         RETURNING count`,
+      )
+      .bind(loginIpKey(ip), windowStart, LOGIN_IP_FAILURE_BUDGET)
+      .first<{ count: number }>()
+    ipAllowed = ipRow !== null
+  }
+
+  if (Math.random() < 0.05) {
+    await db
+      .prepare('DELETE FROM admin_rate_limits WHERE window_start < ?1')
+      .bind(now - 24 * 3600_000)
+      .run()
+  }
+
+  if (!ipAllowed) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + FAILURE_WINDOW_MS - now) / 1000))
+    return { allowed: false, retryAfterSeconds }
+  }
+
+  return { allowed: true, windowStart }
+}
+
+/**
+ * Resets the per-(IP + email) failure/backoff state after a successful password login and refunds
+ * the single per-IP attempt spent for this request (without clearing prior failures from the IP).
+ */
+export async function resetLoginThrottle(
+  db: D1Database,
+  ip: string | undefined,
+  email: string,
+  windowStart: number,
+): Promise<void> {
+  const pairIp = ip ?? 'unknown'
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare('DELETE FROM admin_rate_limits WHERE key IN (?1, ?2)')
+      .bind(loginPairKey(pairIp, email), loginUntilKey(pairIp, email)),
+  ]
+  if (ip) {
+    stmts.push(
+      db
+        .prepare(
+          'UPDATE admin_rate_limits SET count = MAX(0, count - 1) WHERE key = ?1 AND window_start = ?2',
+        )
+        .bind(loginIpKey(ip), windowStart),
+    )
+  }
+  await db.batch(stmts)
+}
 
 /**
  * Durable failure budget in D1, independent of the location-local limiter binding. Spends one

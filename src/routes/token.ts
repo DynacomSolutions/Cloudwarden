@@ -31,7 +31,13 @@ import { EventType } from '../orgs/constants'
 import { recordUserEvent } from '../orgs/events'
 import { connectorLoginGrant } from '../pam/connector-auth'
 import { CONNECTOR_SCOPE } from '../pam/constants'
-import { rateLimit, resetBudget, spendBudget, tooManyRequests } from '../ratelimit'
+import {
+  clientKey,
+  rateLimit,
+  resetLoginThrottle,
+  spendLoginThrottle,
+  tooManyRequests,
+} from '../ratelimit'
 import { MACHINE_SCOPE, machineLoginGrant } from '../sm/auth'
 import { consumeCode, findRedeemableCode } from '../sso/flow'
 import { requiredSsoIdentifier } from '../sso/policy'
@@ -173,11 +179,18 @@ async function passwordGrant(c: Ctx, form: Form) {
   const device = deviceFrom(form)
   if (!device) return oauthError(c, 'invalid_request', 'Device information is required.')
 
-  // Durable per-account failure budget; the same for unknown accounts, so it leaks nothing.
-  const budgetKey = `pwfail:${normalizeEmail(form.username)}`
+  // Durable per-(IP + email) backoff and per-IP spray budget; identical for unknown accounts, so
+  // it leaks nothing and prevents a remote attacker from locking out a victim on another IP.
+  const throttleIp = clientKey(c)
+  const throttleEmail = normalizeEmail(form.username)
   // Skipped for login with device: that code is single-use and needs approval, so it must not be
   // lockable by someone else's bad password guesses.
-  if (!form.authRequest && !(await spendBudget(c.env.DB, budgetKey))) return tooManyRequests(c)
+  let throttleWindowStart: number | null = null
+  if (!form.authRequest) {
+    const throttle = await spendLoginThrottle(c.env.DB, throttleIp, throttleEmail)
+    if (!throttle.allowed) return tooManyRequests(c, throttle.retryAfterSeconds)
+    throttleWindowStart = throttle.windowStart
+  }
 
   const user = await findUserByEmail(db, form.username)
   // Login with device: the "password" is the request's access code, approved on another device.
@@ -193,7 +206,9 @@ async function passwordGrant(c: Ctx, form: Form) {
     if (user && !form.authRequest) recordLater(c, user, EventType.UserFailedLogIn, device)
     return BAD_LOGIN(c)
   }
-  await resetBudget(c.env.DB, budgetKey)
+  if (throttleWindowStart !== null) {
+    await resetLoginThrottle(c.env.DB, throttleIp, throttleEmail, throttleWindowStart)
+  }
   if (!user.enabled) {
     return oauthError(
       c,

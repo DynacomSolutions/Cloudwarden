@@ -2,7 +2,7 @@ import { env } from 'cloudflare:workers'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { generateTotpKey, totpAt } from '../src/auth/totp'
 import { clock } from '../src/auth/twofactor'
-import { FAILURE_WINDOW_MS } from '../src/ratelimit'
+import { FAILURE_WINDOW_MS, LOGIN_PAIR_FREE_ATTEMPTS, loginPairKey } from '../src/ratelimit'
 import { authed, createSession, json, login, registerUser } from './helpers'
 
 const PW = 'client-derived-hash'
@@ -21,23 +21,24 @@ it('runs the Worker under the pinned clock', async () => {
   vi.setSystemTime(pinned)
   expect((await login('budget-clock@example.com', 'bad')).status).toBe(400)
   const row = await env.DB.prepare('SELECT window_start FROM admin_rate_limits WHERE key = ?1')
-    .bind('pwfail:budget-clock@example.com')
+    .bind(loginPairKey('unknown', 'budget-clock@example.com'))
     .first<{ window_start: number }>()
   expect(row?.window_start).toBe(Math.floor(pinned / FAILURE_WINDOW_MS) * FAILURE_WINDOW_MS)
 })
 
-it('locks the password grant after the budget and resets on success', async () => {
+it('throttles the password grant per (IP + email) after the free attempts and resets on success', async () => {
   await registerUser('budget-pw@example.com')
-  for (let i = 0; i < 9; i++) expect((await login('budget-pw@example.com', 'bad')).status).toBe(400)
+  for (let i = 0; i < LOGIN_PAIR_FREE_ATTEMPTS - 1; i++)
+    expect((await login('budget-pw@example.com', 'bad')).status).toBe(400)
   expect((await login('budget-pw@example.com', PW)).status).toBe(200) // success resets
-  for (let i = 0; i < 10; i++)
+  for (let i = 0; i < LOGIN_PAIR_FREE_ATTEMPTS; i++)
     expect((await login('budget-pw@example.com', 'bad')).status).toBe(400)
   expect((await login('budget-pw@example.com', 'bad')).status).toBe(429)
   expect((await login('budget-pw@example.com', PW)).status).toBe(429)
 })
 
 it('treats unknown accounts like known ones', async () => {
-  for (let i = 0; i < 10; i++)
+  for (let i = 0; i < LOGIN_PAIR_FREE_ATTEMPTS; i++)
     expect((await login('budget-nobody@example.com', 'x')).status).toBe(400)
   expect((await login('budget-nobody@example.com', 'x')).status).toBe(429)
 })
@@ -48,8 +49,8 @@ it('does not let parallel password attempts exceed the budget', async () => {
     Array.from({ length: 25 }, () => login('budget-par@example.com', 'bad')),
   )
   const statuses = res.map((r) => r.status)
-  expect(statuses.filter((s) => s === 400)).toHaveLength(10)
-  expect(statuses.filter((s) => s === 429)).toHaveLength(15)
+  expect(statuses.filter((s) => s === 400)).toHaveLength(LOGIN_PAIR_FREE_ATTEMPTS)
+  expect(statuses.filter((s) => s === 429)).toHaveLength(25 - LOGIN_PAIR_FREE_ATTEMPTS)
 })
 
 it('locks TOTP guesses per user and resets on success', async () => {
@@ -115,7 +116,8 @@ it('caps push-sending auth requests per target, with an identical response', asy
 it('does not block an approved login-with-device when the password budget is exhausted', async () => {
   const email = 'budget-dev@example.com'
   const s = await createSession(email)
-  for (let i = 0; i < 10; i++) await login(email, 'bad', { deviceIdentifier: 'attacker' })
+  for (let i = 0; i < LOGIN_PAIR_FREE_ATTEMPTS; i++)
+    await login(email, 'bad', { deviceIdentifier: 'attacker' })
   expect((await login(email, 'bad')).status).toBe(429)
   const created = (await (
     await json('/api/auth-requests/', {

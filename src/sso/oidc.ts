@@ -1,6 +1,7 @@
 import * as oauth from 'oauth4webapi'
 import { fromB64u, safeEqualStrings, utf8 } from '../auth/crypto'
 import type { Bindings } from '../env'
+import { guardedFetch, isLoopbackHttpUrl } from '../outbound'
 import { type SsoConfigData, ssoUrls } from './config'
 import { SsoError } from './errors'
 
@@ -20,6 +21,10 @@ export interface OidcClaims {
 }
 
 const DISCOVERY_TIMEOUT_MS = 10_000
+const MAX_DISCOVERY_BYTES = 256 * 1024
+
+/** Timeout seam so tests can exercise OIDC discovery timeouts quickly. */
+export const oidcNet = { timeoutMs: DISCOVERY_TIMEOUT_MS }
 
 /**
  * Local development and the end-to-end run only (`SSO_ALLOW_INSECURE_LOOPBACK=true`, declared only
@@ -28,8 +33,7 @@ const DISCOVERY_TIMEOUT_MS = 10_000
  */
 export const insecureLoopback = (env?: Bindings) => env?.SSO_ALLOW_INSECURE_LOOPBACK === 'true'
 
-const isLoopbackHttp = (u: URL) =>
-  u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')
+const isLoopbackHttp = isLoopbackHttpUrl
 
 /** `oauth4webapi` option allowing plain http, only for a loopback provider in development. */
 const httpOk = (insecure: boolean) =>
@@ -72,15 +76,51 @@ export async function discover(
   return as
 }
 
+const OIDC_SAFE_HEADERS = [
+  'content-type',
+  'cache-control',
+  'etag',
+  'expires',
+  'last-modified',
+  'date',
+  'www-authenticate',
+] as const
+
+async function guardedOidcFetch(
+  input: string | URL,
+  init: RequestInit | undefined,
+  insecure: boolean,
+  signal: AbortSignal,
+): Promise<Response> {
+  const { response, text } = await guardedFetch(input, {
+    method: init?.method ?? 'GET',
+    headers: init?.headers,
+    body: init?.body,
+    allowLoopbackHttp: insecure,
+    allowNonDefaultPort: true,
+    maxBytes: MAX_DISCOVERY_BYTES,
+    signal,
+  })
+  const headers = new Headers()
+  for (const name of OIDC_SAFE_HEADERS) {
+    const value = response.headers.get(name)
+    if (value) headers.set(name, value)
+  }
+  return new Response(text, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+
 async function discoverUncached(
   data: SsoConfigData,
   insecure: boolean,
 ): Promise<oauth.AuthorizationServer> {
   const issuer = issuerUrl(data, insecure)
-  const signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)
-  let response: Response
+  const signal = AbortSignal.timeout(oidcNet.timeoutMs)
+  let meta: URL | null = null
   if (data.metadataAddress?.trim()) {
-    let meta: URL
     try {
       meta = new URL(data.metadataAddress.trim())
     } catch {
@@ -91,17 +131,19 @@ async function discoverUncached(
     if (meta.host !== issuer.host) {
       throw new SsoError('The metadata address must be on the same host as the authority.')
     }
-    response = await fetch(meta, { headers: { Accept: 'application/json' }, signal })
-  } else {
-    response = await oauth.discoveryRequest(issuer, {
-      algorithm: 'oidc',
-      signal,
-      ...httpOk(insecure),
-    })
   }
   try {
+    const response = meta
+      ? await guardedOidcFetch(meta, { headers: { Accept: 'application/json' } }, insecure, signal)
+      : await oauth.discoveryRequest(issuer, {
+          algorithm: 'oidc',
+          signal,
+          [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, signal),
+          ...httpOk(insecure),
+        })
     return await oauth.processDiscoveryResponse(issuer, response)
   } catch (err) {
+    if (err instanceof SsoError) throw err
     throw new SsoError('The identity provider metadata could not be loaded.', err)
   }
 }
@@ -239,6 +281,7 @@ export async function completeOidc(
   let result: oauth.TokenEndpointResponse
   let tokenResponse: Response
   try {
+    const tokenSignal = AbortSignal.timeout(oidcNet.timeoutMs)
     tokenResponse = await oauth.authorizationCodeGrantRequest(
       as,
       c,
@@ -246,7 +289,11 @@ export async function completeOidc(
       callback,
       ssoUrls(env, orgUuid).callbackPath,
       expected.codeVerifier,
-      { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), ...httpOk(insecure) },
+      {
+        signal: tokenSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, tokenSignal),
+        ...httpOk(insecure),
+      },
     )
     result = await oauth.processAuthorizationCodeResponse(as, c, tokenResponse, {
       expectedNonce: expected.nonce,
@@ -277,8 +324,11 @@ export async function completeOidc(
         cache = {}
         jwksCaches.set(as.issuer, cache)
       }
+      const jwksSignal = AbortSignal.timeout(oidcNet.timeoutMs)
       await oauth.validateApplicationLevelSignature(as, tokenResponse, {
         [oauth.jwksCache]: cache,
+        signal: jwksSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, jwksSignal),
         ...httpOk(insecure),
       })
     } catch (err) {
@@ -298,8 +348,10 @@ export async function completeOidc(
 
   if (data.getClaimsFromUserInfoEndpoint && as.userinfo_endpoint) {
     try {
+      const userInfoSignal = AbortSignal.timeout(oidcNet.timeoutMs)
       const response = await oauth.userInfoRequest(as, c, result.access_token, {
-        signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        signal: userInfoSignal,
+        [oauth.customFetch]: (url, init) => guardedOidcFetch(url, init, insecure, userInfoSignal),
         ...httpOk(insecure),
       })
       const info = await oauth.processUserInfoResponse(as, c, idClaims.sub, response)

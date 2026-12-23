@@ -1,3 +1,4 @@
+import { isSealedTwoFactorValue, sealLegacyTwoFactorSecrets } from './auth/twofactor-secrets'
 import { sealLegacyUserSecrets } from './auth/user-secrets'
 import type { Bindings } from './env'
 import { errorKind, log } from './log'
@@ -25,6 +26,16 @@ export const PART_BYTES = 5 * 1024 * 1024
 export const REDACTED_COLUMNS: Record<string, Record<string, null | string>> = {
   devices: { refresh_token: '', twofactor_remember: null, push_token: null },
   users: { email_new_token: null },
+}
+
+/**
+ * JSON secret fields in two-factor tables that must never appear in plaintext inside backups.
+ * Sealed (`v1.`) values stay intact so a backup remains restorable with `DATA_ENCRYPTION_KEY`;
+ * any unsealed value is redacted before writing.
+ */
+export const REDACTED_TWOFACTOR_FIELDS: Record<string, Record<number, string>> = {
+  twofactor: { 0: 'key', 2: 'clientSecret' },
+  organization_twofactor: { 6: 'clientSecret' },
 }
 
 /**
@@ -125,7 +136,7 @@ export async function exportDatabase(
   now: Date,
   pageSize = PAGE_SIZE,
   partBytes = PART_BYTES,
-  /** When given, legacy plain API keys and recovery codes are encrypted first so no backup holds one. */
+  /** When given, legacy plain user and 2FA secrets are encrypted first so no backup holds one. */
   env?: Bindings,
 ): Promise<{ prefix: string; manifest: Manifest }> {
   const prefix = runPrefix(now)
@@ -133,7 +144,10 @@ export async function exportDatabase(
   const written: string[] = []
   // A rerun with the same timestamp must never leave an old manifest next to new parts.
   await bucket.delete(`${prefix}manifest.json`)
-  if (env) await sealLegacyUserSecrets(env)
+  if (env) {
+    await sealLegacyUserSecrets(env)
+    await sealLegacyTwoFactorSecrets(env)
+  }
 
   try {
     const tables: ManifestTable[] = []
@@ -159,7 +173,7 @@ export async function exportDatabase(
 
       for await (const page of readTable(db, name, pageSize)) {
         for (const row of page) {
-          const line = encodeRow(redact ? { ...row, ...pick(redact, row) } : row)
+          const line = encodeRow(redactRow(name, redact, row))
           lines.push(line)
           size += line.length + 1
           partRows++
@@ -187,6 +201,34 @@ export async function exportDatabase(
 /** Replacement values for the redacted columns that exist on this row. */
 function pick(redact: Record<string, null | string>, row: Record<string, unknown>) {
   return Object.fromEntries(Object.entries(redact).filter(([k]) => k in row))
+}
+
+function redactRow(
+  table: string,
+  redact: Record<string, null | string> | undefined,
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  const next = redact ? { ...row, ...pick(redact, row) } : { ...row }
+  const tfFields = REDACTED_TWOFACTOR_FIELDS[table]
+  if (tfFields && typeof next.atype === 'number' && typeof next.data === 'string') {
+    const field = tfFields[next.atype]
+    if (field) {
+      try {
+        const parsed: unknown = JSON.parse(next.data)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>
+          if (typeof obj[field] === 'string' && !isSealedTwoFactorValue(obj[field])) {
+            next.data = JSON.stringify({ ...obj, [field]: '' })
+          }
+        } else {
+          next.data = '{}'
+        }
+      } catch {
+        next.data = '{}'
+      }
+    }
+  }
+  return next
 }
 
 /** Delete backup prefixes older than the retention window. Returns the number of objects removed. */

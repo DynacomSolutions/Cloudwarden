@@ -7,7 +7,7 @@ import { verifyMasterPassword } from '../auth/passwords'
 import { changes, createDb, runBatch, schema } from '../db'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
-import { MAX_ENC_NAME } from '../limits'
+import { MAX_ENC_NAME, MAX_IMPORT_BODY } from '../limits'
 import { PushType } from '../notifications/publish'
 import { notifyCipher, notifyCiphers, notifyUser } from '../notifications/vault-events'
 import { assertNotClaimed } from '../orgs/domains'
@@ -107,7 +107,7 @@ const MAX_IMPORT_STATEMENTS = 900
 const MAX_IMPORT_FOLDERS = 800
 const MAX_IMPORT_CIPHERS = 7000
 ciphers.post('/api/ciphers/import', async (c) => {
-  const body = await parseBody(c, importSchema)
+  const body = await parseBody(c, importSchema, MAX_IMPORT_BODY)
   if (body.folders.length > MAX_IMPORT_FOLDERS || body.ciphers.length > MAX_IMPORT_CIPHERS) {
     throw new ApiError(400, 'You cannot import this much data at once.')
   }

@@ -42,6 +42,7 @@ export function checkNested(
   auth: AuthenticationData,
   unlock: UnlockData,
   email: string,
+  opts?: { allowLegacy?: boolean },
 ): KdfParams {
   const a = toKdfParams(auth.kdf)
   const u = toKdfParams(unlock.kdf)
@@ -55,7 +56,7 @@ export function checkNested(
   if (norm(auth.salt) !== norm(email) || norm(unlock.salt) !== norm(email)) {
     throw new ApiError(400, 'The salt must match the account email.')
   }
-  const problem = kdfProblem(a)
+  const problem = kdfProblem(a, opts)
   if (problem) throw new ApiError(400, problem)
   return a
 }

@@ -374,7 +374,7 @@ async function recover(
     throw new ApiError(400, 'This account has no master password to reset.')
   }
   if (password?.kdf) {
-    const problem = kdfProblem(password.kdf)
+    const problem = kdfProblem(password.kdf, { storedKdf: user })
     if (problem) throw new ApiError(400, problem)
   }
   const base = {
@@ -495,7 +495,7 @@ accountRecovery.put(
             hash: auth.masterPasswordAuthenticationHash,
             key: unlock.masterKeyWrappedUserKey,
             // The salt must be the target's email, as for a password change.
-            kdf: checkNested(auth, unlock, user.email),
+            kdf: checkNested(auth, unlock, user.email, { storedKdf: user }),
           }
         }
         if (body.newMasterPasswordHash && body.key) {

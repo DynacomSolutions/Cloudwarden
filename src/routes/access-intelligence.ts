@@ -13,7 +13,7 @@ import { ApiError } from '../errors'
 import { MAX_ENC_NAME } from '../limits'
 import { can, getMember } from '../orgs/access'
 import { memberAccessReport, memberCipherReport } from '../orgs/member-access'
-import { parseBody } from '../validation'
+import { assertBodyWithin, bodyTooLarge, DEFAULT_MAX_JSON_BYTES, parseBody } from '../validation'
 import {
   baseUrl,
   deleteBlobs,
@@ -334,6 +334,7 @@ export function registerAccessIntelligence(r: Hono<Env>) {
   r.post('/api/reports/organizations/file/validate/azure', async (c) => {
     // Azure Event Grid callback of the official cloud. Files are checked in this server when the
     // upload ends, so only the handshake is answered; every other event is refused.
+    await assertBodyWithin(c, DEFAULT_MAX_JSON_BYTES, bodyTooLarge)
     const events = (await c.req.json().catch(() => null)) as
       | { eventType?: string; data?: { validationCode?: string } }[]
       | null

@@ -39,11 +39,11 @@ stolen device or backup; compromised dependency or CI; Cloudflare account takeov
 
 | | Threat | Mitigation | Residual |
 |---|---|---|---|
-| S | Credential stuffing, token forgery | Server hashes the client-supplied master hash again; JWTs signed with `JWT_SECRET`; per-account and per-IP rate limits planned (#1) | No CAPTCHA; 2FA strongly advised |
+| S | Credential stuffing, token forgery | Server hashes the client-supplied master hash again; JWTs signed with `JWT_SECRET`; durable D1 per-(IP + email) failed-login throttling with exponential backoff (5 free attempts, then 15 s doubling up to 15 min, reset on password success) and per-IP failed-login budget (20 per 15 min) plus edge rate limiting | No CAPTCHA; 2FA strongly advised; distributed attackers across many IPs are bounded per IP |
 | T | Tampered refresh token | Refresh tokens stored server-side, rotated, bound to a device | |
 | R | User denies action | Event log (#7) records auth events without secrets | Events are not tamper-evident |
-| I | User enumeration through prelogin or login errors | Prelogin returns deterministic fake KDF params for unknown accounts; uniform error text | Timing differences are not eliminated |
-| D | Login flood | Cloudflare WAF and rate limiting rules at the edge | Needs operator configuration |
+| I | User enumeration through prelogin or login errors | Prelogin returns deterministic fake KDF params for unknown accounts; uniform error text and identical rate-limit behaviour for known and unknown accounts | Timing differences are not eliminated |
+| D | Login flood or targeted account lockout | Per-(IP + email) throttling prevents a remote attacker from locking out a victim on another IP; per-IP failure budget bounds spraying; Cloudflare WAF and rate limiting rules at the edge | Shared NAT IPs share the per-IP failure budget; edge rules need operator configuration |
 | E | Stolen access token reused after password change | `security_stamp` rotation invalidates tokens | Window equals token lifetime |
 
 ### Vault (ciphers, folders, sends, attachments, orgs; TASKS #2 to #6)

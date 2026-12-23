@@ -80,6 +80,8 @@ export const pamAccessRequests = sqliteTable(
   (t) => [
     index('pam_access_requests_org_idx').on(t.organizationUuid, t.status),
     index('pam_access_requests_requester_idx').on(t.requesterUuid),
+    index('pam_access_requests_cipher_idx').on(t.cipherUuid),
+    index('pam_access_requests_status_expires_idx').on(t.status, t.expiresAt),
     uniqueIndex('pam_access_requests_pending_unique')
       .on(t.requesterUuid, t.cipherUuid)
       .where(sql`${t.status} = 0 and ${t.extensionOfLeaseUuid} is null`),
@@ -105,7 +107,10 @@ export const pamAccessDecisions = sqliteTable(
     comment: text('comment'),
     decidedAt: integer('decided_at').notNull(),
   },
-  (t) => [uniqueIndex('pam_access_decisions_request_unique').on(t.requestUuid)],
+  (t) => [
+    uniqueIndex('pam_access_decisions_request_unique').on(t.requestUuid),
+    index('pam_access_decisions_decider_idx').on(t.deciderUserUuid),
+  ],
 )
 
 /**
@@ -146,5 +151,6 @@ export const pamLeases = sqliteTable(
     index('pam_leases_cipher_idx').on(t.cipherUuid, t.status),
     index('pam_leases_requester_idx').on(t.requesterUuid),
     index('pam_leases_org_idx').on(t.organizationUuid, t.status),
+    index('pam_leases_status_not_after_idx').on(t.status, t.notAfter),
   ],
 )

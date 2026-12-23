@@ -25,7 +25,10 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>/manifest.json          tables, ordered 
   sign in again after a restore. `users.api_key` and `users.totp_recover` are stored AES-GCM encrypted under a key derived from a Worker secret
   (not in D1); before each export any remaining plain value is encrypted in place. Keep `DATA_ENCRYPTION_KEY` (or
   `JWT_SECRET`) to read them after a restore. Set `DATA_ENCRYPTION_KEY` before you ever rotate `JWT_SECRET`. Without it these secrets are sealed under `JWT_SECRET`, and rotating destroys every user API key and two-step recovery code that was not read while `JWT_SECRET_PREVIOUS` was still set, along with organisation secrets. Sealing them again on read is only a best-effort convenience; nothing re-seals in bulk. An unreadable value fails with 500 and is never overwritten.
-  TOTP secrets and other two-factor material are kept because a restore is useless without them.
+  TOTP seeds (`twofactor`, type 0) and Duo client secrets (`twofactor`, type 2; `organization_twofactor`, type 6) are
+  also AES-GCM sealed under the same Worker secret before storage and before each scheduled export; any unsealed value
+  is redacted if `exportDatabase` runs without `env`. Keep `DATA_ENCRYPTION_KEY` (or `JWT_SECRET`) so restored accounts
+  can still verify two-step login.
 - Nothing served to users may resolve a key under `backups/`; `src/blob-keys.ts` provides the guard.
 
 ## Consistency

@@ -2,6 +2,7 @@ import { env } from 'cloudflare:workers'
 import { afterEach, describe, expect, it } from 'vitest'
 import { generateTotpKey, totpAt } from '../src/auth/totp'
 import { clock } from '../src/auth/twofactor'
+import { sealAuthenticatorData, sealLegacyTwoFactorSecrets } from '../src/auth/twofactor-secrets'
 import { assert as assertion, newAuthenticator, register } from './authenticator'
 import { authed, createSession, form, json, login, type Session, withEnv } from './helpers'
 
@@ -208,6 +209,87 @@ describe('authenticator (TOTP)', () => {
       deviceName: 'cli',
     })
     expect(res.status).toBe(200)
+  })
+
+  it('seals TOTP seeds at rest, migrates legacy plaintext rows and fails closed on wrong key', async () => {
+    clock.now = () => FIXED
+    const email = 'tf-totp-seal@example.com'
+    const s = await createSession(email)
+    const { key } = await enableTotp(s)
+
+    const stored = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(stored?.data).toBeTruthy()
+    expect(stored?.data).not.toContain(key)
+    expect((JSON.parse(stored?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Downgrade to a legacy plaintext seed and confirm reading migrates it transparently.
+    await env.DB.prepare(
+      'UPDATE twofactor SET data = ? WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(JSON.stringify({ key }), email)
+      .run()
+    const got = await call(s, '/api/two-factor/get-authenticator', { masterPasswordHash: PW })
+    expect(got.status).toBe(200)
+    expect(got.body.authenticator).toEqual({ enabled: true, key })
+    const migrated = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(migrated?.data).not.toContain(key)
+    expect((JSON.parse(migrated?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Key rotation: old secret in JWT_SECRET_PREVIOUS opens and re-seals under the new secret.
+    const rotated = await withEnv(
+      {
+        DATA_ENCRYPTION_KEY: undefined,
+        JWT_SECRET: 'new-jwt-secret-for-twofactor-rotation',
+        JWT_SECRET_PREVIOUS: env.JWT_SECRET,
+      },
+      '/api/two-factor/get-authenticator',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ masterPasswordHash: PW }),
+      },
+    )
+    expect(rotated.status).toBe(200)
+    expect(((await rotated.json()) as any).authenticator).toEqual({ enabled: true, key })
+    const afterRotate = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(afterRotate?.data).not.toBe(migrated?.data)
+    expect((JSON.parse(afterRotate?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Wrong key fails closed with 500 and leaves the stored row untouched.
+    const broken = await withEnv(
+      { DATA_ENCRYPTION_KEY: 'b'.repeat(64) },
+      '/api/two-factor/get-authenticator',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ masterPasswordHash: PW }),
+      },
+    )
+    expect(broken.status).toBe(500)
+    const untouched = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(untouched?.data).toBe(afterRotate?.data)
   })
 })
 
@@ -962,5 +1044,58 @@ describe('security hardening', () => {
     expect((await attempt()).status).toBe(400)
     await seed(`two-factor:${user?.uuid}`)
     expect((await attempt()).status).toBe(429)
+  })
+
+  it('re-seals stale v1 TOTP seeds in the bulk pass during JWT_SECRET rotation', async () => {
+    clock.now = () => FIXED
+    const email = 'tf-rotate-bulk@example.com'
+    const s = await createSession(email)
+    const { key } = await enableTotp(s)
+    const user = await env.DB.prepare('select uuid from users where email = ?')
+      .bind(email)
+      .first<{ uuid: string }>()
+    if (!user) throw new Error('expected user row')
+    const secretA = 'a'.repeat(48)
+    const secretB = 'b'.repeat(48)
+    const envA = { ...env, DATA_ENCRYPTION_KEY: undefined, JWT_SECRET: secretA }
+    const sealedUnderA = await sealAuthenticatorData(envA, user.uuid, { key })
+    await sqlOne(
+      'update twofactor set data = ? where user_uuid = ? and atype = 0',
+      JSON.stringify(sealedUnderA),
+      user.uuid,
+    )
+
+    // Bulk pass under secret B with JWT_SECRET_PREVIOUS = secret A re-seals the stale v1 value.
+    const envRotating = {
+      ...env,
+      DATA_ENCRYPTION_KEY: undefined,
+      JWT_SECRET: secretB,
+      JWT_SECRET_PREVIOUS: secretA,
+    }
+    await sealLegacyTwoFactorSecrets(envRotating)
+
+    // After removing JWT_SECRET_PREVIOUS, TOTP login still succeeds under secret B alone.
+    clock.now = () => FIXED + 60_000
+    const code = (await totpAt(key, clock.now())) as string
+    const res = await withEnv(
+      { DATA_ENCRYPTION_KEY: undefined, JWT_SECRET: secretB, JWT_SECRET_PREVIOUS: undefined },
+      '/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: email,
+          password: PW,
+          deviceIdentifier: 'device-rotate',
+          deviceType: '9',
+          twoFactorProvider: '0',
+          twoFactorToken: code,
+        }).toString(),
+      },
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { access_token?: string }
+    expect(body.access_token).toBeTruthy()
   })
 })

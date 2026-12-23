@@ -47,8 +47,10 @@ pnpm exec cf workers secrets update ADMIN_SETUP_TOKEN # only without outgoing ma
 # optional mobile push (docs/push-notifications.md):
 # pnpm exec cf workers secrets update PUSH_INSTALLATION_ID
 # pnpm exec cf workers secrets update PUSH_INSTALLATION_KEY
-pnpm exec cf workers secrets update DATA_ENCRYPTION_KEY  # 32+ characters; seals API keys and integration tokens (docs/integrations.md)
+pnpm exec cf workers secrets update DATA_ENCRYPTION_KEY  # 32+ characters; seals API keys, 2FA secrets and integration tokens (docs/integrations.md)
 ```
+
+Set `DATA_ENCRYPTION_KEY` before rotating `JWT_SECRET`. Without `DATA_ENCRYPTION_KEY`, TOTP seeds and Duo client secrets are sealed (`v1.`) under `JWT_SECRET`, so keep `JWT_SECRET_PREVIOUS` set until a bulk pass (such as the scheduled backup export) has re-sealed stale `v1.` values under the new key. Rolling back to a pre-migration Worker version cannot read `v1.` two-factor values, and older backups created before sealing hold plaintext seeds until retention expires.
 
 Optional, for the Instance admin Health page (`docs/admin.md`): an API token that can only read
 analytics. In the Cloudflare dashboard open My Profile, API Tokens, Create Token, Create Custom Token,

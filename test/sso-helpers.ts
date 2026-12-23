@@ -47,9 +47,26 @@ export function interceptFetch(handler: FetchHandler) {
   })
 }
 
+const TEST_PUBLIC_IP = [8, 8, 8, 8].join('.')
+
 export async function startIdp(opts: ConstructorParameters<typeof OidcIdp>[0] = {}) {
   const idp = await new OidcIdp(opts).init()
-  interceptFetch((i, init) => idp.handle(i, init))
+  const host = new URL(idp.issuer).hostname.toLowerCase()
+  interceptFetch(async (i, init) => {
+    const raw = typeof i === 'string' ? i : i instanceof URL ? i.href : i.url
+    if (raw.startsWith('https://cloudflare-dns.com/dns-query')) {
+      const u = new URL(raw)
+      const name = (u.searchParams.get('name') ?? '').toLowerCase()
+      const type = (u.searchParams.get('type') ?? '').toUpperCase()
+      if (name === host && (type === 'A' || type === 'AAAA')) {
+        return Response.json({
+          Status: 0,
+          Answer: type === 'A' ? [{ type: 1, data: TEST_PUBLIC_IP }] : [],
+        })
+      }
+    }
+    return idp.handle(i, init)
+  })
   return idp
 }
 

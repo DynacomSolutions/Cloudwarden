@@ -41,6 +41,10 @@ export const ghActionsSyncTargets = sqliteTable(
     nextRunAt: integer('next_run_at'),
     /** Concurrency lease expiry (epoch ms); stops overlapping manual or cron runs. */
     leaseUntil: integer('lease_until').notNull().default(0),
+    /** Random owner token for the active concurrency lease; cleared on release. */
+    leaseToken: text('lease_token'),
+    /** Monotonic configuration revision incremented on every PUT; prevents stale run clobbering. */
+    configRevision: integer('config_revision').notNull().default(1),
     /** Organisation `secretsRevisionDate` observed on the last successful sync. */
     lastSyncedRevision: integer('last_synced_revision'),
     lastRunAt: integer('last_run_at'),
@@ -73,20 +77,25 @@ export const ghActionsSyncRuns = sqliteTable(
     trigger: text('trigger').notNull(),
     /** Acting member UUID for manual or configuration actions; null for scheduled sweeps. */
     actorUuid: text('actor_uuid'),
-    /** `'succeeded'`, `'partial'`, or `'failed'`. */
+    /** `'started'`, `'succeeded'`, `'partial'`, or `'failed'`. */
     status: text('status').notNull(),
     secretsSynced: integer('secrets_synced').notNull().default(0),
     variablesSynced: integer('variables_synced').notNull().default(0),
     failedCount: integer('failed_count').notNull().default(0),
     /** JSON array of per-item outcomes (`targetName`, `kind`, `action`, optional safe `error`). */
     items: text('items'),
+    /** Safe JSON destination metadata (`host`, `scope`, `owner`, `repo`). */
+    destination: text('destination'),
+    /** JSON array of changed field names for config audit events; null for sync runs. */
+    changedFields: text('changed_fields'),
     /** Safe top-level error summary, or null. */
     error: text('error'),
     startedAt: integer('started_at').notNull(),
-    finishedAt: integer('finished_at').notNull(),
+    finishedAt: integer('finished_at'),
   },
   (t) => [
     index('gh_actions_sync_runs_org_idx').on(t.organizationUuid, t.startedAt),
     index('gh_actions_sync_runs_target_idx').on(t.targetUuid, t.startedAt),
+    index('gh_actions_sync_runs_started_idx').on(t.startedAt),
   ],
 )

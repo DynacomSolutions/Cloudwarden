@@ -9,13 +9,16 @@ CREATE TABLE `gh_actions_sync_runs` (
 	`variables_synced` integer DEFAULT 0 NOT NULL,
 	`failed_count` integer DEFAULT 0 NOT NULL,
 	`items` text,
+	`destination` text,
+	`changed_fields` text,
 	`error` text,
 	`started_at` integer NOT NULL,
-	`finished_at` integer NOT NULL
+	`finished_at` integer
 );
 --> statement-breakpoint
 CREATE INDEX `gh_actions_sync_runs_org_idx` ON `gh_actions_sync_runs` (`organization_uuid`,`started_at`);--> statement-breakpoint
 CREATE INDEX `gh_actions_sync_runs_target_idx` ON `gh_actions_sync_runs` (`target_uuid`,`started_at`);--> statement-breakpoint
+CREATE INDEX `gh_actions_sync_runs_started_idx` ON `gh_actions_sync_runs` (`started_at`);--> statement-breakpoint
 CREATE TABLE `gh_actions_sync_targets` (
 	`uuid` text PRIMARY KEY NOT NULL,
 	`organization_uuid` text NOT NULL,
@@ -33,6 +36,8 @@ CREATE TABLE `gh_actions_sync_targets` (
 	`sync_on_change` integer DEFAULT false NOT NULL,
 	`next_run_at` integer,
 	`lease_until` integer DEFAULT 0 NOT NULL,
+	`lease_token` text,
+	`config_revision` integer DEFAULT 1 NOT NULL,
 	`last_synced_revision` integer,
 	`last_run_at` integer,
 	`last_success_at` integer,

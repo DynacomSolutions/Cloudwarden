@@ -1,3 +1,4 @@
+import { isRedirectStatus, readBoundedText } from '../outbound'
 import { safeEqualStrings, utf8 } from './crypto'
 
 /**
@@ -29,8 +30,14 @@ const DEFAULT_SERVERS = [
   'https://api5.yubico.com/wsapi/2.0/verify',
 ]
 
-/** Network seam. Tests replace `fetch` to answer as YubiCloud. */
-export const yubicoNet = { fetch: (input: string, init?: RequestInit) => fetch(input, init) }
+const YUBICO_TIMEOUT_MS = 5_000
+const YUBICO_MAX_BYTES = 16 * 1024
+
+/** Network seam. Tests replace `fetch` or `timeoutMs` to answer as YubiCloud. */
+export const yubicoNet = {
+  fetch: (input: string, init?: RequestInit) => fetch(input, init),
+  timeoutMs: YUBICO_TIMEOUT_MS,
+}
 
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
 
@@ -97,9 +104,17 @@ export async function verifyOtp(cfg: YubicoConfig, otp: string): Promise<OtpPosi
   }
   for (const server of cfg.server ? [cfg.server] : DEFAULT_SERVERS) {
     try {
-      const res = await yubicoNet.fetch(`${server}?${query}`, { redirect: 'error' })
-      if (!res.ok) continue
-      const body = parseResponse(await res.text())
+      const signal = AbortSignal.timeout(yubicoNet.timeoutMs)
+      const res = await yubicoNet.fetch(`${server}?${query}`, { redirect: 'manual', signal })
+      if (isRedirectStatus(res.status)) {
+        await res.body?.cancel().catch(() => {})
+        return null
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        continue
+      }
+      const body = parseResponse(await readBoundedText(res, { maxBytes: YUBICO_MAX_BYTES, signal }))
       if (!(await responseValid(body, params, cfg.secretKey))) return null
       const counter = Number(body.sessioncounter)
       const use = Number(body.sessionuse)

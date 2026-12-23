@@ -4,9 +4,23 @@
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
 import { isBlockedIpLiteral } from '../icons/ssrf'
+import { isRedirectStatus, ResponseTooLargeError, readBoundedText } from '../outbound'
 
 const DOH_URL = 'https://cloudflare-dns.com/dns-query'
+const DOH_TIMEOUT_MS = 5_000
+const DOH_MAX_BYTES = 64 * 1024
 export const FETCH_TIMEOUT_MS = 15_000
+
+/** Keeps the active request timeout attached to a Response through subsequent body reads. */
+const responseTimeouts = new WeakMap<Response, { signal: AbortSignal; clear: () => void }>()
+
+/** Releases the total-request deadline attached to a Response from `safeFetch`. */
+export function clearResponseTimeout(res: Response): void {
+  const timeout = responseTimeouts.get(res)
+  if (!timeout) return
+  timeout.clear()
+  responseTimeouts.delete(res)
+}
 
 /** Lower-case host name, or null when it is not an acceptable peer domain. */
 export function parsePeerDomain(input: string): string | null {
@@ -33,13 +47,27 @@ const transportOf = (env: Bindings): Transport =>
     : (r) => fetch(r)
 
 async function resolve(transport: Transport, host: string, type: 'A' | 'AAAA') {
-  const res = await transport(
-    new Request(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
-      headers: { accept: 'application/dns-json' },
-    }),
-  )
-  if (!res.ok) throw new ApiError(502, 'Could not resolve the peer domain.')
-  const body = (await res.json()) as { Status?: number; Answer?: { type: number; data: string }[] }
+  const signal = AbortSignal.timeout(DOH_TIMEOUT_MS)
+  let res: Response
+  let text: string
+  try {
+    res = await transport(
+      new Request(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
+        headers: { accept: 'application/dns-json' },
+        redirect: 'manual',
+        signal,
+      }),
+    )
+    if (isRedirectStatus(res.status) || !res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new ApiError(502, 'Could not resolve the peer domain.')
+    }
+    text = await readBoundedText(res, { maxBytes: DOH_MAX_BYTES, signal })
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    throw new ApiError(502, 'Could not resolve the peer domain.')
+  }
+  const body = JSON.parse(text) as { Status?: number; Answer?: { type: number; data: string }[] }
   const want = type === 'A' ? 1 : 28
   return (body.Answer ?? []).filter((a) => a.type === want).map((a) => a.data)
 }
@@ -59,10 +87,16 @@ export async function assertPublicHost(env: Bindings, host: string): Promise<voi
 }
 
 /**
- * Fetches an https URL on a vetted peer domain. Redirects are refused and the call times out.
- * `checkDns` can be skipped only for a request that just checked the same host.
+ * Fetches an https URL on a vetted peer domain. Redirects are refused and the call times out
+ * across both headers and body reads. `checkDns` can be skipped only for a request that just
+ * checked the same host.
  */
-export async function safeFetch(env: Bindings, request: Request, checkDns = true) {
+export async function safeFetch(
+  env: Bindings,
+  request: Request,
+  checkDns = true,
+  timeoutMs = FETCH_TIMEOUT_MS,
+) {
   const url = new URL(request.url)
   if (url.protocol !== 'https:' || url.port !== '' || url.username || url.password) {
     throw new ApiError(400, 'Federation only talks to https peers on the default port.')
@@ -70,21 +104,78 @@ export async function safeFetch(env: Bindings, request: Request, checkDns = true
   if (!parsePeerDomain(url.hostname)) throw new ApiError(400, 'Invalid peer domain.')
   if (checkDns) await assertPublicHost(env, url.hostname)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+  let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+  }, timeoutMs)
+  const clear = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
   try {
     const res = await transportOf(env)(
       new Request(request, { redirect: 'manual', signal: controller.signal }),
     )
-    if (res.status >= 300 && res.status < 400) {
+    if (isRedirectStatus(res.status)) {
+      clear()
+      await res.body?.cancel().catch(() => {})
       throw new ApiError(502, 'The peer answered with a redirect, which federation refuses.')
     }
+    responseTimeouts.set(res, { signal: controller.signal, clear })
     return res
   } catch (err) {
+    clear()
     if (err instanceof ApiError) throw err
     throw new ApiError(502, 'The peer could not be reached.')
-  } finally {
-    clearTimeout(timer)
   }
+}
+
+/**
+ * Releases the total-request deadline on `res` and wraps its body stream with a per-chunk idle
+ * timeout so large relayed attachments (up to 100 MiB) are not cut off by the 15 s request cap
+ * while stalled upstream streams still abort.
+ */
+export function relayBody(
+  res: Response,
+  idleTimeoutMs = FETCH_TIMEOUT_MS,
+): ReadableStream<Uint8Array> | null {
+  clearResponseTimeout(res)
+  if (!res.body) return null
+  const reader = res.body.getReader()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const idle = new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          void reader.cancel().catch(() => {})
+          reject(new DOMException('The stream timed out while idle.', 'TimeoutError'))
+        }, idleTimeoutMs)
+      })
+      try {
+        const { done, value } = await Promise.race([reader.read(), idle])
+        clearIdle()
+        if (done) {
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (err) {
+        clearIdle()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      clearIdle()
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
 }
 
 /** Reads a JSON body of at most `limit` bytes. */
@@ -98,27 +189,15 @@ export async function readJson<T>(res: Response, limit = 8 * 1024 * 1024): Promi
 }
 
 export async function readText(res: Response, limit: number): Promise<string> {
-  const declared = Number(res.headers.get('content-length') ?? '0')
-  if (declared > limit) throw new ApiError(502, 'The peer response is too large.')
-  const reader = res.body?.getReader()
-  if (!reader) return ''
-  const chunks: Uint8Array[] = []
-  let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > limit) {
-      await reader.cancel()
+  const timeout = responseTimeouts.get(res)
+  try {
+    return await readBoundedText(res, { maxBytes: limit, signal: timeout?.signal })
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
       throw new ApiError(502, 'The peer response is too large.')
     }
-    chunks.push(value)
+    throw new ApiError(502, 'The peer could not be reached.')
+  } finally {
+    clearResponseTimeout(res)
   }
-  const out = new Uint8Array(total)
-  let o = 0
-  for (const c of chunks) {
-    out.set(c, o)
-    o += c.byteLength
-  }
-  return new TextDecoder().decode(out)
 }

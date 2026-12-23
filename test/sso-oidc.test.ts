@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { generateTotpKey, totpAt } from '../src/auth/totp'
 import { clock } from '../src/auth/twofactor'
 import { createDb, schema } from '../src/db'
+import { discover, oidcNet } from '../src/sso/oidc'
 import { BASE, login } from './helpers'
 import type { OidcIdp } from './oidc-idp'
 import { actor, addMember, createOrg, linkParams, mail } from './org-helpers'
@@ -13,6 +14,7 @@ import {
   callback,
   codeFrom,
   configureOidc,
+  interceptFetch,
   oidcLogin,
   redeem,
   startIdp,
@@ -621,5 +623,126 @@ describe('SSO configuration', () => {
   it('reports the SSO URL in the server configuration', async () => {
     const res = await call('/api/config')
     expect(((await res.json()) as any).environment.sso).toBe(`${env.DOMAIN}/sso`)
+  })
+
+  it('guards OIDC discovery against non-public hosts, redirects and oversized bodies', async () => {
+    const publicIp = [8, 8, 8, 8].join('.')
+    const metadataIp = [169, 254, 169, 254].join('.')
+    const seenRedirects: (string | undefined)[] = []
+    let reachedPrivate = false
+
+    interceptFetch(async (input, init) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const u = new URL(raw)
+      if (u.hostname === 'cloudflare-dns.com' && u.pathname === '/dns-query') {
+        const name = (u.searchParams.get('name') ?? '').toLowerCase()
+        const type = (u.searchParams.get('type') ?? '').toUpperCase()
+        if (name === 'rebind.example.com') {
+          return Response.json({
+            Status: 0,
+            Answer: type === 'A' ? [{ type: 1, data: metadataIp }] : [],
+          })
+        }
+        if (
+          name === 'redir-oidc.example.com' ||
+          name === 'huge-oidc.example.com' ||
+          name === 'slow-oidc.example.com'
+        ) {
+          return Response.json({
+            Status: 0,
+            Answer: type === 'A' ? [{ type: 1, data: publicIp }] : [],
+          })
+        }
+        return null
+      }
+      if (
+        u.hostname === '127.0.0.1' ||
+        u.hostname === 'internal.local' ||
+        u.hostname === 'rebind.example.com'
+      ) {
+        reachedPrivate = true
+        return Response.json({ issuer: u.origin })
+      }
+      if (u.hostname === 'redir-oidc.example.com') {
+        seenRedirects.push(init?.redirect)
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://127.0.0.1/latest/meta-data/' },
+        })
+      }
+      if (u.hostname === 'huge-oidc.example.com') {
+        const pad = 'a'.repeat(300 * 1024)
+        return new Response(JSON.stringify({ issuer: 'https://huge-oidc.example.com', pad }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (u.hostname === 'slow-oidc.example.com') {
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return null
+    })
+
+    // Non-public hosts and DNS resolving to link-local/private IPs must be rejected before fetch.
+    await expect(
+      discover({
+        authority: 'https://127.0.0.1',
+        metadataAddress: 'https://127.0.0.1/.well-known/openid-configuration',
+      }),
+    ).rejects.toThrow()
+    await expect(
+      discover({
+        authority: 'https://internal.local',
+        metadataAddress: 'https://internal.local/meta',
+      }),
+    ).rejects.toThrow()
+    await expect(
+      discover({
+        authority: 'https://rebind.example.com',
+        metadataAddress: 'https://rebind.example.com/meta',
+      }),
+    ).rejects.toThrow()
+    await expect(discover({ authority: 'https://rebind.example.com' })).rejects.toThrow()
+    expect(reachedPrivate).toBe(false)
+
+    // 3xx redirects must not be followed (redirect: 'manual' + explicit rejection).
+    await expect(
+      discover({
+        authority: 'https://redir-oidc.example.com',
+        metadataAddress: 'https://redir-oidc.example.com/meta',
+      }),
+    ).rejects.toThrow()
+    expect(seenRedirects).toEqual(['manual'])
+    expect(reachedPrivate).toBe(false)
+
+    // Oversized discovery responses must be rejected.
+    await expect(
+      discover({
+        authority: 'https://huge-oidc.example.com',
+        metadataAddress: 'https://huge-oidc.example.com/meta',
+      }),
+    ).rejects.toThrow()
+
+    // Stalled discovery response bodies must time out rather than hang.
+    const prevTimeout = oidcNet.timeoutMs
+    oidcNet.timeoutMs = 50
+    try {
+      const outcome = await Promise.race([
+        discover({
+          authority: 'https://slow-oidc.example.com',
+          metadataAddress: 'https://slow-oidc.example.com/meta',
+        })
+          .then(() => 'resolved')
+          .catch((err: unknown) => err),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 400)),
+      ])
+      expect(outcome).not.toBe('hung')
+      expect(outcome).toBeInstanceOf(Error)
+    } finally {
+      oidcNet.timeoutMs = prevTimeout
+    }
   })
 })

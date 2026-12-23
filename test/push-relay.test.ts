@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PushType, pushLogOut, pushOrgUpdate, pushUserUpdate } from '../src/notifications/publish'
-import { relayConfig, relayStatus } from '../src/notifications/relay'
+import { relayConfig, relayNet, relayStatus, relayTestConnection } from '../src/notifications/relay'
 import { BASE, createSession } from './helpers'
 
 const cfg = {
@@ -15,9 +15,12 @@ interface Seen {
   method: string
   auth: string | null
   body: any
+  signal: AbortSignal | null | undefined
 }
 let seen: Seen[] = []
-let respond: (url: string, n: number) => Response = (url) =>
+let respond: (url: string, n: number, init?: RequestInit) => Response | Promise<Response> = (
+  url,
+) =>
   url.endsWith('/connect/token')
     ? Response.json({ access_token: 'relay-token', expires_in: 3600 })
     : new Response(null, { status: 200 })
@@ -41,8 +44,9 @@ beforeEach(() => {
       method: init?.method ?? 'GET',
       auth: new Headers(init?.headers).get('Authorization'),
       body,
+      signal: init?.signal,
     })
-    return respond(url, seen.length)
+    return respond(url, seen.length, init)
   }) as typeof fetch
 })
 afterEach(() => {
@@ -272,4 +276,34 @@ it('deleting an account deregisters its mobile devices from the relay', async ()
       `https://push.bitwarden.com/push/${deviceId}`,
     ),
   )
+})
+
+it('attaches an AbortSignal timeout to relay token and push calls', async () => {
+  const freshEnv = {
+    ...on,
+    PUSH_INSTALLATION_ID: '00000000-0000-4000-8000-000000000099',
+    PUSH_INSTALLATION_KEY: 'installation-key-timeout-test',
+  }
+  await pushUserUpdate(freshEnv, crypto.randomUUID(), PushType.SyncVault, {
+    UserId: 'u',
+    Date: 'd',
+  })
+  const tokenCall = seen.find((s) => s.url.endsWith('/connect/token'))
+  const sendCall = seen.find((s) => s.url.endsWith('/push/send'))
+  expect(tokenCall?.signal).toBeInstanceOf(AbortSignal)
+  expect(sendCall?.signal).toBeInstanceOf(AbortSignal)
+
+  // Stalled token response body times out cleanly instead of hanging.
+  const prevTimeout = relayNet.timeoutMs
+  relayNet.timeoutMs = 50
+  respond = () => new Response(new ReadableStream({ start() {} }), { status: 200 })
+  try {
+    const stalled = await Promise.race([
+      relayTestConnection(freshEnv),
+      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 400)),
+    ])
+    expect(stalled).toBe('unreachable')
+  } finally {
+    relayNet.timeoutMs = prevTimeout
+  }
 })

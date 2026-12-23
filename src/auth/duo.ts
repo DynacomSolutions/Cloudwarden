@@ -1,3 +1,4 @@
+import { isRedirectStatus, readBoundedText } from '../outbound'
 import { fromB64u, safeEqualStrings, toB64u, utf8 } from './crypto'
 
 /**
@@ -24,9 +25,14 @@ export const DUO_CLIENT_ID_RE = /^[A-Za-z0-9]{20}$/
 export const DUO_CLIENT_SECRET_RE = /^[A-Za-z0-9]{40}$/
 
 const JWT_LIFETIME_S = 300
+const DUO_TIMEOUT_MS = 10_000
+const DUO_MAX_BYTES = 64 * 1024
 
-/** Network seam. Tests replace `fetch` to answer as Duo. */
-export const duoNet = { fetch: (input: string, init?: RequestInit) => fetch(input, init) }
+/** Network seam. Tests replace `fetch` or `timeoutMs` to answer as Duo. */
+export const duoNet = {
+  fetch: (input: string, init?: RequestInit) => fetch(input, init),
+  timeoutMs: DUO_TIMEOUT_MS,
+}
 
 const b64uJson = (v: unknown) => toB64u(utf8(JSON.stringify(v)))
 
@@ -101,6 +107,7 @@ const ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
 export async function duoHealthCheck(cfg: DuoConfig, nowS = Math.floor(Date.now() / 1000)) {
   if (!isDuoHost(cfg.host)) return false
   try {
+    const signal = AbortSignal.timeout(duoNet.timeoutMs)
     const res = await duoNet.fetch(endpoint(cfg.host, 'health_check'), {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -108,10 +115,16 @@ export async function duoHealthCheck(cfg: DuoConfig, nowS = Math.floor(Date.now(
         client_id: cfg.clientId,
         client_assertion: await clientAssertion(cfg, endpoint(cfg.host, 'health_check'), nowS),
       }),
-      redirect: 'error',
+      redirect: 'manual',
+      signal,
     })
-    if (!res.ok) return false
-    const body = (await res.json()) as { stat?: string }
+    if (isRedirectStatus(res.status) || !res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return false
+    }
+    const body = JSON.parse(await readBoundedText(res, { maxBytes: DUO_MAX_BYTES, signal })) as {
+      stat?: string
+    }
     return body.stat === 'OK'
   } catch {
     return false
@@ -192,6 +205,7 @@ export async function duoVerifyCode(
   if (!isDuoHost(cfg.host) || !code) return false
   try {
     const url = endpoint(cfg.host, 'token')
+    const signal = AbortSignal.timeout(duoNet.timeoutMs)
     const res = await duoNet.fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -203,10 +217,16 @@ export async function duoVerifyCode(
         client_assertion_type: ASSERTION_TYPE,
         client_assertion: await clientAssertion(cfg, url, nowS),
       }),
-      redirect: 'error',
+      redirect: 'manual',
+      signal,
     })
-    if (!res.ok) return false
-    const body = (await res.json()) as { id_token?: string }
+    if (isRedirectStatus(res.status) || !res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return false
+    }
+    const body = JSON.parse(await readBoundedText(res, { maxBytes: DUO_MAX_BYTES, signal })) as {
+      id_token?: string
+    }
     if (!body.id_token) return false
     const claims = await verifyHs512(body.id_token, cfg.clientSecret, nowS)
     return claims !== null && idTokenValid(claims, cfg, username, await nonceFor(state), nowS)

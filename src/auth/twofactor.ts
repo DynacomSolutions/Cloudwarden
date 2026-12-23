@@ -15,6 +15,7 @@ import { type DuoConfig, duoAuthUrl, duoVerifyCode } from './duo'
 import { signingSecret, signJwt, verificationSecrets, verifyJwt } from './jwt'
 import { verifyMasterPassword } from './passwords'
 import { base32Encode, generateTotpKey, verifyTotp } from './totp'
+import { openAuthenticatorRow, openOrgDuoRow, openUserDuoRow } from './twofactor-secrets'
 import { openUserSecret, sealUserSecret } from './user-secrets'
 import {
   checkChallenge,
@@ -725,8 +726,15 @@ async function challengeBody(
     } else if (row.atype === TwoFactorType.WebAuthn) {
       const data = parseData<WebAuthnData>(row) ?? { credentials: [] }
       params[String(row.atype)] = await assertionOptions(c.env, user, data)
-    } else if (row.atype === TwoFactorType.Duo || row.atype === TwoFactorType.OrganizationDuo) {
-      params[String(row.atype)] = await duoParams(c, user, parseData<DuoData>(row), device)
+    } else if (row.atype === TwoFactorType.Duo) {
+      params[String(row.atype)] = await duoParams(c, user, await openUserDuoRow(c.env, row), device)
+    } else if (row.atype === TwoFactorType.OrganizationDuo) {
+      params[String(row.atype)] = await duoParams(
+        c,
+        user,
+        await openOrgDuoRow(c.env, { organizationUuid: row.uuid, data: row.data }),
+        device,
+      )
     } else if (row.atype === TwoFactorType.YubiKey) {
       params[String(row.atype)] = { Nfc: parseData<YubiKeyData>(row)?.nfc ?? false }
     } else {
@@ -811,7 +819,7 @@ export const enforceTwoFactor: TwoFactorHook = async (c, user, form) => {
   const row = rows.find((r) => r.atype === provider)
   let ok = false
   if (row?.atype === TwoFactorType.Authenticator) {
-    const data = parseData<{ key: string }>(row)
+    const data = await openAuthenticatorRow(c.env, row)
     const step = data ? await verifyTotp(data.key, token, clock.now(), row.lastUsed) : null
     if (step !== null) {
       const result = await db
@@ -825,9 +833,13 @@ export const enforceTwoFactor: TwoFactorHook = async (c, user, form) => {
   } else if (row?.atype === TwoFactorType.WebAuthn) {
     ok = await verifyWebAuthnLogin(c, db, user, row, token)
   } else if (row?.atype === TwoFactorType.Duo || row?.atype === TwoFactorType.OrganizationDuo) {
-    const configs = (row.atype === TwoFactorType.Duo ? [row] : orgDuo)
-      .map((r) => parseData<DuoData>(r))
-      .filter((d): d is DuoData => d !== null)
+    const opened =
+      row.atype === TwoFactorType.Duo
+        ? [await openUserDuoRow(c.env, row)]
+        : await Promise.all(
+            orgDuo.map((r) => openOrgDuoRow(c.env, { organizationUuid: r.uuid, data: r.data })),
+          )
+    const configs = opened.filter((d): d is DuoData => d !== null)
     ok = await verifyDuoLogin(c, db, user, row.atype, configs, token, form.deviceIdentifier?.trim())
   } else if (row?.atype === TwoFactorType.YubiKey) {
     ok = await verifyYubiKeyLogin(c.env, db, row, token)

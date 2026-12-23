@@ -1,7 +1,14 @@
 import { env } from 'cloudflare:workers'
 import { afterEach, describe, expect, it } from 'vitest'
-import { duoNet, nonceFor, signHs512, verifyHs512 } from '../src/auth/duo'
-import { isLater, signingString, signParams, yubicoNet } from '../src/auth/yubico'
+import {
+  duoHealthCheck,
+  duoNet,
+  duoVerifyCode,
+  nonceFor,
+  signHs512,
+  verifyHs512,
+} from '../src/auth/duo'
+import { isLater, signingString, signParams, verifyOtp, yubicoNet } from '../src/auth/yubico'
 import { BASE, createSession, login } from './helpers'
 import { actor, addMember, createOrg } from './org-helpers'
 
@@ -11,10 +18,14 @@ const CLIENT_ID = 'DIABCDEFGHIJKLMNOPQR'
 const SECRET = 'a'.repeat(40)
 
 const realDuo = duoNet.fetch
+const realDuoTimeout = duoNet.timeoutMs
 const realYubico = yubicoNet.fetch
+const realYubicoTimeout = yubicoNet.timeoutMs
 afterEach(() => {
   duoNet.fetch = realDuo
+  duoNet.timeoutMs = realDuoTimeout
   yubicoNet.fetch = realYubico
+  yubicoNet.timeoutMs = realYubicoTimeout
 })
 
 const call = async (token: string, path: string, body: unknown, method = 'POST') => {
@@ -101,8 +112,9 @@ function fakeYubiCloud(valid: Set<string>) {
   const used = new Set<string>()
   let uses = 0
   const seen: URLSearchParams[] = []
-  yubicoNet.fetch = async (input) => {
-    const q = new URL(input).searchParams
+  yubicoNet.fetch = async (input, init) => {
+    const req = new Request(input, init)
+    const q = new URL(req.url).searchParams
     seen.push(q)
     const request = Object.fromEntries(q.entries())
     const expected = await signParams(request, yubiEnv.YUBICO_SECRET_KEY)
@@ -240,8 +252,9 @@ describe('YubiKey OTP', () => {
     const email = 'yk-forged@example.com'
     const s = await createSession(email)
     const key = otp(ID_A, 1)
-    yubicoNet.fetch = async (input) => {
-      const q = new URL(input).searchParams
+    yubicoNet.fetch = async (input, init) => {
+      const req = new Request(input, init)
+      const q = new URL(req.url).searchParams
       // Unsigned "OK" without a valid signature.
       return new Response(`otp=${q.get('otp')}\nnonce=${q.get('nonce')}\nstatus=OK\nh=AAAA\n`)
     }
@@ -268,6 +281,50 @@ describe('YubiKey OTP', () => {
     expect(res.status).toBe(400)
     expect(((await res.json()) as any).message).toContain('YUBICO_CLIENT_ID')
   })
+
+  it('rejects 3xx redirects and attaches an AbortSignal to YubiCloud requests', async () => {
+    const seenInits: (RequestInit | undefined)[] = []
+    yubicoNet.fetch = async (input, init) => {
+      seenInits.push(init)
+      new Request(input, init)
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://evil.example.com/wsapi/2.0/verify' },
+      })
+    }
+    const result = await verifyOtp(
+      {
+        clientId: yubiEnv.YUBICO_CLIENT_ID,
+        secretKey: yubiEnv.YUBICO_SECRET_KEY,
+      },
+      otp(ID_A, 1),
+    )
+    expect(result).toBeNull()
+    expect(seenInits.length).toBeGreaterThan(0)
+    for (const init of seenInits) {
+      expect(init?.redirect).toBe('manual')
+      expect(init?.signal).toBeInstanceOf(AbortSignal)
+    }
+
+    // Stalled body reads also time out rather than hanging indefinitely.
+    yubicoNet.timeoutMs = 50
+    yubicoNet.fetch = async (input, init) => {
+      new Request(input, init)
+      return new Response(new ReadableStream({ start() {} }), { status: 200 })
+    }
+    const stalled = await Promise.race([
+      verifyOtp(
+        {
+          clientId: yubiEnv.YUBICO_CLIENT_ID,
+          secretKey: yubiEnv.YUBICO_SECRET_KEY,
+          server: 'https://api.yubico.com/wsapi/2.0/verify',
+        },
+        otp(ID_A, 2),
+      ),
+      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 400)),
+    ])
+    expect(stalled).toBeNull()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -279,8 +336,9 @@ function fakeDuo(opts: { result?: string; secret?: string; nonce?: string } = {}
   const secret = opts.secret ?? SECRET
   const calls: string[] = []
   duoNet.fetch = async (url, init) => {
-    calls.push(url)
-    const params = new URLSearchParams(String(init?.body))
+    const req = new Request(url, init)
+    calls.push(req.url)
+    const params = new URLSearchParams(await req.text())
     const assertion = await verifyHs512(params.get('client_assertion') ?? '', secret)
     if (!assertion || assertion.iss !== CLIENT_ID || assertion.aud !== url) {
       return new Response('{}', { status: 401 })
@@ -509,5 +567,123 @@ describe('Duo', () => {
     })
     expect(del.status).toBe(200)
     expect((await tokenLogin(member.email, {})).status).toBe(200)
+  })
+
+  it('rejects 3xx redirects and attaches an AbortSignal to Duo requests', async () => {
+    const seenInits: (RequestInit | undefined)[] = []
+    duoNet.fetch = async (url, init) => {
+      seenInits.push(init)
+      new Request(url, init)
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://evil.example.com/oauth/v1/token' },
+      })
+    }
+    const cfg = { host: HOST, clientId: CLIENT_ID, clientSecret: SECRET }
+    expect(await duoHealthCheck(cfg)).toBe(false)
+    expect(
+      await duoVerifyCode(
+        cfg,
+        'code',
+        `${BASE}/duo-redirect-connector.html?client=web`,
+        'u@example.com',
+        'nonce',
+      ),
+    ).toBe(false)
+    expect(seenInits).toHaveLength(2)
+    for (const init of seenInits) {
+      expect(init?.redirect).toBe('manual')
+      expect(init?.signal).toBeInstanceOf(AbortSignal)
+    }
+
+    // Stalled body reads also time out rather than hanging indefinitely.
+    duoNet.timeoutMs = 50
+    duoNet.fetch = async (url, init) => {
+      new Request(url, init)
+      return new Response(new ReadableStream({ start() {} }), { status: 200 })
+    }
+    const stalled = await Promise.race([
+      duoHealthCheck(cfg),
+      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 400)),
+    ])
+    expect(stalled).toBe(false)
+  })
+
+  it('seals personal and org Duo client secrets at rest and migrates legacy plaintext rows on read', async () => {
+    const owner = await actor('duo-seal-owner@example.com')
+    const member = await actor('duo-seal-member@example.com')
+    const org = await createOrg(owner)
+    await addMember(owner, org.id, member)
+    fakeDuo()
+
+    const putUser = await owner.call('/api/two-factor/duo', 'PUT', {
+      ...duoBody,
+      masterPasswordHash: PW,
+    })
+    expect(putUser.status).toBe(200)
+    const userRow = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 2',
+    )
+      .bind(owner.email)
+      .first<{ data: string }>()
+    expect(userRow?.data).toBeTruthy()
+    expect(userRow?.data).not.toContain(SECRET)
+    expect((JSON.parse(userRow?.data ?? '{}') as { clientSecret?: string }).clientSecret).toMatch(
+      /^v1\./,
+    )
+
+    // Downgrade the user Duo row to legacy plaintext and confirm read migrates it back to v1.
+    await env.DB.prepare(
+      'UPDATE twofactor SET data = ? WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 2',
+    )
+      .bind(JSON.stringify(duoBody), owner.email)
+      .run()
+    const gotUser = await owner.json('/api/two-factor/get-duo', 'POST', { masterPasswordHash: PW })
+    expect(gotUser.duo.enabled).toBe(true)
+    expect(gotUser.duo.clientSecret).toMatch(/^\*+aaaa$/)
+    const migratedUser = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 2',
+    )
+      .bind(owner.email)
+      .first<{ data: string }>()
+    expect(migratedUser?.data).not.toContain(SECRET)
+    expect(
+      (JSON.parse(migratedUser?.data ?? '{}') as { clientSecret?: string }).clientSecret,
+    ).toMatch(/^v1\./)
+
+    const putOrg = await owner.call(`/api/organizations/${org.id}/two-factor/duo`, 'PUT', {
+      ...duoBody,
+      masterPasswordHash: PW,
+    })
+    expect(putOrg.status).toBe(200)
+    const orgRow = await env.DB.prepare(
+      'SELECT data FROM organization_twofactor WHERE organization_uuid = ? AND atype = 6',
+    )
+      .bind(org.id)
+      .first<{ data: string }>()
+    expect(orgRow?.data).toBeTruthy()
+    expect(orgRow?.data).not.toContain(SECRET)
+    expect((JSON.parse(orgRow?.data ?? '{}') as { clientSecret?: string }).clientSecret).toMatch(
+      /^v1\./,
+    )
+
+    // Downgrade the org Duo row to legacy plaintext and confirm member login migrates it back to v1.
+    await env.DB.prepare(
+      'UPDATE organization_twofactor SET data = ? WHERE organization_uuid = ? AND atype = 6',
+    )
+      .bind(JSON.stringify(duoBody), org.id)
+      .run()
+    const ch = await tokenLogin(member.email, {})
+    expect(ch.status).toBe(400)
+    expect(ch.body.TwoFactorProviders).toEqual(['6'])
+    const migratedOrg = await env.DB.prepare(
+      'SELECT data FROM organization_twofactor WHERE organization_uuid = ? AND atype = 6',
+    )
+      .bind(org.id)
+      .first<{ data: string }>()
+    expect(migratedOrg?.data).not.toContain(SECRET)
+    expect(
+      (JSON.parse(migratedOrg?.data ?? '{}') as { clientSecret?: string }).clientSecret,
+    ).toMatch(/^v1\./)
   })
 })

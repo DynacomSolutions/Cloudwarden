@@ -209,6 +209,87 @@ describe('authenticator (TOTP)', () => {
     })
     expect(res.status).toBe(200)
   })
+
+  it('seals TOTP seeds at rest, migrates legacy plaintext rows and fails closed on wrong key', async () => {
+    clock.now = () => FIXED
+    const email = 'tf-totp-seal@example.com'
+    const s = await createSession(email)
+    const { key } = await enableTotp(s)
+
+    const stored = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(stored?.data).toBeTruthy()
+    expect(stored?.data).not.toContain(key)
+    expect((JSON.parse(stored?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Downgrade to a legacy plaintext seed and confirm reading migrates it transparently.
+    await env.DB.prepare(
+      'UPDATE twofactor SET data = ? WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(JSON.stringify({ key }), email)
+      .run()
+    const got = await call(s, '/api/two-factor/get-authenticator', { masterPasswordHash: PW })
+    expect(got.status).toBe(200)
+    expect(got.body.authenticator).toEqual({ enabled: true, key })
+    const migrated = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(migrated?.data).not.toContain(key)
+    expect((JSON.parse(migrated?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Key rotation: old secret in JWT_SECRET_PREVIOUS opens and re-seals under the new secret.
+    const rotated = await withEnv(
+      {
+        DATA_ENCRYPTION_KEY: undefined,
+        JWT_SECRET: 'new-jwt-secret-for-twofactor-rotation',
+        JWT_SECRET_PREVIOUS: env.JWT_SECRET,
+      },
+      '/api/two-factor/get-authenticator',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ masterPasswordHash: PW }),
+      },
+    )
+    expect(rotated.status).toBe(200)
+    expect(((await rotated.json()) as any).authenticator).toEqual({ enabled: true, key })
+    const afterRotate = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(afterRotate?.data).not.toBe(migrated?.data)
+    expect((JSON.parse(afterRotate?.data ?? '{}') as { key?: string }).key).toMatch(/^v1\./)
+
+    // Wrong key fails closed with 500 and leaves the stored row untouched.
+    const broken = await withEnv(
+      { DATA_ENCRYPTION_KEY: 'b'.repeat(64) },
+      '/api/two-factor/get-authenticator',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${s.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ masterPasswordHash: PW }),
+      },
+    )
+    expect(broken.status).toBe(500)
+    const untouched = await env.DB.prepare(
+      'SELECT data FROM twofactor WHERE user_uuid = (SELECT uuid FROM users WHERE email = ?) AND atype = 0',
+    )
+      .bind(email)
+      .first<{ data: string }>()
+    expect(untouched?.data).toBe(afterRotate?.data)
+  })
 })
 
 describe('remember token', () => {

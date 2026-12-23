@@ -3,7 +3,7 @@ import { env } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
 import { assertForwardable } from '../src/federation/hosting'
 import { fingerprintOf, loadIdentity, normaliseFingerprint } from '../src/federation/identity'
-import { parsePeerDomain } from '../src/federation/net'
+import { parsePeerDomain, readText, safeFetch } from '../src/federation/net'
 import { sanitizeCipher } from '../src/federation/sanitize'
 import {
   contentDigest,
@@ -137,5 +137,37 @@ describe('privileged access through federation', () => {
     expect(() =>
       assertForwardable('GET', '/api/access-connectors/rotation/jobs', q, none),
     ).toThrow()
+  })
+})
+
+describe('federation outbound timeout', () => {
+  it('enforces the timeout across body reads after headers arrive', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally never closes or pushes chunks.
+        },
+      })
+      return new Response(body, { status: 200 })
+    }) as typeof fetch
+    try {
+      const res = await safeFetch(
+        env,
+        new Request('https://peer.example.com/federation/v1/info'),
+        false,
+        50,
+      )
+      const outcome = await Promise.race([
+        readText(res, 4096)
+          .then(() => 'resolved')
+          .catch((err: unknown) => err),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 400)),
+      ])
+      expect(outcome).not.toBe('hung')
+      expect(outcome).toBeInstanceOf(Error)
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
 })

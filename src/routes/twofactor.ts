@@ -37,6 +37,14 @@ import {
   type YubiKeyData,
   yubicoConfig,
 } from '../auth/twofactor'
+import {
+  openAuthenticatorRow,
+  openOrgDuoRow,
+  openUserDuoRow,
+  sealAuthenticatorData,
+  sealOrgDuoData,
+  sealUserDuoData,
+} from '../auth/twofactor-secrets'
 import { viewUserSecret } from '../auth/user-secrets'
 import { findUserByEmail, normalizeEmail } from '../auth/users'
 import {
@@ -167,7 +175,7 @@ twofactor.post('/api/two-factor/disable', requireAuth, async (c) => {
 twofactor.post('/api/two-factor/get-authenticator', requireAuth, async (c) => {
   const user = await authorise(c, await parseBody(c, proofOnly))
   const row = await providerRow(createDb(c.env.DB), user.uuid, TwoFactorType.Authenticator)
-  const data = row?.enabled ? parseData<{ key: string }>(row) : null
+  const data = row?.enabled ? await openAuthenticatorRow(c.env, row) : null
   return c.json({
     authenticator: { enabled: data !== null, key: data?.key ?? generateTotpKey() },
     userVerificationToken: await issueVerificationToken(c.env, user),
@@ -187,7 +195,8 @@ const putAuthenticator = async (c: Ctx) => {
   const step = await verifyTotp(key, body.token, clock.now(), 0)
   if (step === null) throw new ApiError(400, 'Invalid token.')
   const db = createDb(c.env.DB)
-  await enableWithEvent(c, db, user, TwoFactorType.Authenticator, { key }, { lastUsed: step })
+  const sealed = await sealAuthenticatorData(c.env, user.uuid, { key })
+  await enableWithEvent(c, db, user, TwoFactorType.Authenticator, sealed, { lastUsed: step })
   announceChange(c, user, 'enabled', TwoFactorType.Authenticator)
   return c.json({ authenticator: { enabled: true, key } })
 }
@@ -502,7 +511,7 @@ twofactor.post('/api/two-factor/get-duo', requireAuth, async (c) => {
   const user = await authorise(c, await parseBody(c, proofOnly))
   const row = await providerRow(createDb(c.env.DB), user.uuid, TwoFactorType.Duo)
   return c.json({
-    duo: duoJson(row?.enabled ? parseData<DuoData>(row) : null),
+    duo: duoJson(row?.enabled ? await openUserDuoRow(c.env, row) : null),
     userVerificationToken: await issueVerificationToken(c.env, user),
   })
 })
@@ -511,9 +520,12 @@ const putDuo = async (c: Ctx) => {
   const body = await parseBody(c, duoSchema)
   const user = await authorise(c, body)
   const db = createDb(c.env.DB)
-  const existing = parseData<DuoData>(await providerRow(db, user.uuid, TwoFactorType.Duo))
+  const existing = isMasked(body.clientSecret)
+    ? await openUserDuoRow(c.env, await providerRow(db, user.uuid, TwoFactorType.Duo))
+    : null
   const cfg = await checkDuoInput(body, existing)
-  await enableWithEvent(c, db, user, TwoFactorType.Duo, cfg)
+  const sealed = await sealUserDuoData(c.env, user.uuid, cfg)
+  await enableWithEvent(c, db, user, TwoFactorType.Duo, sealed)
   return c.json({ duo: duoJson(cfg) })
 }
 twofactor.put('/api/two-factor/duo', requireAuth, putDuo)
@@ -555,14 +567,9 @@ twofactor.get('/api/organizations/:id/two-factor', requireAuth, async (c) => {
 twofactor.post('/api/organizations/:id/two-factor/get-duo', requireAuth, async (c) => {
   const user = await authorise(c, await parseBody(c, proofOnly))
   const { row } = await orgDuoRow(c)
-  let data: DuoData | null = null
-  if (row?.enabled) {
-    try {
-      data = JSON.parse(row.data) as DuoData
-    } catch {
-      data = null
-    }
-  }
+  const data = row?.enabled
+    ? await openOrgDuoRow(c.env, { organizationUuid: orgParam(c), data: row.data })
+    : null
   return c.json({
     duo: duoJson(data),
     userVerificationToken: await issueVerificationToken(c.env, user),
@@ -573,13 +580,12 @@ const putOrgDuo = async (c: Ctx) => {
   const body = await parseBody(c, duoSchema)
   await authorise(c, body)
   const { db, row } = await orgDuoRow(c)
-  let existing: DuoData | null = null
-  try {
-    existing = row ? (JSON.parse(row.data) as DuoData) : null
-  } catch {
-    existing = null
-  }
+  const existing =
+    row && isMasked(body.clientSecret)
+      ? await openOrgDuoRow(c.env, { organizationUuid: orgParam(c), data: row.data })
+      : null
   const cfg = await checkDuoInput(body, existing)
+  const sealed = JSON.stringify(await sealOrgDuoData(c.env, orgParam(c), cfg))
   await db
     .insert(schema.organizationTwofactor)
     .values({
@@ -587,11 +593,11 @@ const putOrgDuo = async (c: Ctx) => {
       organizationUuid: orgParam(c),
       atype: TwoFactorType.OrganizationDuo,
       enabled: true,
-      data: JSON.stringify(cfg),
+      data: sealed,
     })
     .onConflictDoUpdate({
       target: [schema.organizationTwofactor.organizationUuid, schema.organizationTwofactor.atype],
-      set: { enabled: true, data: JSON.stringify(cfg) },
+      set: { enabled: true, data: sealed },
     })
   return c.json({ duo: duoJson(cfg) })
 }

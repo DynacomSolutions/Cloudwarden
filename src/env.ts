@@ -91,6 +91,8 @@ export interface Bindings {
   FEDERATION_KEY_SECRET?: string
   /** Test seam: replaces outbound `fetch` (and its DNS checks) for federation calls. */
   FEDERATION_TRANSPORT?: { fetch(request: Request): Promise<Response> }
+  /** Test seam: replaces outbound `fetch` for Doppler Secrets Manager sync calls. */
+  DOPPLER_TRANSPORT?: { fetch(request: Request): Promise<Response> }
 }
 
 export type User = typeof users.$inferSelect

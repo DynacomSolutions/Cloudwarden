@@ -1186,3 +1186,6 @@ export * from '../federation/schema'
 
 // Privileged access management (docs/privileged-access.md).
 export * from '../pam/schema'
+
+// Doppler inbound sync for Secrets Manager (mo-fd4hu9).
+export * from '../sm/doppler-schema'

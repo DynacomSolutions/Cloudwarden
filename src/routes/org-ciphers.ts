@@ -3,7 +3,7 @@ import type { Context, Next } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { verifyMasterPassword } from '../auth/passwords'
-import { createDb, type Db, schema } from '../db'
+import { changes, createDb, type Db, schema } from '../db'
 import { later } from '../email/send'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
@@ -12,6 +12,7 @@ import { PushType } from '../notifications/publish'
 import { notifyCiphers } from '../notifications/vault-events'
 import {
   bumpOrgRevision,
+  canManageAllCiphers,
   isAdminRole,
   leaseRestricted,
   limitsItemDeletion,
@@ -30,16 +31,19 @@ import {
   type ItemAccess,
   itemAccess,
   linkedCollections,
+  linkedCollectionsByCipher,
   listOrgCipherRows,
   loadCipherById,
   orgCipherJson,
   setUserStateStatement,
+  setUserStateStatementsIfAt,
   userCipherState,
   userCipherStates,
   userFolderStatements,
+  userFolderStatementsIfAt,
 } from '../orgs/ciphers'
 import { EventType, Status } from '../orgs/constants'
-import { eventStatement } from '../orgs/events'
+import { eventStatement, eventStatementIf } from '../orgs/events'
 import {
   activeMemberIds,
   cipherRecipients,
@@ -50,6 +54,11 @@ import { assertPersonalOwnershipAllowed } from '../orgs/policies'
 import { authOnce, batch } from '../orgs/util'
 import { parseBody } from '../validation'
 import {
+  attachmentsByCipher,
+  orgAttachmentsByCipher,
+  userAttachmentsByCipher,
+} from '../vault/attachments'
+import {
   bumpRevision,
   type CipherBody,
   checkRevision,
@@ -58,7 +67,9 @@ import {
   cipherSchema,
   cipherValues,
   requireFolder,
+  STALE_MESSAGE,
   setFolderStatements,
+  stillAt,
 } from '../vault/ciphers'
 
 /**
@@ -109,9 +120,14 @@ async function respond(c: Ctx, id: string, admin: boolean) {
   const db = createDb(c.env.DB)
   const r = await resolve(c, id, admin)
   if (!r) throw NOT_FOUND()
-  const folderId = await userFolderOf(db, c.var.user.uuid, id)
-  const state = await userCipherState(db, c.var.user.uuid, id)
-  return c.json(orgCipherJson({ cipher: r.cipher, folderId, access: r.access, state }))
+  const [folderId, state, atts] = await Promise.all([
+    userFolderOf(db, c.var.user.uuid, id),
+    userCipherState(db, c.var.user.uuid, id),
+    r.access.restricted ? Promise.resolve(null) : attachmentsByCipher(c.env, db, [id]),
+  ])
+  return c.json(
+    orgCipherJson({ cipher: r.cipher, folderId, access: r.access, state }, atts?.get(id) ?? null),
+  )
 }
 
 /** With "limit item deletion" on, only Manage access deletes or restores items (TASKS #231). */
@@ -278,24 +294,47 @@ orgCiphers.get('/api/ciphers/has-unassigned-ciphers', async (c) => {
   const memberships = await db
     .select()
     .from(schema.usersOrganizations)
-    .where(eq(schema.usersOrganizations.userUuid, c.var.user.uuid))
-  const orgs: string[] = []
-  for (const m of memberships) {
-    if (m.status === Status.Confirmed && (await manageAll(db, m))) orgs.push(m.organizationUuid)
-  }
-  if (orgs.length === 0) return c.json(false)
-  const [row] = await db
-    .select({ uuid: schema.ciphers.uuid })
-    .from(schema.ciphers)
     .where(
       and(
-        inArray(schema.ciphers.organizationUuid, orgs),
-        isNull(schema.ciphers.deletedAt),
-        sql`not exists (select 1 from ciphers_collections cc where cc.cipher_uuid = ${schema.ciphers.uuid})`,
+        eq(schema.usersOrganizations.userUuid, c.var.user.uuid),
+        eq(schema.usersOrganizations.status, Status.Confirmed),
       ),
     )
-    .limit(1)
-  return c.json(row !== undefined)
+  const orgs: string[] = []
+  const adminOrgs: string[] = []
+  for (const m of memberships) {
+    if (!canManageAllCiphers(m)) continue
+    if (isAdminRole(m)) adminOrgs.push(m.organizationUuid)
+    else orgs.push(m.organizationUuid)
+  }
+  for (const part of chunk(adminOrgs)) {
+    const allowed = await db
+      .select({ uuid: schema.organizations.uuid })
+      .from(schema.organizations)
+      .where(
+        and(
+          inArray(schema.organizations.uuid, part),
+          eq(schema.organizations.allowAdminAccessToAllCollectionItems, true),
+        ),
+      )
+    for (const o of allowed) orgs.push(o.uuid)
+  }
+  if (orgs.length === 0) return c.json(false)
+  for (const part of chunk(orgs)) {
+    const [row] = await db
+      .select({ uuid: schema.ciphers.uuid })
+      .from(schema.ciphers)
+      .where(
+        and(
+          inArray(schema.ciphers.organizationUuid, part),
+          isNull(schema.ciphers.deletedAt),
+          sql`not exists (select 1 from ciphers_collections cc where cc.cipher_uuid = ${schema.ciphers.uuid})`,
+        ),
+      )
+      .limit(1)
+    if (row !== undefined) return c.json(true)
+  }
+  return c.json(false)
 })
 
 /** Every item of an organisation for members who manage all items; `loginsOnly` keeps logins. */
@@ -306,7 +345,7 @@ async function organizationDetails(c: Ctx, loginsOnly: boolean) {
   if (!(await manageAll(db, member)))
     throw new ApiError(403, 'You do not have permission to do this.')
   const ua = isAdminRole(member) ? null : await loadUserAccess(db, c.var.user.uuid)
-  const [rows, links, folders, states] = await Promise.all([
+  const [rows, links, folders, states, atts] = await Promise.all([
     db
       .select()
       .from(schema.ciphers)
@@ -328,6 +367,7 @@ async function organizationDetails(c: Ctx, loginsOnly: boolean) {
       .where(eq(schema.collections.organizationUuid, orgUuid)),
     folderLinks(db, c.var.user.uuid),
     userCipherStates(db, c.var.user.uuid),
+    orgAttachmentsByCipher(c.env, db, [orgUuid]),
   ])
   // An administrator opening the whole organisation vault is itself audited.
   later(
@@ -347,18 +387,21 @@ async function organizationDetails(c: Ctx, loginsOnly: boolean) {
         const collectionIds = byCipher.get(cipher.uuid) ?? []
         // A custom member who manages every item is restricted like any member (owners and admins are not).
         const restricted = ua ? leaseRestricted(ua, orgUuid, cipher.uuid, collectionIds) : false
-        return orgCipherJson({
-          cipher,
-          folderId: folders.get(cipher.uuid) ?? null,
-          state: states.get(cipher.uuid),
-          access: {
-            edit: !restricted,
-            viewPassword: !restricted,
-            manage: !restricted,
-            collectionIds,
-            restricted,
+        return orgCipherJson(
+          {
+            cipher,
+            folderId: folders.get(cipher.uuid) ?? null,
+            state: states.get(cipher.uuid),
+            access: {
+              edit: !restricted,
+              viewPassword: !restricted,
+              manage: !restricted,
+              collectionIds,
+              restricted,
+            },
           },
-        })
+          restricted ? null : (atts.get(cipher.uuid) ?? null),
+        )
       }),
     ),
   )
@@ -371,9 +414,18 @@ orgCiphers.get('/api/ciphers/organization-details/assigned', async (c) => {
   const db = createDb(c.env.DB)
   const orgUuid = c.req.query('organizationId') ?? ''
   await requireMember(db, c.var.user.uuid, orgUuid)
-  const rows = await listOrgCipherRows(db, c.var.user.uuid)
+  const rows = (await listOrgCipherRows(db, c.var.user.uuid)).filter(
+    (r) => r.cipher.organizationUuid === orgUuid,
+  )
+  const visible = new Set(rows.filter((r) => !r.access.restricted).map((r) => r.cipher.uuid))
+  const atts =
+    visible.size > 0 ? await orgAttachmentsByCipher(c.env, db, [orgUuid], visible) : new Map()
   return c.json(
-    list(rows.filter((r) => r.cipher.organizationUuid === orgUuid).map((r) => orgCipherJson(r))),
+    list(
+      rows.map((r) =>
+        orgCipherJson(r, r.access.restricted ? null : (atts.get(r.cipher.uuid) ?? null)),
+      ),
+    ),
   )
 })
 
@@ -393,15 +445,19 @@ async function shareStatements(
   body: CipherBody,
   collectionIds: string[],
   now: number,
+  preloaded?: CipherRecord,
+  collectionsChecked = false,
 ) {
   const user = c.var.user
   const orgUuid = body.organizationId as string
-  const cipher = await loadCipherById(db, id)
+  const cipher = preloaded ?? (await loadCipherById(db, id))
   if (!cipher || cipher.userUuid !== user.uuid) throw NOT_FOUND()
   if (cipher.organizationUuid)
     throw new ApiError(400, 'This item already belongs to an organization.')
   checkRevision(cipher, body.lastKnownRevisionDate)
-  await assertWritableCollections(db, user.uuid, member, orgUuid, collectionIds)
+  if (!collectionsChecked) {
+    await assertWritableCollections(db, user.uuid, member, orgUuid, collectionIds)
+  }
   return [
     db
       .update(schema.ciphers)
@@ -458,10 +514,31 @@ orgCiphers.on(['PUT', 'POST'], '/api/ciphers/share', async (c) => {
   if (orgs.size !== 1)
     throw new ApiError(400, 'All items must be shared with the same organization.')
   const member = await shareTarget(c, db, first, body.collectionIds)
+  await assertWritableCollections(
+    db,
+    c.var.user.uuid,
+    member,
+    member.organizationUuid,
+    body.collectionIds,
+  )
+  const ids = body.ciphers.map((x) => x.id)
+  const preloaded = new Map((await loadMany(db, ids)).map((r) => [r.uuid, r]))
   const now = Date.now()
   const statements: unknown[] = []
   for (const ci of body.ciphers) {
-    statements.push(...(await shareStatements(c, db, member, ci.id, ci, body.collectionIds, now)))
+    statements.push(
+      ...(await shareStatements(
+        c,
+        db,
+        member,
+        ci.id,
+        ci,
+        body.collectionIds,
+        now,
+        preloaded.get(ci.id),
+        true,
+      )),
+    )
   }
   await batch(db, [
     ...statements,
@@ -469,22 +546,30 @@ orgCiphers.on(['PUT', 'POST'], '/api/ciphers/share', async (c) => {
     bumpOrgRevision(db, member.organizationUuid, now),
   ])
   notifyCiphersChanged(c, await activeMemberIds(db, member.organizationUuid), now)
-  const folders = await folderLinks(db, c.var.user.uuid)
-  const states = await userCipherStates(db, c.var.user.uuid)
-  const ua = await loadUserAccess(db, c.var.user.uuid)
+  const [fresh, links, folders, states, ua, atts] = await Promise.all([
+    loadMany(db, ids),
+    linkedCollectionsByCipher(db, ids),
+    folderLinks(db, c.var.user.uuid),
+    userCipherStates(db, c.var.user.uuid),
+    loadUserAccess(db, c.var.user.uuid),
+    orgAttachmentsByCipher(c.env, db, [member.organizationUuid], new Set(ids)),
+  ])
+  const byId = new Map(fresh.map((r) => [r.uuid, r]))
   const out = []
   for (const ci of body.ciphers) {
-    const cipher = await loadCipherById(db, ci.id)
-    const access =
-      cipher && itemAccess(ua, member.organizationUuid, await linkedCollections(db, ci.id), ci.id)
+    const cipher = byId.get(ci.id)
+    const access = cipher && itemAccess(ua, member.organizationUuid, links.get(ci.id) ?? [], ci.id)
     if (cipher && access) {
       out.push(
-        orgCipherJson({
-          cipher,
-          folderId: folders.get(ci.id) ?? null,
-          access,
-          state: states.get(ci.id),
-        }),
+        orgCipherJson(
+          {
+            cipher,
+            folderId: folders.get(ci.id) ?? null,
+            access,
+            state: states.get(ci.id),
+          },
+          access.restricted ? null : (atts.get(ci.id) ?? null),
+        ),
       )
     }
   }
@@ -549,6 +634,11 @@ function bulk(op: BulkOp, admin: boolean, respondList: boolean) {
     }
     const ua =
       admin && adminMember && isAdminRole(adminMember) ? null : await loadUserAccess(db, user.uuid)
+    const orgCipherIds = rows.filter((r) => r.organizationUuid).map((r) => r.uuid)
+    const links =
+      orgCipherIds.length > 0 && (ua !== null || respondList)
+        ? await linkedCollectionsByCipher(db, orgCipherIds)
+        : new Map<string, string[]>()
     const orgs = new Set<string>()
     for (const row of rows) {
       if (admin) {
@@ -556,12 +646,7 @@ function bulk(op: BulkOp, admin: boolean, respondList: boolean) {
         // A custom manager cannot delete or restore an item that an access rule restricts for them.
         if (
           ua &&
-          leaseRestricted(
-            ua,
-            body.organizationId as string,
-            row.uuid,
-            await linkedCollections(db, row.uuid),
-          )
+          leaseRestricted(ua, body.organizationId as string, row.uuid, links.get(row.uuid) ?? [])
         ) {
           throw new ApiError(403, 'A lease is required to change this item.')
         }
@@ -569,11 +654,9 @@ function bulk(op: BulkOp, admin: boolean, respondList: boolean) {
         if (row.userUuid !== user.uuid) throw NOT_FOUND()
         continue
       } else {
-        const a =
-          ua &&
-          itemAccess(ua, row.organizationUuid, await linkedCollections(db, row.uuid), row.uuid)
+        const a = ua && itemAccess(ua, row.organizationUuid, links.get(row.uuid) ?? [], row.uuid)
         if (!a) throw NOT_FOUND()
-        if (!canDelete(a, await limitsItemDeletion(db, row.organizationUuid)))
+        if (!canDelete(a, ua.limitDeletionOrgs.has(row.organizationUuid)))
           throw new ApiError(403, 'You do not have permission to do this.')
       }
       orgs.add(row.organizationUuid as string)
@@ -605,27 +688,37 @@ function bulk(op: BulkOp, admin: boolean, respondList: boolean) {
     for (const o of orgs) people.push(...(await activeMemberIds(db, o)))
     notifyCiphersChanged(c, people, now)
     if (!respondList) return c.body(null, 200)
-    const fresh = await loadMany(db, ids)
-    const folders = await folderLinks(db, user.uuid)
-    const states = await userCipherStates(db, user.uuid)
-    const accessUa = ua ?? (await loadUserAccess(db, user.uuid))
+    const idSet = new Set(ids)
+    const hasPersonal = rows.some((r) => !r.organizationUuid)
+    const [fresh, folders, states, accessUa, personalAtts, orgAtts] = await Promise.all([
+      loadMany(db, ids),
+      folderLinks(db, user.uuid),
+      userCipherStates(db, user.uuid),
+      ua ? Promise.resolve(ua) : loadUserAccess(db, user.uuid),
+      hasPersonal ? userAttachmentsByCipher(c.env, db, user.uuid) : Promise.resolve(new Map()),
+      orgs.size > 0
+        ? orgAttachmentsByCipher(c.env, db, [...orgs], idSet)
+        : Promise.resolve(new Map()),
+    ])
     const out = []
     for (const cipher of fresh) {
       const folderId = folders.get(cipher.uuid) ?? null
       if (!cipher.organizationUuid) {
-        out.push(cipherJson({ cipher, folderId }))
+        out.push(cipherJson({ cipher, folderId }, personalAtts.get(cipher.uuid) ?? null))
         continue
       }
+      const linked = links.get(cipher.uuid) ?? []
       const access = admin
-        ? await adminItemAccessFor(db, user.uuid, adminMember as Member, cipher, accessUa)
-        : itemAccess(
-            accessUa,
-            cipher.organizationUuid,
-            await linkedCollections(db, cipher.uuid),
-            cipher.uuid,
-          )
-      if (access)
-        out.push(orgCipherJson({ cipher, folderId, access, state: states.get(cipher.uuid) }))
+        ? await adminItemAccessFor(db, user.uuid, adminMember as Member, cipher, accessUa, linked)
+        : itemAccess(accessUa, cipher.organizationUuid, linked, cipher.uuid)
+      if (access) {
+        out.push(
+          orgCipherJson(
+            { cipher, folderId, access, state: states.get(cipher.uuid) },
+            access.restricted ? null : (orgAtts.get(cipher.uuid) ?? null),
+          ),
+        )
+      }
     }
     return c.json(list(out))
   }
@@ -653,7 +746,13 @@ orgCiphers.on(['PUT', 'POST'], '/api/ciphers/move', async (c, next) => {
   const rows = await loadMany(db, body.ids)
   if (!rows.some((r) => r.organizationUuid)) return next()
   if (body.folderId) await requireFolder(db, user.uuid, body.folderId)
-  const ua = await loadUserAccess(db, user.uuid)
+  const [ua, links] = await Promise.all([
+    loadUserAccess(db, user.uuid),
+    linkedCollectionsByCipher(
+      db,
+      rows.filter((r) => r.organizationUuid).map((r) => r.uuid),
+    ),
+  ])
   const now = Date.now()
   const statements: unknown[] = []
   for (const row of rows) {
@@ -664,7 +763,7 @@ orgCiphers.on(['PUT', 'POST'], '/api/ciphers/move', async (c, next) => {
         db.update(schema.ciphers).set({ updatedAt: now }).where(eq(schema.ciphers.uuid, row.uuid)),
       )
     } else {
-      if (!itemAccess(ua, row.organizationUuid, await linkedCollections(db, row.uuid), row.uuid))
+      if (!itemAccess(ua, row.organizationUuid, links.get(row.uuid) ?? [], row.uuid))
         throw NOT_FOUND()
       // A folder is private to its owner, so moving an organisation item changes nothing for others.
       statements.push(...userFolderStatements(db, user.uuid, row.uuid, body.folderId ?? null))
@@ -709,12 +808,18 @@ orgCiphers.post('/api/ciphers/bulk-collections', async (c) => {
   const user = c.var.user
   const member = await requireMember(db, user.uuid, body.organizationId)
   await assertWritableCollections(db, user.uuid, member, body.organizationId, body.collectionIds)
-  const rows = await loadMany(db, body.cipherIds)
-  const ua = await loadUserAccess(db, user.uuid)
-  const manager = await manageAll(db, member)
+  const [rows, ua, manager] = await Promise.all([
+    loadMany(db, body.cipherIds),
+    loadUserAccess(db, user.uuid),
+    manageAll(db, member),
+  ])
+  const links = await linkedCollectionsByCipher(
+    db,
+    rows.map((r) => r.uuid),
+  )
   for (const row of rows) {
     if (row.organizationUuid !== body.organizationId) throw NOT_FOUND()
-    const linked = await linkedCollections(db, row.uuid)
+    const linked = links.get(row.uuid) ?? []
     const a = itemAccess(ua, body.organizationId, linked, row.uuid)
     // An item the caller cannot reach does not exist for them: answer before any restriction.
     if (!a && !manager) throw NOT_FOUND()
@@ -730,16 +835,16 @@ orgCiphers.post('/api/ciphers/bulk-collections', async (c) => {
   await batch(db, [
     ...rows.flatMap((row): unknown[] =>
       body.removeCollections
-        ? [
+        ? chunk(collections).map((part) =>
             db
               .delete(schema.ciphersCollections)
               .where(
                 and(
                   eq(schema.ciphersCollections.cipherUuid, row.uuid),
-                  inArray(schema.ciphersCollections.collectionUuid, collections),
+                  inArray(schema.ciphersCollections.collectionUuid, part),
                 ),
               ),
-          ]
+          )
         : collections.map((collectionUuid) =>
             db
               .insert(schema.ciphersCollections)
@@ -754,15 +859,9 @@ orgCiphers.post('/api/ciphers/bulk-collections', async (c) => {
         cipherUuid: row.uuid,
       }),
     ),
-    db
-      .update(schema.ciphers)
-      .set({ updatedAt: now })
-      .where(
-        inArray(
-          schema.ciphers.uuid,
-          rows.map((r) => r.uuid),
-        ),
-      ),
+    ...chunk(rows.map((r) => r.uuid)).map((part) =>
+      db.update(schema.ciphers).set({ updatedAt: now }).where(inArray(schema.ciphers.uuid, part)),
+    ),
     bumpOrgRevision(db, body.organizationId, now),
   ])
   notifyCiphersChanged(c, await activeMemberIds(db, body.organizationId), now)
@@ -792,25 +891,35 @@ const update = (admin: boolean) => async (c: Ctx, next: Next) => {
   checkRevision(r.cipher, body.lastKnownRevisionDate)
   if (body.folderId) await requireFolder(db, user.uuid, body.folderId)
   const orgUuid = r.cipher.organizationUuid as string
-  const now = Date.now()
-  await batch(db, [
+  // The write only applies if nobody changed the cipher since it was read; otherwise the
+  // client copy is stale. A client that omits lastKnownRevisionDate skips the check above
+  // but still cannot overwrite a concurrent write.
+  const ts = Math.max(Date.now(), r.cipher.updatedAt + 1)
+  const results = await batch(db, [
     db
       .update(schema.ciphers)
       // Favourites are per member (below), so the shared row never carries one.
-      .set({ ...cipherValues(body), favorite: false, updatedAt: now })
-      .where(eq(schema.ciphers.uuid, id)),
-    ...(admin ? [] : userFolderStatements(db, user.uuid, id, body.folderId ?? null)),
+      .set({ ...cipherValues(body), favorite: false, updatedAt: ts })
+      .where(and(eq(schema.ciphers.uuid, id), eq(schema.ciphers.updatedAt, r.cipher.updatedAt))),
+    ...(admin ? [] : userFolderStatementsIfAt(db, user.uuid, id, body.folderId ?? null, ts)),
     ...(admin || body.favorite == null
       ? []
-      : [setUserStateStatement(db, user.uuid, id, { favorite: body.favorite })]),
-    eventStatement(db, c, {
-      type: EventType.CipherUpdated,
-      organizationUuid: orgUuid,
-      cipherUuid: id,
-    }),
-    bumpOrgRevision(db, orgUuid, now),
+      : setUserStateStatementsIfAt(db, user.uuid, id, { favorite: body.favorite }, ts)),
+    eventStatementIf(
+      db,
+      c,
+      {
+        type: EventType.CipherUpdated,
+        organizationUuid: orgUuid,
+        cipherUuid: id,
+      },
+      id,
+      ts,
+    ),
+    bumpOrgRevision(db, orgUuid, ts, stillAt(id, ts)),
   ])
-  notifyOrgCipher(c, PushType.SyncCipherUpdate, r.cipher, await cipherRecipients(db, r.cipher), now)
+  if (changes(results[0]) === 0) throw new ApiError(400, STALE_MESSAGE)
+  notifyOrgCipher(c, PushType.SyncCipherUpdate, r.cipher, await cipherRecipients(db, r.cipher), ts)
   return respond(c, id, admin)
 }
 orgCiphers.put('/api/ciphers/:id', update(false))

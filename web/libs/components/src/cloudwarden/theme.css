@@ -18,10 +18,27 @@
   font-display: swap;
   src: url("~@bitwarden/components/src/cloudwarden/fonts/Montserrat-Bold.woff2") format("woff2");
 }
+@font-face {
+  font-family: "Noto Sans Thai";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("~@bitwarden/components/src/cloudwarden/fonts/NotoSansThai-Regular.woff2") format("woff2");
+  unicode-range: U+0E00-0E7F, U+200C-200D, U+25CC;
+}
+@font-face {
+  font-family: "Noto Sans Thai";
+  font-style: normal;
+  font-weight: 500 800;
+  font-display: swap;
+  src: url("~@bitwarden/components/src/cloudwarden/fonts/NotoSansThai-Bold.woff2") format("woff2");
+  unicode-range: U+0E00-0E7F, U+200C-200D, U+25CC;
+}
 
 :root {
   --font-sans:
-    Montserrat, Inter, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    Montserrat, "Noto Sans Thai", "Sarabun", "Leelawadee UI", "Thonburi", Tahoma, Inter, system-ui,
+    -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 
   /* Brand scale (red) */
   --color-brand-050: #fff2f2;
@@ -144,4 +161,75 @@
 /* The upstream shield glyph is Bitwarden's mark; show the generic vault glyph instead. */
 .bwi-bitwarden-shield:before {
   content: "\f106";
+}
+
+/* App-wide horizontal overflow protection so long URLs, paths, logs and Thai text never break layouts. */
+html,
+body {
+  overflow-x: clip;
+}
+
+.tw-flex > *,
+.tw-grid > * {
+  min-width: 0;
+}
+
+/* Thai typography and layout tolerance: generous line-height for tone marks, clean wrapping, no clipping. */
+:lang(th) {
+  font-family: var(--font-sans);
+  line-height: 1.6;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+:lang(th) p,
+:lang(th) li,
+:lang(th) td,
+:lang(th) th,
+:lang(th) label,
+:lang(th) dd,
+:lang(th) dt {
+  line-height: 1.6;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+:lang(th) h1,
+:lang(th) h2,
+:lang(th) h3,
+:lang(th) h4,
+:lang(th) h5,
+:lang(th) h6 {
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+:lang(th) input,
+:lang(th) select,
+:lang(th) textarea,
+:lang(th) button,
+:lang(th) a {
+  line-height: 1.5;
+}
+
+:lang(th) button,
+:lang(th) [role="button"],
+:lang(th) [bitBadge],
+:lang(th) .tw-badge,
+:lang(th) nav a,
+:lang(th) nav button {
+  overflow-wrap: break-word;
+  word-break: normal;
+  padding-top: max(0.25rem, 0.25em);
+  padding-bottom: max(0.25rem, 0.25em);
+}
+
+:lang(th) table {
+  table-layout: auto;
+}
+
+:lang(th) th,
+:lang(th) td {
+  min-width: 0;
+  vertical-align: middle;
 }

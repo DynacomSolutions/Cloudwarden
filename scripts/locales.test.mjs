@@ -73,13 +73,17 @@ test('en_GB has 100% key and placeholder parity with en', () => {
   assertLocaleParity('en_GB', enGb)
 })
 
-test('th catalogue is valid JSON and preserves placeholders for present keys', () => {
-  const present = Object.keys(en).filter((k) => k in th)
-  assert.ok(present.length > 0)
-  for (const key of present) {
-    assert.ok(th[key].message?.trim(), `th.${key} has no message`)
-    assert.deepEqual(placeholders(th[key]), placeholders(en[key]), `th.${key} placeholder mismatch`)
+test('th has 100% key and placeholder parity with en and full Thai translation coverage', () => {
+  assertLocaleParity('th', th)
+  const enKeys = Object.keys(en)
+  const thaiScript = /[\u0E00-\u0E7F]/
+  const translatedCount = enKeys.filter((k) => thaiScript.test(th[k].message)).length
+  const ratio = translatedCount / enKeys.length
+  assert.ok(
+    ratio >= 0.98,
+    `th Thai script coverage ${(ratio * 100).toFixed(1)}% (${translatedCount}/${enKeys.length}) is below 98%`,
+  )
+  for (const key of enKeys) {
+    assert.ok(!th[key].message.includes('\u2014'), `th.${key} contains an em dash`)
   }
-  // Enable strict 100% parity once the Thai translation shards are merged:
-  // assertLocaleParity('th', th)
 })

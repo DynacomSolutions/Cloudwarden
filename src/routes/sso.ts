@@ -52,9 +52,59 @@ type Ctx = Context<Env>
 const PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
+type PageLang = 'en-GB' | 'th'
+
+const SSO_FONT_STACK =
+  'system-ui,-apple-system,"Noto Sans Thai","Sarabun","Leelawadee UI","Thonburi",Tahoma,sans-serif'
+
+const SSO_STRINGS = {
+  'en-GB': {
+    signingIn: 'Signing in',
+    continue: 'Continue',
+    signedInTitle: 'Signed in',
+    signedInBody: 'You can close this window and return to the app.',
+    signedOutTitle: 'Signed out',
+    signedOutBody: 'You have been signed out. You can close this window.',
+    ssoFailed: 'Single sign-on failed',
+    notFound: 'Not found',
+  },
+  th: {
+    signingIn: 'กำลังลงชื่อเข้าใช้',
+    continue: 'ดำเนินการต่อ',
+    signedInTitle: 'ลงชื่อเข้าใช้แล้ว',
+    signedInBody: 'คุณสามารถปิดหน้าต่างนี้และกลับไปยังแอปได้',
+    signedOutTitle: 'ออกจากระบบแล้ว',
+    signedOutBody: 'คุณออกจากระบบแล้ว คุณสามารถปิดหน้าต่างนี้ได้',
+    ssoFailed: 'การลงชื่อเข้าใช้แบบครั้งเดียวล้มเหลว',
+    notFound: 'ไม่พบข้อมูล',
+  },
+} as const satisfies Record<PageLang, Record<string, string>>
+
+function pageLang(c: Ctx): PageLang {
+  const header = c.req.header('Accept-Language') ?? ''
+  const parts = header
+    .split(',')
+    .map((part) => {
+      const [rawTag, ...params] = part.trim().split(';')
+      const tag = (rawTag ?? '').trim().toLowerCase()
+      const qParam = params.find((p) => p.trim().startsWith('q='))
+      const q = qParam ? Number.parseFloat(qParam.trim().slice(2)) : 1
+      return { tag, q: Number.isFinite(q) ? q : 0 }
+    })
+    .filter((entry) => entry.tag && entry.q > 0)
+    .sort((a, b) => b.q - a.q)
+
+  for (const { tag } of parts) {
+    if (tag === 'th' || tag.startsWith('th-')) return 'th'
+    if (tag === 'en' || tag.startsWith('en-')) return 'en-GB'
+  }
+  return 'en-GB'
+}
+
 /** A small HTML page for errors and the signed-out callback. Inputs are escaped. */
 function page(c: Ctx, title: string, message: string, status: 200 | 400 = 400) {
-  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#1b2029;background:#f3f6f9}h1{font-size:1.25rem}</style></head><body><h1>${esc(title)}</h1><p>${esc(message)}</p></body></html>`
+  const lang = pageLang(c)
+  const body = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>body{font-family:${SSO_FONT_STACK};max-width:32rem;margin:4rem auto;padding:0 1rem;color:#1b2029;background:#f3f6f9;line-height:1.6;overflow-wrap:break-word}h1{font-size:1.25rem;line-height:1.45}</style></head><body><h1>${esc(title)}</h1><p>${esc(message)}</p></body></html>`
   return c.html(body, status, {
     'Content-Security-Policy': PAGE_CSP,
     'Cache-Control': 'no-store',
@@ -64,14 +114,16 @@ function page(c: Ctx, title: string, message: string, status: 200 | 400 = 400) {
 
 /** An auto-submitting form (SAML HTTP-POST binding towards the identity provider). */
 function postForm(c: Ctx, url: string, fields: Record<string, string>, cookie: string) {
+  const lang = pageLang(c)
+  const s = SSO_STRINGS[lang]
   const nonce = randomB64u(16)
   const inputs = Object.entries(fields)
     .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`)
     .join('')
   const origin = new URL(url).origin
-  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Signing in</title></head><body><form id="f" method="post" action="${esc(url)}">${inputs}<noscript><button type="submit">Continue</button></noscript></form><script nonce="${nonce}">document.getElementById('f').submit()</script></body></html>`
+  const body = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(s.signingIn)}</title><style>body{font-family:${SSO_FONT_STACK};line-height:1.6;padding:1rem}</style></head><body><form id="f" method="post" action="${esc(url)}">${inputs}<noscript><button type="submit">${esc(s.continue)}</button></noscript></form><script nonce="${nonce}">document.getElementById('f').submit()</script></body></html>`
   return c.html(body, 200, {
-    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; form-action ${origin}; frame-ancestors 'none'; base-uri 'none'`,
+    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; form-action ${origin}; frame-ancestors 'none'; base-uri 'none'`,
     'Cache-Control': 'no-store',
     'Set-Cookie': cookie,
   })
@@ -80,7 +132,7 @@ function postForm(c: Ctx, url: string, fields: Record<string, string>, cookie: s
 const fail = (c: Ctx, err: unknown) => {
   if (!(err instanceof SsoError)) throw err
   log('warn', 'sso.failed', { reason: err.message, errorKind: errorKind(err.cause) }, c.env)
-  return page(c, 'Single sign-on failed', err.message)
+  return page(c, SSO_STRINGS[pageLang(c)].ssoFailed, err.message)
 }
 
 // ----- 1. Prevalidation -----
@@ -110,7 +162,11 @@ sso.get('/identity/connect/authorize', rateLimit('sso', 30), async (c) => {
   // The redirect URI is checked before anything else, and errors never redirect, so this
   // endpoint cannot be used as an open redirect.
   if (!CLIENT_IDS.has(clientId) || !redirectAllowed(c.env, clientId, redirectUri)) {
-    return page(c, 'Single sign-on failed', 'The client or its redirect address is not allowed.')
+    return page(
+      c,
+      SSO_STRINGS[pageLang(c)].ssoFailed,
+      'The client or its redirect address is not allowed.',
+    )
   }
   try {
     if (q.response_type !== 'code')
@@ -264,9 +320,10 @@ const oidcCallback = async (c: Ctx) => {
 sso.get('/sso/oidc-signin', rateLimit('sso', 30), oidcCallback)
 sso.post('/sso/oidc-signin', rateLimit('sso', 30), oidcCallback)
 
-sso.get('/sso/oidc-signedout', (c) =>
-  page(c, 'Signed out', 'You have been signed out. You can close this window.', 200),
-)
+sso.get('/sso/oidc-signedout', (c) => {
+  const s = SSO_STRINGS[pageLang(c)]
+  return page(c, s.signedOutTitle, s.signedOutBody, 200)
+})
 
 sso.post('/sso/saml2/:orgId/Acs', rateLimit('sso', 30), async (c) => {
   try {
@@ -309,7 +366,8 @@ sso.get('/sso/saml2/:orgId', async (c) => {
   const db = createDb(c.env.DB)
   const orgId = c.req.param('orgId')
   const row = await loadSsoConfig(db, orgId)
-  if (!row) return page(c, 'Not found', 'This organization has no SSO configuration.')
+  if (!row)
+    return page(c, SSO_STRINGS[pageLang(c)].notFound, 'This organization has no SSO configuration.')
   const sp = await ensureSpKeys(c.env, db, row)
   return c.body(spMetadata(c.env, orgId, parseConfigData(row), sp.certificateDer), 200, {
     'Content-Type': 'application/samlmetadata+xml; charset=utf-8',
@@ -347,7 +405,11 @@ function authorizeQuery(c: Ctx, raw: string | undefined): URLSearchParams | null
 }
 
 const badReturn = (c: Ctx) =>
-  page(c, 'Single sign-on failed', 'The return address is not a sign-in request for this server.')
+  page(
+    c,
+    SSO_STRINGS[pageLang(c)].ssoFailed,
+    'The return address is not a sign-in request for this server.',
+  )
 
 /** `GET /sso/Login?returnUrl=`: continues the authorize request named by `returnUrl`. */
 sso.get('/identity/sso/Login', rateLimit('sso', 30), (c) => {
@@ -355,7 +417,7 @@ sso.get('/identity/sso/Login', rateLimit('sso', 30), (c) => {
   if (!q) return badReturn(c)
   const domainHint = q.get('domain_hint')
   if (!domainHint)
-    return page(c, 'Single sign-on failed', 'An organization identifier is required.')
+    return page(c, SSO_STRINGS[pageLang(c)].ssoFailed, 'An organization identifier is required.')
   const next = new URLSearchParams({ domainHint, returnUrl: c.req.query('returnUrl') ?? '' })
   const token = q.get('ssoToken')
   if (token) next.set('ssoToken', token)
@@ -408,8 +470,10 @@ sso.get('/api/sso-cookie-vendor', rateLimit('sso', 30), (c) => {
   })
   if (!present) throw new ApiError(401, 'The sign-in cookie is missing.')
   // Not `page()`: that clears the SSO flow cookie, and this page must leave a login in progress alone.
+  const lang = pageLang(c)
+  const s = SSO_STRINGS[lang]
   return c.html(
-    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Signed in</title></head><body><p>You can close this window and return to the app.</p></body></html>',
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(s.signedInTitle)}</title><style>body{font-family:${SSO_FONT_STACK};max-width:32rem;margin:4rem auto;padding:0 1rem;color:#1b2029;background:#f3f6f9;line-height:1.6;overflow-wrap:break-word}</style></head><body><p>${esc(s.signedInBody)}</p></body></html>`,
     200,
     { 'Content-Security-Policy': PAGE_CSP, 'Cache-Control': 'no-store' },
   )

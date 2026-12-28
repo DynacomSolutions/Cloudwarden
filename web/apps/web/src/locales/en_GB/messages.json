@@ -17889,5 +17889,1761 @@
   },
   "serviceAccountsProratedCharge": {
     "message": "Service accounts prorated charge"
+  },
+  "cwInstanceAdmin": {
+    "message": "Instance admin"
+  },
+  "cwOverview": {
+    "message": "Overview"
+  },
+  "cwUsers": {
+    "message": "Users"
+  },
+  "cwInvitations": {
+    "message": "Invitations"
+  },
+  "cwDiagnostics": {
+    "message": "Diagnostics"
+  },
+  "cwSetting": {
+    "message": "Setting"
+  },
+  "cwValue": {
+    "message": "Value"
+  },
+  "cwCreated": {
+    "message": "Created"
+  },
+  "cwLastActive": {
+    "message": "Last active"
+  },
+  "cwUnverified": {
+    "message": "Unverified"
+  },
+  "cwDisable": {
+    "message": "Disable account"
+  },
+  "cwEnable": {
+    "message": "Enable account"
+  },
+  "cwDeauthorize": {
+    "message": "Deauthorise sessions"
+  },
+  "cwRemove2fa": {
+    "message": "Remove two-step login"
+  },
+  "cwDone": {
+    "message": "Done"
+  },
+  "cwDeleteUser": {
+    "message": "Delete user"
+  },
+  "cwDeleteOrganization": {
+    "message": "Delete organisation"
+  },
+  "cwPrevious": {
+    "message": "Previous"
+  },
+  "cwFreePlan": {
+    "message": "Free"
+  },
+  "cwFreePlanDesc": {
+    "message": "Organisations on this server are free. There is no billing, licence or payment step."
+  },
+  "cwUsersDesc": {
+    "message": "$COUNT$ users on this instance.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "cwConfirmUserAction": {
+    "message": "Apply this action to $EMAIL$?",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwRole": {
+    "message": "Role"
+  },
+  "cwRoleOwner": {
+    "message": "Owner"
+  },
+  "cwRoleAdmin": {
+    "message": "Admin"
+  },
+  "cwRoleUser": {
+    "message": "User"
+  },
+  "cwChangeRole": {
+    "message": "Change role"
+  },
+  "cwRoleOwnerTip": {
+    "message": "Owners come from the server's ADMIN_EMAILS setting. Change that setting to add or remove an owner."
+  },
+  "cwRoleSelfTip": {
+    "message": "You cannot change your own role."
+  },
+  "cwConfirmMakeAdmin": {
+    "message": "Make $EMAIL$ an instance admin? Admins can manage users, invitations and organisations on this server.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwConfirmMakeUser": {
+    "message": "Remove the instance admin role from $EMAIL$?",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwRoleChanged": {
+    "message": "Role changed"
+  },
+  "cwDeleteUserDesc": {
+    "message": "Permanently delete $EMAIL$ and all of their vault data? This cannot be undone.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwInvited": {
+    "message": "Invitation created for $EMAIL$.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwRevokeInvitationDesc": {
+    "message": "Revoke the invitation for $EMAIL$?",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwDeleteOrganizationDesc": {
+    "message": "Permanently delete the organisation $NAME$ and all of its items? This cannot be undone.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "Example"
+      }
+    }
+  },
+  "cwStatusEnabled": {
+    "message": "Enabled"
+  },
+  "cwStatusDisabled": {
+    "message": "Disabled"
+  },
+  "cwTypeNameToConfirm": {
+    "message": "Type $NAME$ to confirm",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "Example"
+      }
+    }
+  },
+  "cwSmAccessSaved": {
+    "message": "Access saved"
+  },
+  "cwSmAddPeople": {
+    "message": "Add people or groups"
+  },
+  "cwSmAddProject": {
+    "message": "Add project"
+  },
+  "cwSmBulkPartial": {
+    "message": "$DONE$ deleted, $FAILED$ could not be deleted (not found or no access)",
+    "placeholders": {
+      "done": {
+        "content": "$1",
+        "example": "3"
+      },
+      "failed": {
+        "content": "$2",
+        "example": "3"
+      }
+    }
+  },
+  "cwSmCreateToken": {
+    "message": "Create access token"
+  },
+  "cwSmDeleted": {
+    "message": "$COUNT$ deleted",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "cwSmDeleteDesc": {
+    "message": "Permanently delete $COUNT$ selected item(s)? This cannot be undone.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "cwSmDeleteTitle": {
+    "message": "Delete $WHAT$",
+    "placeholders": {
+      "what": {
+        "content": "$1",
+        "example": "Projects"
+      }
+    }
+  },
+  "cwSmGrantsDesc": {
+    "message": "Projects this machine account can read, or read and write. Tokens of this machine account reach only these projects."
+  },
+  "cwSmMachineAccessHint": {
+    "message": "Grant machine accounts access to this project from the machine account's Projects tab."
+  },
+  "cwSmMachineAccountSaved": {
+    "message": "Machine account saved"
+  },
+  "cwSmNeedProject": {
+    "message": "You need write access to a project before you can create secrets."
+  },
+  "cwSmNewAccessToken": {
+    "message": "New access token"
+  },
+  "cwSmNoGrants": {
+    "message": "This machine account has no project access yet."
+  },
+  "cwSmNoMachineAccess": {
+    "message": "No machine accounts can access this project."
+  },
+  "cwSmNoMachineAccounts": {
+    "message": "No machine accounts yet"
+  },
+  "cwSmNoMachineAccountsDesc": {
+    "message": "Machine accounts give applications and pipelines read or write access to secrets with an access token."
+  },
+  "cwSmNoPeople": {
+    "message": "No people or groups have been granted access."
+  },
+  "cwSmNoProject": {
+    "message": "No project"
+  },
+  "cwSmNoProjects": {
+    "message": "No projects yet"
+  },
+  "cwSmNoProjectsDesc": {
+    "message": "Projects group secrets and control who can reach them."
+  },
+  "cwSmNoSecrets": {
+    "message": "No secrets yet"
+  },
+  "cwSmNoSecretsDesc": {
+    "message": "Secrets are encrypted with the organisation key before they leave this browser."
+  },
+  "cwSmNoTokens": {
+    "message": "No access tokens yet."
+  },
+  "cwSmPeopleDesc": {
+    "message": "Members and groups with access. Owners and admins with Secrets Manager access can always see everything."
+  },
+  "cwSmProjectSaved": {
+    "message": "Project saved"
+  },
+  "cwSmReadOnly": {
+    "message": "You can read this secret but not change it."
+  },
+  "cwSmRename": {
+    "message": "Rename"
+  },
+  "cwSmRevokeDesc": {
+    "message": "Revoke the access token $NAME$? Applications using it stop working immediately.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "ci token"
+      }
+    }
+  },
+  "cwSmRevokeTitle": {
+    "message": "Revoke access token"
+  },
+  "cwSmSecretSaved": {
+    "message": "Secret saved"
+  },
+  "cwSmSecretDetails": {
+    "message": "Secret"
+  },
+  "cwSmSelected": {
+    "message": "$COUNT$ selected",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "cwSmTokenCreated": {
+    "message": "Access token created"
+  },
+  "cwSmTokenOnceTitle": {
+    "message": "Copy the token now"
+  },
+  "cwSmTokenOnce": {
+    "message": "This is the only time the access token is shown. Store it somewhere safe: it cannot be shown again, and anyone holding it can read the secrets this machine account can reach."
+  },
+  "cwSmTokenRevoked": {
+    "message": "Access token revoked"
+  },
+  "cwSmDays": {
+    "message": "$DAYS$ days",
+    "placeholders": {
+      "days": {
+        "content": "$1",
+        "example": "3"
+      }
+    }
+  },
+  "cwScimDesc": {
+    "message": "Let an identity provider such as Microsoft Entra ID or Okta create, update, revoke and remove members and groups of this organisation over SCIM 2.0."
+  },
+  "cwScimEnable": {
+    "message": "Enable SCIM"
+  },
+  "cwScimEnableHint": {
+    "message": "While disabled, the SCIM endpoint rejects every request, even with a valid key."
+  },
+  "cwScimProvider": {
+    "message": "Identity provider"
+  },
+  "cwScimProviderOther": {
+    "message": "Other"
+  },
+  "cwScimProviderEntra": {
+    "message": "Microsoft Entra ID"
+  },
+  "cwScimProviderOkta": {
+    "message": "Okta"
+  },
+  "cwScimProviderOneLogin": {
+    "message": "OneLogin"
+  },
+  "cwScimProviderJumpCloud": {
+    "message": "JumpCloud"
+  },
+  "cwScimProviderGoogle": {
+    "message": "Google Workspace"
+  },
+  "cwScimUrl": {
+    "message": "SCIM URL"
+  },
+  "cwScimUrlHint": {
+    "message": "Enter this as the tenant URL (Entra ID) or SCIM connector base URL (Okta). Use the SCIM API key as the secret token or Bearer token."
+  },
+  "cwScimApiKey": {
+    "message": "SCIM API key"
+  },
+  "cwScimViewDesc": {
+    "message": "Confirm your identity to view the SCIM API key."
+  },
+  "cwScimRotateDesc": {
+    "message": "Rotating the key stops the current key working at once. Confirm your identity to continue."
+  },
+  "cwScimKeyWarning": {
+    "message": "Anyone with this key can provision and deprovision members. Store it only in your identity provider."
+  },
+  "cwScimSaved": {
+    "message": "SCIM settings saved"
+  },
+  "cwIntDesc": {
+    "message": "Send this organisation's events to other systems as they happen. Events are delivered in order and retried with back-off until the destination accepts them."
+  },
+  "cwIntExportLink": {
+    "message": "Export the event log as CSV from Reporting, Event logs"
+  },
+  "cwIntNone": {
+    "message": "No integrations yet."
+  },
+  "cwIntAdd": {
+    "message": "Add integration"
+  },
+  "cwIntEdit": {
+    "message": "Edit integration"
+  },
+  "cwIntWebhook": {
+    "message": "Webhook (signed)"
+  },
+  "cwIntSplunk": {
+    "message": "Splunk HTTP Event Collector"
+  },
+  "cwIntDatadog": {
+    "message": "Datadog logs"
+  },
+  "cwIntSentinel": {
+    "message": "Microsoft Sentinel"
+  },
+  "cwIntUrl": {
+    "message": "URL"
+  },
+  "cwIntHeaderName": {
+    "message": "Extra header name"
+  },
+  "cwIntHeaderValue": {
+    "message": "Extra header value"
+  },
+  "cwIntSplunkUrl": {
+    "message": "HEC URL"
+  },
+  "cwIntSplunkToken": {
+    "message": "HEC token"
+  },
+  "cwIntSplunkIndex": {
+    "message": "Index"
+  },
+  "cwIntSplunkSource": {
+    "message": "Source"
+  },
+  "cwIntSplunkSourcetype": {
+    "message": "Source type"
+  },
+  "cwIntDatadogSite": {
+    "message": "Datadog site"
+  },
+  "cwIntDatadogApiKey": {
+    "message": "API key"
+  },
+  "cwIntDatadogService": {
+    "message": "Service"
+  },
+  "cwIntDatadogTags": {
+    "message": "Tags"
+  },
+  "cwIntSentinelTenant": {
+    "message": "Directory (tenant) ID"
+  },
+  "cwIntSentinelClient": {
+    "message": "Application (client) ID"
+  },
+  "cwIntSentinelSecret": {
+    "message": "Client secret"
+  },
+  "cwIntSentinelEndpoint": {
+    "message": "Logs ingestion endpoint"
+  },
+  "cwIntSentinelRule": {
+    "message": "Data collection rule immutable ID"
+  },
+  "cwIntSentinelStream": {
+    "message": "Stream name"
+  },
+  "cwIntEventTypes": {
+    "message": "Event types"
+  },
+  "cwIntEventTypesHint": {
+    "message": "Leave empty to send every event, or list codes and ranges, for example 1000-1010, 1500."
+  },
+  "cwIntEnabled": {
+    "message": "Enabled"
+  },
+  "cwIntSecretKeep": {
+    "message": "Leave empty to keep the stored value."
+  },
+  "cwIntSigningSecret": {
+    "message": "Signing secret"
+  },
+  "cwIntSigningSecretDesc": {
+    "message": "Each request carries X-Cloudwarden-Signature: v1= followed by the hex HMAC-SHA256 of the X-Cloudwarden-Timestamp value, a full stop and the body. Copy this secret now: it is not shown again."
+  },
+  "cwIntTest": {
+    "message": "Send test event"
+  },
+  "cwIntTestOk": {
+    "message": "Test event delivered"
+  },
+  "cwIntRotateSecret": {
+    "message": "Rotate signing secret"
+  },
+  "cwIntRotateSecretDesc": {
+    "message": "The current secret stops being used for new deliveries at once. Update the receiver with the new secret."
+  },
+  "cwIntDeleteDesc": {
+    "message": "Delete the integration $NAME$? Undelivered events are not sent.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntFailing": {
+    "message": "Failing ($COUNT$)",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntLastSent": {
+    "message": "Last delivery $DATE$",
+    "placeholders": {
+      "date": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntTestFailed": {
+    "message": "Test failed: $ERROR$",
+    "placeholders": {
+      "error": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntMissing": {
+    "message": "Fill in: $FIELDS$",
+    "placeholders": {
+      "fields": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntBadEventType": {
+    "message": "Not an event type: $VALUE$",
+    "placeholders": {
+      "value": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwScimKeyChanged": {
+    "message": "Key last changed $DATE$",
+    "placeholders": {
+      "date": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwIntOmitIp": {
+    "message": "Leave out IP addresses"
+  },
+  "cwIntOmitIpHint": {
+    "message": "Events include the member's IP address and ids, which are personal data. Tick to send events without the IP address."
+  },
+  "cwIntRetargetHint": {
+    "message": "If you change where events go, enter the tokens again: stored tokens are never sent to a new destination."
+  },
+  "cwSsoIntro": {
+    "message": "Let members log in with your identity provider over OpenID Connect or SAML 2.0. Members type the SSO identifier, or skip it when their email domain is a claimed domain."
+  },
+  "cwTdeDesc": {
+    "message": "Members sign in with SSO and unlock on devices they trust, approved from another device or by an administrator. Turning this on also turns on the single organisation, require single sign-on and account recovery (automatic enrolment) policies."
+  },
+  "cwKeyConnectorDesc": {
+    "message": "Members unlock with keys held by your own Key Connector instead of a master password. Requires the single organisation and require single sign-on policies."
+  },
+  "cwAdditionalScopes": {
+    "message": "Additional scopes"
+  },
+  "cwSignIfIdpWants": {
+    "message": "If the identity provider wants signed requests"
+  },
+  "cwSignAlways": {
+    "message": "Always"
+  },
+  "cwSignNever": {
+    "message": "Never"
+  },
+  "cwValidateCertificatesHint": {
+    "message": "Refuse responses signed with a certificate outside its validity period."
+  },
+  "cwSsoTest": {
+    "message": "Test configuration"
+  },
+  "cwSsoTestOk": {
+    "message": "The configuration looks good. Identity provider: $ISSUER$",
+    "placeholders": {
+      "issuer": {
+        "content": "$1",
+        "example": "https://idp.example.com"
+      }
+    }
+  },
+  "cwDomainsIntro": {
+    "message": "Claim the email domains your organisation owns. Members with a claimed domain can log in with SSO without typing the identifier, and their accounts are managed by the organisation."
+  },
+  "cwDomainsTxtHelp": {
+    "message": "Add the DNS TXT record to the domain at your DNS provider, then select Verify. Unverified domains are checked again every 12 hours for 3 days."
+  },
+  "cwVerify": {
+    "message": "Verify"
+  },
+  "cwDomainNotYetVerified": {
+    "message": "The TXT record for $DOMAIN$ was not found yet.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "example.com"
+      }
+    }
+  },
+  "cwSsoRateLimit": {
+    "message": "SSO rate limit"
+  },
+  "cwSsoRateLimitDesc": {
+    "message": "How many SSO requests one client address (an IPv4 address or an IPv6 /64) may make per minute. One SSO login uses about 4 to 6 requests, so raise this when many people sign in from one office."
+  },
+  "cwSsoRateLimitField": {
+    "message": "SSO requests per minute"
+  },
+  "cwSsoRateLimitHint": {
+    "message": "A whole number from 5 to 1000. Default: the platform limit (20 per minute on Cloudflare)."
+  },
+  "cwSsoRateLimitReset": {
+    "message": "Reset to default"
+  },
+  "cwSsoRateLimitResetDone": {
+    "message": "SSO rate limit reset to the default"
+  },
+  "cwSsoRateLimitSaved": {
+    "message": "SSO rate limit saved"
+  },
+  "cwMobilePush": {
+    "message": "Mobile push"
+  },
+  "cwPushDesc": {
+    "message": "The official mobile apps are woken by Apple and Google push services. A self-hosted server reaches them through the Bitwarden push relay, which needs an installation ID and key. Request them for free at bitwarden.com/host, then enter them here. Push is optional: without it the apps still sync when opened."
+  },
+  "cwPushGetKey": {
+    "message": "Get an installation ID and key"
+  },
+  "cwPushEnvNotice": {
+    "message": "Worker secrets (PUSH_INSTALLATION_ID and PUSH_INSTALLATION_KEY) are set on this server and override the values below. Remove the secrets to manage push from this page."
+  },
+  "cwPushInstallationId": {
+    "message": "Installation ID"
+  },
+  "cwPushInstallationKey": {
+    "message": "Installation key"
+  },
+  "cwPushKeyStoredHint": {
+    "message": "A key is stored. Leave this blank to keep it, unless you change the region or addresses."
+  },
+  "cwPushKeyHint": {
+    "message": "Stored encrypted and never shown again."
+  },
+  "cwPushRegion": {
+    "message": "Region"
+  },
+  "cwPushRegionUs": {
+    "message": "United States (push.bitwarden.com)"
+  },
+  "cwPushRegionEu": {
+    "message": "Europe (push.bitwarden.eu)"
+  },
+  "cwPushRegionCustom": {
+    "message": "Custom"
+  },
+  "cwPushRelayUri": {
+    "message": "Relay address"
+  },
+  "cwPushIdentityUri": {
+    "message": "Identity address"
+  },
+  "cwPushSaved": {
+    "message": "Mobile push settings saved"
+  },
+  "cwWebPushTitle": {
+    "message": "Browser web push"
+  },
+  "cwWebPushDesc": {
+    "message": "Web browsers get live vault updates through their own push service (Firebase, Mozilla, Apple or Windows) when the notification connection is unavailable. It needs no setup and no Bitwarden account. Turning it off makes browsers use the notification connection only."
+  },
+  "cwWebPushOn": {
+    "message": "On"
+  },
+  "cwWebPushOff": {
+    "message": "Off"
+  },
+  "cwWebPushSubscriptions": {
+    "message": "Subscribed browsers"
+  },
+  "cwWebPushTurnOn": {
+    "message": "Turn on web push"
+  },
+  "cwWebPushTurnOff": {
+    "message": "Turn off web push"
+  },
+  "cwWebPushSaved": {
+    "message": "Web push setting saved"
+  },
+  "cwWebPushUnavailable": {
+    "message": "The stored web push key cannot be opened, for example because the encryption key changed. Web push is off."
+  },
+  "cwPushRemoved": {
+    "message": "Mobile push settings removed"
+  },
+  "cwPushTest": {
+    "message": "Test connection"
+  },
+  "cwPushTestOk": {
+    "message": "The relay accepted the credentials."
+  },
+  "cwPushTestFailed": {
+    "message": "The test failed: $REASON$",
+    "placeholders": {
+      "reason": {
+        "content": "$1",
+        "example": "x"
+      }
+    }
+  },
+  "cwPushRemove": {
+    "message": "Remove"
+  },
+  "cwPushRemoveConfirm": {
+    "message": "Remove the stored installation ID and key? Mobile push stops until you configure it again."
+  },
+  "cwPushStatus": {
+    "message": "Status"
+  },
+  "cwPushStatusConfigured": {
+    "message": "Configured"
+  },
+  "cwPushStatusNotConfigured": {
+    "message": "Not configured"
+  },
+  "cwPushStatusUnreadable": {
+    "message": "Stored key unreadable"
+  },
+  "cwPushKeyUnreadable": {
+    "message": "The stored installation key can no longer be opened, for example because the data encryption key changed. Enter the key again and save."
+  },
+  "cwPushStatusIncomplete": {
+    "message": "Incomplete"
+  },
+  "cwPushSource": {
+    "message": "Source"
+  },
+  "cwPushSourceEnv": {
+    "message": "Worker secrets"
+  },
+  "cwPushSourceSettings": {
+    "message": "This page"
+  },
+  "cwPushRelayHost": {
+    "message": "Relay host"
+  },
+  "cwPushLastResult": {
+    "message": "Last relay result"
+  },
+  "cwPushLastResultNone": {
+    "message": "No relay call yet on this server instance"
+  },
+  "cwPushLastResultOk": {
+    "message": "Succeeded (HTTP $STATUS$) at $TIME$",
+    "placeholders": {
+      "status": {
+        "content": "$1",
+        "example": "x"
+      },
+      "time": {
+        "content": "$2",
+        "example": "x"
+      }
+    }
+  },
+  "cwPushLastResultFail": {
+    "message": "Failed (HTTP $STATUS$) at $TIME$",
+    "placeholders": {
+      "status": {
+        "content": "$1",
+        "example": "x"
+      },
+      "time": {
+        "content": "$2",
+        "example": "x"
+      }
+    }
+  },
+  "cwPushErrNotConfigured": {
+    "message": "push is not configured"
+  },
+  "cwPushErrRejected": {
+    "message": "the relay rejected the installation ID or key"
+  },
+  "cwPushErrUnreachable": {
+    "message": "the relay could not be reached"
+  },
+  "cwPushErrBadResponse": {
+    "message": "the relay answered unexpectedly"
+  },
+  "cwSmVersionHistory": {
+    "message": "Version history"
+  },
+  "cwSmNoVersions": {
+    "message": "This secret has no earlier values."
+  },
+  "cwSmChangedBy": {
+    "message": "Changed by"
+  },
+  "cwSmUnknownEditor": {
+    "message": "Unknown"
+  },
+  "cwSmRestoreVersion": {
+    "message": "Restore this value"
+  },
+  "cwSmRestoreDesc": {
+    "message": "The secret gets this value. The value it has now is kept as a version."
+  },
+  "cwSmVersionRestored": {
+    "message": "Value restored"
+  },
+  "cwSmDeleteVersionTitle": {
+    "message": "Delete this version"
+  },
+  "cwSmDeleteVersionDesc": {
+    "message": "This earlier value is removed permanently."
+  },
+  "cwSmImport": {
+    "message": "Import"
+  },
+  "cwSmExport": {
+    "message": "Export"
+  },
+  "cwSmImportTitle": {
+    "message": "Import projects and secrets"
+  },
+  "cwSmImportDesc": {
+    "message": "Choose a JSON file written by Export. It is read in your browser and encrypted before it is sent. Everything is created as new; nothing existing is changed."
+  },
+  "cwSmImportSummary": {
+    "message": "$PROJECTS$ projects and $SECRETS$ secrets are ready to import.",
+    "placeholders": {
+      "projects": {
+        "content": "$1"
+      },
+      "secrets": {
+        "content": "$2"
+      }
+    }
+  },
+  "cwSmImportLoose": {
+    "message": "$COUNT$ secrets belong to no project. Only owners and admins can import those.",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "cwSmImportDone": {
+    "message": "Imported $PROJECTS$ projects and $SECRETS$ secrets.",
+    "placeholders": {
+      "projects": {
+        "content": "$1"
+      },
+      "secrets": {
+        "content": "$2"
+      }
+    }
+  },
+  "cwSmExportDone": {
+    "message": "Exported $COUNT$ secrets. The file is not encrypted: store it safely.",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "cwSmSecretAccess": {
+    "message": "Access"
+  },
+  "cwSmSecretAccessDesc": {
+    "message": "Members, groups and machine accounts with access to this secret directly. Access through its project applies as well."
+  },
+  "cwSmNoSecretAccess": {
+    "message": "No direct access is set. Only owners, admins and people with access through the project can see this secret."
+  },
+  "cwSmNoEvents": {
+    "message": "No activity recorded for this machine account."
+  },
+  "cwSmEventTarget": {
+    "message": "Item"
+  },
+  "cwSmEventSecretRetrieved": {
+    "message": "Secret read"
+  },
+  "cwSmEventSecretCreated": {
+    "message": "Secret created"
+  },
+  "cwSmEventSecretEdited": {
+    "message": "Secret edited"
+  },
+  "cwSmEventSecretDeleted": {
+    "message": "Secret deleted"
+  },
+  "cwSmEventProjectCreated": {
+    "message": "Project created"
+  },
+  "cwSmEventProjectEdited": {
+    "message": "Project edited"
+  },
+  "cwSmEventProjectDeleted": {
+    "message": "Project deleted"
+  },
+  "cwSmEventUserAdded": {
+    "message": "Member added to the machine account"
+  },
+  "cwSmEventUserRemoved": {
+    "message": "Member removed from the machine account"
+  },
+  "cwSmEventGroupAdded": {
+    "message": "Group added to the machine account"
+  },
+  "cwSmEventGroupRemoved": {
+    "message": "Group removed from the machine account"
+  },
+  "cwSmEventMachineCreated": {
+    "message": "Machine account created"
+  },
+  "cwSmEventMachineDeleted": {
+    "message": "Machine account deleted"
+  },
+  "cwSmEventOther": {
+    "message": "Other activity"
+  },
+  "cwSmEvents": {
+    "message": "Events"
+  },
+  "cwFederation": {
+    "message": "Trusted workspaces"
+  },
+  "cwFederatedMembers": {
+    "message": "External people"
+  },
+  "cwFederatedInvitations": {
+    "message": "Shared with you from other workspaces"
+  },
+  "cwFedDisabled": {
+    "message": "Federation is not enabled on this server."
+  },
+  "cwFedAdminDesc": {
+    "message": "A trusted workspace is another Cloudwarden server this server has a signed trust channel with. It links no organisations: people share individual collections through it, from the collection's Access dialog. Compare fingerprints with the other administrator by a trusted channel before approving. Only instance administrators can make a workspace trusted; requests from other users wait here."
+  },
+  "cwFedThisInstance": {
+    "message": "This server"
+  },
+  "cwFedFingerprint": {
+    "message": "Fingerprint"
+  },
+  "cwFedPeerDomain": {
+    "message": "Peer domain"
+  },
+  "cwFedAddPeer": {
+    "message": "Add peer"
+  },
+  "cwFedPeer": {
+    "message": "Peer"
+  },
+  "cwFedLastSeen": {
+    "message": "Last seen"
+  },
+  "cwFedApprove": {
+    "message": "Approve"
+  },
+  "cwFedCheck": {
+    "message": "Check"
+  },
+  "cwFedSuspend": {
+    "message": "Suspend"
+  },
+  "cwFedResume": {
+    "message": "Resume"
+  },
+  "cwFedEvents": {
+    "message": "Federation events"
+  },
+  "cwFedActive": {
+    "message": "Active"
+  },
+  "cwFedSuspended": {
+    "message": "Suspended"
+  },
+  "cwFedWaitingForPeer": {
+    "message": "Waiting for the peer"
+  },
+  "cwFedPendingApproval": {
+    "message": "Needs your approval"
+  },
+  "cwFedEnterFingerprint": {
+    "message": "Fingerprint read out by the peer's administrator"
+  },
+  "cwFedFingerprintHint": {
+    "message": "Ask the administrator of $DOMAIN$ for the fingerprint shown on their Federation page and type it here.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedFingerprintMismatch": {
+    "message": "The fingerprint does not match this peer. Do not approve it."
+  },
+  "cwFedPeerAdded": {
+    "message": "$DOMAIN$ added. Compare fingerprints, then approve.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedPaired": {
+    "message": "Paired with $DOMAIN$.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedApprovedWaiting": {
+    "message": "Approved. $DOMAIN$ must approve this server too.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedHealthy": {
+    "message": "Reachable ($MS$ ms).",
+    "placeholders": {
+      "ms": {
+        "content": "$1",
+        "example": "120"
+      }
+    }
+  },
+  "cwFedSuspendDesc": {
+    "message": "Requests to and from $DOMAIN$ stop at once and its organisations disappear from your users' vaults until you resume it.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedRemoveDesc": {
+    "message": "Unpair $DOMAIN$? Its users lose access to organisations hosted here and your users lose its organisations. This cannot be undone.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedMembersDesc": {
+    "message": "People whose account is on another workspace and who hold collections of this organisation. They use them from their own server; permissions are enforced here."
+  },
+  "cwFedNoPeers": {
+    "message": "No trusted workspace yet. You can add one from a collection's Access dialog (an instance administrator approves it under Instance admin, Trusted workspaces)."
+  },
+  "cwFedInvite": {
+    "message": "Invite a member from another server"
+  },
+  "cwFedHomeInstance": {
+    "message": "Home server"
+  },
+  "cwFedAccessAll": {
+    "message": "Access all collections"
+  },
+  "cwFedInviteHint": {
+    "message": "Collections and groups can be assigned on the Members page once the invitation is sent. The member accepts on their own server, then you confirm them here."
+  },
+  "cwFedInvited": {
+    "message": "$EMAIL$ invited.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwFedRemoveMemberDesc": {
+    "message": "Remove $EMAIL$ (from $DOMAIN$) from this organisation?",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      },
+      "domain": {
+        "content": "$2",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedNotFederated": {
+    "message": "Not available to federated members: single sign-on, SCIM, account recovery, Require SSO, emergency access across servers and Secrets Manager."
+  },
+  "cwFedInvitationsDesc": {
+    "message": "Collections other workspaces want to share with you. Your account stays here."
+  },
+  "cwFedInvitedBy": {
+    "message": "Invited by"
+  },
+  "cwFedMemberships": {
+    "message": "Your federated organisations"
+  },
+  "cwFedLastSynced": {
+    "message": "Last synced"
+  },
+  "cwFedAccepted": {
+    "message": "Joined $ORG$. It appears in your vault once an administrator confirms you.",
+    "placeholders": {
+      "org": {
+        "content": "$1",
+        "example": "Acme"
+      }
+    }
+  },
+  "cwFedDeclined": {
+    "message": "Declined the invitation to $ORG$.",
+    "placeholders": {
+      "org": {
+        "content": "$1",
+        "example": "Acme"
+      }
+    }
+  },
+  "accept": {
+    "message": "Accept"
+  },
+  "decline": {
+    "message": "Decline"
+  },
+  "cwAllowUnverifiedEmail": {
+    "message": "Accept email addresses the provider has not verified"
+  },
+  "cwAllowUnverifiedEmailHint": {
+    "message": "Only for providers that never send email_verified. New accounts and links then rely on the provider's email claim alone."
+  },
+  "cwInstanceSetupTitle": {
+    "message": "Set up access"
+  },
+  "cwInstanceSetupDesc": {
+    "message": "This server cannot send email. Enter the setup code of the instance administrator, or the code from the invite link you were given."
+  },
+  "cwSetupCode": {
+    "message": "Setup or invite code"
+  },
+  "cwEmailNotConfigured": {
+    "message": "Email: not configured"
+  },
+  "cwEmailNotConfiguredDesc": {
+    "message": "This server cannot send email. These features work differently or are not available:"
+  },
+  "cwEmailFeature": {
+    "message": "Feature"
+  },
+  "cwEmailWithout": {
+    "message": "Without email"
+  },
+  "cwEmailStateLink": {
+    "message": "Link to copy"
+  },
+  "cwEmailStateRefused": {
+    "message": "Not available"
+  },
+  "cwEmailStateSkipped": {
+    "message": "Skipped"
+  },
+  "cwEmailStateManual": {
+    "message": "Manual step"
+  },
+  "cwEmailStateAvailable": {
+    "message": "Available"
+  },
+  "cwInviteLinkTitle": {
+    "message": "Invite link"
+  },
+  "cwInviteLinkDesc": {
+    "message": "Email is not configured, so nothing was sent. Copy this link and give it to the invited person. It is shown once and expires on $DATE$.",
+    "placeholders": {
+      "date": {
+        "content": "$1",
+        "example": "10/12/2026"
+      }
+    }
+  },
+  "cwNewInviteLink": {
+    "message": "New link"
+  },
+  "cwCopyLink": {
+    "message": "Copy link"
+  },
+  "cwHealth": {
+    "message": "Health"
+  },
+  "cwHealthDesc": {
+    "message": "Whether Cloudflare is stopping this server because of platform limits, read from Cloudflare's own analytics for this Worker."
+  },
+  "cwHealthSetupTitle": {
+    "message": "Connect Cloudflare analytics"
+  },
+  "cwHealthSetupDesc": {
+    "message": "The Worker cannot see its own limit failures, so this page reads them from the Cloudflare analytics API. Set these Worker secrets to turn it on. The token needs only Account Analytics Read. See docs/deploy.md."
+  },
+  "cwHealthSetupLink": {
+    "message": "How to create an API token"
+  },
+  "cwHealthRange": {
+    "message": "Time range"
+  },
+  "cwHealthRange24h": {
+    "message": "Last 24 hours"
+  },
+  "cwHealthRange7d": {
+    "message": "Last 7 days"
+  },
+  "cwHealthCpuWarnTitle": {
+    "message": "CPU limit failures"
+  },
+  "cwHealthCpuWarn": {
+    "message": "Cloudflare ended $COUNT$ requests because they used more CPU time than the limit ($LIMIT$ ms). Affected users see failed requests, most often at login.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "3"
+      },
+      "limit": {
+        "content": "$2",
+        "example": "10"
+      }
+    }
+  },
+  "cwHealthCpuOptionPaid": {
+    "message": "Move the Worker to the Workers Paid plan, which allows much more CPU time per request."
+  },
+  "cwHealthCpuOptionKdf": {
+    "message": "Or lower the server-side password hashing cost (KDF iterations), which is the main CPU use per login. See docs/adr/0002-password-hashing.md."
+  },
+  "cwHealthLimitsLink": {
+    "message": "Cloudflare Workers limits"
+  },
+  "cwHealthResourceWarn": {
+    "message": "Cloudflare ended some requests because they exceeded memory or other resource limits."
+  },
+  "cwHealthNoLimitFailures": {
+    "message": "No requests were ended by a Cloudflare limit in this period."
+  },
+  "cwHealthRequests": {
+    "message": "Requests"
+  },
+  "cwHealthErrors": {
+    "message": "Errors"
+  },
+  "cwHealthCpuFailures": {
+    "message": "CPU limit failures"
+  },
+  "cwHealthCpuP50": {
+    "message": "CPU median"
+  },
+  "cwHealthCpuP99": {
+    "message": "CPU p99"
+  },
+  "cwHealthCpuMax": {
+    "message": "CPU max"
+  },
+  "cwHealthLimitNote": {
+    "message": "CPU limit used for comparison: $LIMIT$ ms (Workers Free). Paid plans allow more; set WORKER_CPU_LIMIT_MS to match. Requests that came close to the limit but finished are not counted by Cloudflare, so compare the p99 and max with the limit.",
+    "placeholders": {
+      "limit": {
+        "content": "$1",
+        "example": "10"
+      }
+    }
+  },
+  "cwHealthStatuses": {
+    "message": "Requests by outcome"
+  },
+  "cwHealthStatus": {
+    "message": "Outcome"
+  },
+  "cwHealthPerHour": {
+    "message": "Per hour"
+  },
+  "cwHealthHour": {
+    "message": "Hour"
+  },
+  "cwHealthFresh": {
+    "message": "Figures are cached for about a minute and Cloudflare analytics can lag by a few minutes."
+  },
+  "cwFedRemoteRequested": {
+    "message": "Requested by the other workspace"
+  },
+  "cwFedRequestedBy": {
+    "message": "Requested by $EMAIL$ from a collection",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwFedNothingShared": {
+    "message": "No collections shared through this workspace."
+  },
+  "cwFedSharedCollections": {
+    "message": "Shared through this workspace"
+  },
+  "cwFedSharedLine": {
+    "message": "$ORG$: $COLLECTIONS$ collection(s), $PEOPLE$ person(s)",
+    "placeholders": {
+      "org": {
+        "content": "$1",
+        "example": "Acme"
+      },
+      "collections": {
+        "content": "$2",
+        "example": "2"
+      },
+      "people": {
+        "content": "$3",
+        "example": "3"
+      }
+    }
+  },
+  "cwFedInvitationsExplain": {
+    "message": "An administrator of another workspace shared one or more collections with you. Accepting adds only those collections to your vault, after their administrator confirms you. Nothing else of yours is shared. Your own instance administrator must also have approved their workspace as trusted."
+  },
+  "cwFedInvitationBlocked": {
+    "message": "$DOMAIN$ is not trusted on this server yet. An instance administrator must approve it under Instance admin, Trusted workspaces.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtTitle": {
+    "message": "External workspace"
+  },
+  "cwExtDesc": {
+    "message": "Share this collection with people on another Cloudwarden workspace. They keep their own account and only get this collection. Items must be in an organisation collection to be shared: items in a personal vault cannot be shared directly, move them to the organisation first."
+  },
+  "cwExtUnavailable": {
+    "message": "This organisation cannot share with other workspaces (it requires single sign-on or two-step login)."
+  },
+  "cwExtWorkspace": {
+    "message": "Workspace"
+  },
+  "cwExtChooseWorkspace": {
+    "message": "Choose a workspace"
+  },
+  "cwExtAddWorkspace": {
+    "message": "Add a workspace..."
+  },
+  "cwExtWorkspaceUrl": {
+    "message": "Workspace URL"
+  },
+  "cwExtLookup": {
+    "message": "Look up"
+  },
+  "cwExtFingerprintShown": {
+    "message": "This server fetched the key fingerprint below. Compare it with the one the other workspace's administrator gives you by a trusted channel."
+  },
+  "cwExtFingerprintHintAdmin": {
+    "message": "Type or paste the fingerprint of $DOMAIN$ to trust it.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtFingerprintHintUser": {
+    "message": "Type or paste the fingerprint of $DOMAIN$. An instance administrator of this server still has to approve it.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtAddTrust": {
+    "message": "Trust this workspace"
+  },
+  "cwExtRequestTrust": {
+    "message": "Ask an administrator to trust it"
+  },
+  "cwExtStateAwaitingAdmin": {
+    "message": "waiting for your instance administrator"
+  },
+  "cwExtStateAwaitingRemote": {
+    "message": "waiting for the other workspace"
+  },
+  "cwExtWsAwaitingAdmin": {
+    "message": "Waiting for your instance administrator to approve $DOMAIN$ under Instance admin, Trusted workspaces. You can share now: what you add is kept as \"Waiting for admin approval\" and sent only after approval.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsAwaitingYou": {
+    "message": "$DOMAIN$ is waiting for your approval under Instance admin, Trusted workspaces.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsAwaitingRemote": {
+    "message": "You approved $DOMAIN$. Waiting for its administrator to approve this server; the request is in their Trusted workspaces list. What you share meanwhile is sent once it is approved.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsSuspended": {
+    "message": "$DOMAIN$ is suspended by an instance administrator.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsReady": {
+    "message": "$DOMAIN$ is trusted. Enter the people to share with.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtRefresh": {
+    "message": "Check again"
+  },
+  "cwExtEmails": {
+    "message": "Email addresses on that workspace"
+  },
+  "cwExtEmailsHint": {
+    "message": "One or more addresses of accounts on $DOMAIN$, separated by commas or new lines.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtShare": {
+    "message": "Share"
+  },
+  "cwExtNeedEmail": {
+    "message": "Enter at least one email address."
+  },
+  "cwExtBadEmail": {
+    "message": "$EMAIL$ is not a valid email address.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      }
+    }
+  },
+  "cwExtShared": {
+    "message": "Shared with $COUNT$ person(s).",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "cwExtInvited": {
+    "message": "Invited"
+  },
+  "cwExtAccepted": {
+    "message": "Accepted, awaiting confirm"
+  },
+  "cwExtActive": {
+    "message": "Active"
+  },
+  "cwExtConfirmHint": {
+    "message": "Confirm to give them access."
+  },
+  "cwExtRemoveDesc": {
+    "message": "Remove access of $EMAIL$ (from $DOMAIN$) to this collection? If they hold nothing else here they leave the organisation.",
+    "placeholders": {
+      "email": {
+        "content": "$1",
+        "example": "user@example.com"
+      },
+      "domain": {
+        "content": "$2",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtVaultNote": {
+    "message": "Only items in an organisation collection can be shared. Personal vault items cannot: use Move to organisation on an item first."
+  },
+  "cwExtNoCollections": {
+    "message": "No collections yet"
+  },
+  "cwExtPeopleHowTo": {
+    "message": "To share more, open a collection, choose Access and add an external workspace."
+  },
+  "cwExtNoInvite": {
+    "message": "Inviting new external people needs the manage users permission. You can still add or change access for people who already belong to this organisation through this workspace. An owner or admin can allow collection managers to invite on the External people page."
+  },
+  "cwExtEmailsExisting": {
+    "message": "Email addresses of external people already in this organisation"
+  },
+  "cwExtKnownAwaitingAdmin": {
+    "message": "$DOMAIN$ is already known to this server and is waiting for an instance administrator. You cannot use it until it is approved.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtMayInviteLabel": {
+    "message": "Collection managers may invite external people"
+  },
+  "cwExtMayInviteHint": {
+    "message": "Off by default: only people with the manage users permission can invite new external people. Managers can always change access for external people already in the organisation."
+  },
+  "cwQrShow": {
+    "message": "Show this workspace's QR"
+  },
+  "cwQrShowHelp": {
+    "message": "Another administrator can scan this code instead of typing the fingerprint. Compare the domain and fingerprint below with what their screen shows."
+  },
+  "cwQrNoIdentity": {
+    "message": "This workspace's identity is not available."
+  },
+  "cwQrRenderFailed": {
+    "message": "The QR code could not be drawn. Use the fingerprint below instead."
+  },
+  "cwQrScan": {
+    "message": "Scan QR"
+  },
+  "cwQrStopScan": {
+    "message": "Stop scanning"
+  },
+  "cwQrImage": {
+    "message": "Choose QR image"
+  },
+  "cwQrPaste": {
+    "message": "Or paste a QR image, or the text of the QR code"
+  },
+  "cwQrNotFound": {
+    "message": "No QR code was found in that image."
+  },
+  "cwQrNoCamera": {
+    "message": "This browser cannot open a camera here. Choose an image or paste the text of the QR code instead."
+  },
+  "cwQrCameraDenied": {
+    "message": "Camera access was not allowed. Choose an image or paste the text of the QR code instead."
+  },
+  "cwQrDomainMismatch": {
+    "message": "The scanned QR is for $SCANNED$, not $EXPECTED$. Nothing was filled in.",
+    "placeholders": {
+      "scanned": {
+        "content": "$1",
+        "example": "vault.example.com"
+      },
+      "expected": {
+        "content": "$2",
+        "example": "vault.example.org"
+      }
+    }
+  },
+  "cwQrErr_empty": {
+    "message": "Nothing to read."
+  },
+  "cwQrErr_tooLong": {
+    "message": "That is too long to be a workspace QR code."
+  },
+  "cwQrErr_scheme": {
+    "message": "That is not a Cloudwarden workspace QR code."
+  },
+  "cwQrErr_version": {
+    "message": "This QR code uses a version that this vault does not understand."
+  },
+  "cwQrErr_domain": {
+    "message": "The workspace domain in the QR code is not valid."
+  },
+  "cwQrErr_fingerprint": {
+    "message": "The fingerprint in the QR code is not valid."
+  },
+  "cwQrErr_malformed": {
+    "message": "The QR code is damaged or not in the expected format."
+  },
+  "cwFedIncomingTitle": {
+    "message": "Incoming workspaces"
+  },
+  "cwFedRequireApproval": {
+    "message": "Require admin approval for incoming workspaces"
+  },
+  "cwFedRequireApprovalHint": {
+    "message": "Off by default. When another instance asks to pair and proves its domain, it is trusted automatically; it can only send invitations that people must accept. Turn this on to approve each incoming workspace here after comparing its fingerprint."
+  },
+  "cwFedBlocked": {
+    "message": "Blocked domains"
+  },
+  "cwFedUnblock": {
+    "message": "Unblock"
+  },
+  "cwFedTrustedAutomatically": {
+    "message": "Trusted automatically (incoming)"
+  },
+  "cwFedApprovedBy": {
+    "message": "Approved by $ADMIN$",
+    "placeholders": {
+      "admin": {
+        "content": "$1",
+        "example": "admin@example.com"
+      }
+    }
+  },
+  "cwFedBlockTitle": {
+    "message": "Block this domain?"
+  },
+  "cwFedBlockDesc": {
+    "message": "Refuse pairing requests from $DOMAIN$ from now on? Without a block it can ask to pair again; its next request will wait for your approval instead of being trusted automatically.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwFedBlock": {
+    "message": "Block"
+  },
+  "cwExtQueued": {
+    "message": "Waiting for admin approval"
+  },
+  "cwExtQueuedDeclined": {
+    "message": "Declined by your instance administrator"
+  },
+  "cwExtQueuedExpired": {
+    "message": "Expired"
+  },
+  "cwExtQueuedDropped": {
+    "message": "Not sent"
+  },
+  "cwExtQueuedToast": {
+    "message": "$COUNT$ person(s) queued. They are invited after your instance administrator approves the workspace.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "cwFedQueuedBehind": {
+    "message": "Waiting to be shared once approved"
+  },
+  "cwFedQueuedLine": {
+    "message": "$ORG$: $COLLECTIONS$ collection(s), $PEOPLE$ person(s)",
+    "placeholders": {
+      "org": {
+        "content": "$1",
+        "example": "Acme"
+      },
+      "collections": {
+        "content": "$2",
+        "example": "1"
+      },
+      "people": {
+        "content": "$3",
+        "example": "2"
+      }
+    }
+  },
+  "cwFedIncomingOnly": {
+    "message": "Incoming only: approve to share with this workspace"
+  },
+  "cwFedIncomingOnlyBadge": {
+    "message": "Incoming only"
+  },
+  "cwFedReview": {
+    "message": "Review"
+  },
+  "cwFedReviewToast": {
+    "message": "$COUNT$ workspace(s) trusted automatically need a review. They stay incoming only until you approve them or remove them.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "cwFedBlockRule": {
+    "message": "Block a domain, pattern or instance"
+  },
+  "cwFedBlockRuleHint": {
+    "message": "A domain (vault.example.com), a pattern for a domain and everything under it (*.example.com), instance:<id> or fp:<fingerprint>. Matching workspaces are removed."
+  },
+  "cwFedInvitationUnverified": {
+    "message": "From an unverified workspace ($DOMAIN$). Nobody here has approved it; accept only if you expect this invitation.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsInboundOnly": {
+    "message": "$DOMAIN$ is trusted for incoming traffic only. What you share is kept as \"Waiting for admin approval\" until your instance administrator approves it with its fingerprint.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
+  },
+  "cwExtWsInboundOnlyAdmin": {
+    "message": "$DOMAIN$ is trusted for incoming traffic only. Approve it with its fingerprint under Instance admin, Trusted workspaces to share with it.",
+    "placeholders": {
+      "domain": {
+        "content": "$1",
+        "example": "vault.example.com"
+      }
+    }
   }
 }

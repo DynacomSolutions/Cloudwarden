@@ -6,6 +6,35 @@ import { test } from 'node:test'
 const LOCALES = join(import.meta.dirname, '..', 'web', 'apps', 'web', 'src', 'locales')
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
 const en = read(join(LOCALES, 'en', 'messages.json'))
+const enGb = read(join(LOCALES, 'en_GB', 'messages.json'))
+const th = read(join(LOCALES, 'th', 'messages.json'))
+
+function placeholders(entry) {
+  return Object.keys(entry?.placeholders ?? {})
+    .map((k) => k.toUpperCase())
+    .sort()
+}
+
+function assertLocaleParity(localeName, catalog) {
+  const enKeys = Object.keys(en)
+  const missing = enKeys.filter((k) => !(k in catalog))
+  assert.deepEqual(missing, [], `${localeName} is missing ${missing.length} keys`)
+
+  for (const key of enKeys) {
+    assert.ok(catalog[key].message?.trim(), `${localeName}.${key} has no message`)
+    assert.deepEqual(
+      placeholders(catalog[key]),
+      placeholders(en[key]),
+      `${localeName}.${key} placeholder mismatch`,
+    )
+    for (const name of Object.keys(en[key].placeholders ?? {})) {
+      const token = `$${name.toUpperCase()}$`
+      if (en[key].message.includes(token)) {
+        assert.ok(catalog[key].message.includes(token), `${localeName}.${key} missing ${token}`)
+      }
+    }
+  }
+}
 
 // Cloudwarden adds strings (instance admin, Secrets Manager) to the English catalogue only. The
 // client's translation service falls back to English for any key a locale lacks, so other
@@ -38,4 +67,19 @@ test('every Cloudwarden string has English text with matching placeholders', () 
       assert.ok(en[key].message.includes(`$${name.toUpperCase()}$`), `${key} placeholder ${name}`)
     }
   }
+})
+
+test('en_GB has 100% key and placeholder parity with en', () => {
+  assertLocaleParity('en_GB', enGb)
+})
+
+test('th catalogue is valid JSON and preserves placeholders for present keys', () => {
+  const present = Object.keys(en).filter((k) => k in th)
+  assert.ok(present.length > 0)
+  for (const key of present) {
+    assert.ok(th[key].message?.trim(), `th.${key} has no message`)
+    assert.deepEqual(placeholders(th[key]), placeholders(en[key]), `th.${key} placeholder mismatch`)
+  }
+  // Enable strict 100% parity once the Thai translation shards are merged:
+  // assertLocaleParity('th', th)
 })

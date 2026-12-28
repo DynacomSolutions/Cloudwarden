@@ -66,7 +66,12 @@ const SSO_STRINGS = {
     signedOutTitle: 'Signed out',
     signedOutBody: 'You have been signed out. You can close this window.',
     ssoFailed: 'Single sign-on failed',
+    ssoFailedDetail: 'Single sign-on could not be completed. Return to the app and try again.',
     notFound: 'Not found',
+    invalidClientRedirect: 'The client or its redirect address is not allowed.',
+    noSsoConfig: 'This organisation has no SSO configuration.',
+    invalidReturnAddress: 'The return address is not a sign-in request for this server.',
+    orgIdentifierRequired: 'An organisation identifier is required.',
   },
   th: {
     signingIn: 'กำลังลงชื่อเข้าใช้',
@@ -75,8 +80,13 @@ const SSO_STRINGS = {
     signedInBody: 'คุณสามารถปิดหน้าต่างนี้และกลับไปยังแอปได้',
     signedOutTitle: 'ออกจากระบบแล้ว',
     signedOutBody: 'คุณออกจากระบบแล้ว คุณสามารถปิดหน้าต่างนี้ได้',
-    ssoFailed: 'การลงชื่อเข้าใช้แบบครั้งเดียวล้มเหลว',
+    ssoFailed: 'การลงชื่อเข้าใช้ครั้งเดียวล้มเหลว',
+    ssoFailedDetail: 'ไม่สามารถดำเนินการลงชื่อเข้าใช้ครั้งเดียวได้ โปรดกลับไปยังแอปและลองอีกครั้ง',
     notFound: 'ไม่พบข้อมูล',
+    invalidClientRedirect: 'ไม่อนุญาตให้ใช้ไคลเอนต์หรือที่อยู่เปลี่ยนเส้นทางนี้',
+    noSsoConfig: 'องค์กรนี้ไม่มีการกำหนดค่า SSO',
+    invalidReturnAddress: 'ที่อยู่ส่งกลับไม่ใช่คำขอลงชื่อเข้าใช้สำหรับเซิร์ฟเวอร์นี้',
+    orgIdentifierRequired: 'ต้องระบุตัวระบุองค์กร',
   },
 } as const satisfies Record<PageLang, Record<string, string>>
 
@@ -87,7 +97,7 @@ function pageLang(c: Ctx): PageLang {
     .map((part) => {
       const [rawTag, ...params] = part.trim().split(';')
       const tag = (rawTag ?? '').trim().toLowerCase()
-      const qParam = params.find((p) => p.trim().startsWith('q='))
+      const qParam = params.find((p) => p.trim().toLowerCase().startsWith('q='))
       const q = qParam ? Number.parseFloat(qParam.trim().slice(2)) : 1
       return { tag, q: Number.isFinite(q) ? q : 0 }
     })
@@ -102,9 +112,12 @@ function pageLang(c: Ctx): PageLang {
 }
 
 /** A small HTML page for errors and the signed-out callback. Inputs are escaped. */
-function page(c: Ctx, title: string, message: string, status: 200 | 400 = 400) {
+function page(c: Ctx, title: string, message: string, status: 200 | 400 = 400, detailEn?: string) {
   const lang = pageLang(c)
-  const body = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>body{font-family:${SSO_FONT_STACK};max-width:32rem;margin:4rem auto;padding:0 1rem;color:#1b2029;background:#f3f6f9;line-height:1.6;overflow-wrap:break-word}h1{font-size:1.25rem;line-height:1.45}</style></head><body><h1>${esc(title)}</h1><p>${esc(message)}</p></body></html>`
+  const detail = detailEn
+    ? `<p lang="en" style="font-size:0.875rem;color:#525252">${esc(detailEn)}</p>`
+    : ''
+  const body = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>body{font-family:${SSO_FONT_STACK};max-width:32rem;margin:4rem auto;padding:0 1rem;color:#1b2029;background:#f3f6f9;line-height:1.6;overflow-wrap:break-word}h1{font-size:1.25rem;line-height:1.45}</style></head><body><h1>${esc(title)}</h1><p>${esc(message)}</p>${detail}</body></html>`
   return c.html(body, status, {
     'Content-Security-Policy': PAGE_CSP,
     'Cache-Control': 'no-store',
@@ -132,7 +145,12 @@ function postForm(c: Ctx, url: string, fields: Record<string, string>, cookie: s
 const fail = (c: Ctx, err: unknown) => {
   if (!(err instanceof SsoError)) throw err
   log('warn', 'sso.failed', { reason: err.message, errorKind: errorKind(err.cause) }, c.env)
-  return page(c, SSO_STRINGS[pageLang(c)].ssoFailed, err.message)
+  const lang = pageLang(c)
+  const s = SSO_STRINGS[lang]
+  if (lang === 'th') {
+    return page(c, s.ssoFailed, s.ssoFailedDetail, 400, err.message)
+  }
+  return page(c, s.ssoFailed, err.message)
 }
 
 // ----- 1. Prevalidation -----
@@ -162,11 +180,8 @@ sso.get('/identity/connect/authorize', rateLimit('sso', 30), async (c) => {
   // The redirect URI is checked before anything else, and errors never redirect, so this
   // endpoint cannot be used as an open redirect.
   if (!CLIENT_IDS.has(clientId) || !redirectAllowed(c.env, clientId, redirectUri)) {
-    return page(
-      c,
-      SSO_STRINGS[pageLang(c)].ssoFailed,
-      'The client or its redirect address is not allowed.',
-    )
+    const s = SSO_STRINGS[pageLang(c)]
+    return page(c, s.ssoFailed, s.invalidClientRedirect)
   }
   try {
     if (q.response_type !== 'code')
@@ -366,8 +381,10 @@ sso.get('/sso/saml2/:orgId', async (c) => {
   const db = createDb(c.env.DB)
   const orgId = c.req.param('orgId')
   const row = await loadSsoConfig(db, orgId)
-  if (!row)
-    return page(c, SSO_STRINGS[pageLang(c)].notFound, 'This organization has no SSO configuration.')
+  if (!row) {
+    const s = SSO_STRINGS[pageLang(c)]
+    return page(c, s.notFound, s.noSsoConfig)
+  }
   const sp = await ensureSpKeys(c.env, db, row)
   return c.body(spMetadata(c.env, orgId, parseConfigData(row), sp.certificateDer), 200, {
     'Content-Type': 'application/samlmetadata+xml; charset=utf-8',
@@ -404,20 +421,20 @@ function authorizeQuery(c: Ctx, raw: string | undefined): URLSearchParams | null
   return url.searchParams
 }
 
-const badReturn = (c: Ctx) =>
-  page(
-    c,
-    SSO_STRINGS[pageLang(c)].ssoFailed,
-    'The return address is not a sign-in request for this server.',
-  )
+const badReturn = (c: Ctx) => {
+  const s = SSO_STRINGS[pageLang(c)]
+  return page(c, s.ssoFailed, s.invalidReturnAddress)
+}
 
 /** `GET /sso/Login?returnUrl=`: continues the authorize request named by `returnUrl`. */
 sso.get('/identity/sso/Login', rateLimit('sso', 30), (c) => {
   const q = authorizeQuery(c, c.req.query('returnUrl'))
   if (!q) return badReturn(c)
   const domainHint = q.get('domain_hint')
-  if (!domainHint)
-    return page(c, SSO_STRINGS[pageLang(c)].ssoFailed, 'An organization identifier is required.')
+  if (!domainHint) {
+    const s = SSO_STRINGS[pageLang(c)]
+    return page(c, s.ssoFailed, s.orgIdentifierRequired)
+  }
   const next = new URLSearchParams({ domainHint, returnUrl: c.req.query('returnUrl') ?? '' })
   const token = q.get('ssoToken')
   if (token) next.set('ssoToken', token)

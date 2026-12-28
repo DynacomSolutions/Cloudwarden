@@ -14,12 +14,14 @@ describe('SSO HTML localisation', () => {
 
   it('renders error page in Thai when Accept-Language prefers th', async () => {
     const res = await SELF.fetch('https://example.com/identity/connect/authorize', {
-      headers: { 'Accept-Language': 'th-TH,th;q=0.9,en;q=0.5' },
+      headers: { 'Accept-Language': 'th-TH,th;Q=0.9,en;q=0.5' },
     })
     expect(res.status).toBe(400)
     const html = await res.text()
     expect(html).toContain('<html lang="th">')
-    expect(html).toContain('การลงชื่อเข้าใช้แบบครั้งเดียวล้มเหลว')
+    expect(html).toContain('การลงชื่อเข้าใช้ครั้งเดียวล้มเหลว')
+    expect(html).toContain('ไม่อนุญาตให้ใช้ไคลเอนต์หรือที่อยู่เปลี่ยนเส้นทางนี้')
+    expect(html).not.toContain('The client or its redirect address is not allowed.')
     expect(html).toContain('line-height:1.6')
   })
 

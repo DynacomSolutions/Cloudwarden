@@ -33,11 +33,13 @@ used.
 
 ## Fonts
 
-Two web fonts are bundled under the SIL Open Font License 1.1, each with its licence text beside
+Three web fonts are bundled under the SIL Open Font License 1.1, each with its licence text beside
 the font files:
 
 - Montserrat (Copyright 2011 The Montserrat Project Authors):
   `libs/components/src/cloudwarden/fonts/` (`OFL.txt`).
+- Noto Sans Thai (Copyright 2022 The Noto Project Authors):
+  `libs/components/src/cloudwarden/fonts/` (`NotoSansThai-OFL.txt`).
 - Inter (Copyright (c) 2016 The Inter Project Authors): `libs/components/src/webfonts/` (`OFL.txt`).
 
 ## Trademarks

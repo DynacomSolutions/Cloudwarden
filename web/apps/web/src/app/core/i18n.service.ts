@@ -28,4 +28,11 @@ export class I18nService extends BaseI18nService {
 
     this.supportedTranslationLocales = SupportedTranslationLocales;
   }
+
+  override async init() {
+    await super.init();
+    if (typeof document !== "undefined" && this.translationLocale) {
+      document.documentElement.lang = this.translationLocale;
+    }
+  }
 }

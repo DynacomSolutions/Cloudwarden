@@ -63,3 +63,6 @@ archive\.ubuntu\.com
 
 # Public vendor endpoint for Doppler Secrets Manager sync (mo-fd4hu9)
 ^api\.doppler\.com$
+
+# SIL Open Font License canonical site referenced in bundled NotoSansThai-OFL.txt (mo-54v6wl)
+^openfontlicense\.org$

@@ -8,7 +8,9 @@ import {
   VaultTimeoutAction,
   VaultTimeoutSettingsService,
 } from "@bitwarden/common/key-management/vault-timeout";
+import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
+import { CwLocaleOption } from "@bitwarden/components";
 import { LockService, LockSource } from "@bitwarden/unlock";
 
 import { DynamicAvatarComponent } from "../../components/dynamic-avatar.component";
@@ -27,6 +29,7 @@ export class AccountMenuComponent {
    */
   readonly expanded = input(false);
 
+  private readonly i18nService = inject(I18nService);
   private readonly platformUtilsService = inject(PlatformUtilsService);
   private readonly vaultTimeoutSettingsService = inject(VaultTimeoutSettingsService);
   private readonly accountService = inject(AccountService);
@@ -40,6 +43,31 @@ export class AccountMenuComponent {
     .pipe(map((actions) => actions.includes(VaultTimeoutAction.Lock)));
   protected readonly selfHosted = this.platformUtilsService.isSelfHost();
   protected readonly hostname = globalThis.location.hostname;
+  protected readonly localeOptions: readonly CwLocaleOption[] = [
+    { locale: "en-GB", label: "EN (UK)" },
+    { locale: "th", label: "ไทย" },
+  ];
+
+  protected isLocaleActive(locale: "en-GB" | "th"): boolean {
+    const current = (this.i18nService.translationLocale ?? "en-GB").toLowerCase();
+    if (locale === "th") {
+      return current === "th" || current.startsWith("th-");
+    }
+    return current === "en-gb" || current === "en" || current.startsWith("en-");
+  }
+
+  protected async selectLocale(locale: "en-GB" | "th"): Promise<void> {
+    if (this.i18nService.translationLocale === locale) {
+      return;
+    }
+    await this.i18nService.setLocale(locale);
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = locale;
+    }
+    if (typeof window !== "undefined") {
+      window.location.reload();
+    }
+  }
 
   protected async lock() {
     const userId = this.account()?.id;

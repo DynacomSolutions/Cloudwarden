@@ -18,6 +18,7 @@ import { EnvironmentService } from "@bitwarden/common/platform/abstractions/envi
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import { I18nPipe } from "@bitwarden/ui-common";
 
+import { CwLanguageSwitcherComponent } from "../cloudwarden/language-switcher.component";
 import {
   ContentVerticalPaddingType,
   FooterVerticalPaddingType,
@@ -37,7 +38,15 @@ export type SecondaryContentLocationType = "main" | "footer";
 @Component({
   selector: "auth-anon-layout",
   templateUrl: "./anon-layout.component.html",
-  imports: [CommonModule, I18nPipe, SvgModule, TypographyModule, RouterModule, LandingLayoutModule],
+  imports: [
+    CommonModule,
+    CwLanguageSwitcherComponent,
+    I18nPipe,
+    SvgModule,
+    TypographyModule,
+    RouterModule,
+    LandingLayoutModule,
+  ],
 })
 export class AnonLayoutComponent implements OnInit, OnChanges {
   @HostBinding("class")

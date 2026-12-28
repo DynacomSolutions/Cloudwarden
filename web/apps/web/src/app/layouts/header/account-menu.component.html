@@ -68,6 +68,28 @@
 
       <bit-menu-divider></bit-menu-divider>
 
+      @for (option of localeOptions; track option.locale) {
+        <button
+          bitMenuItem
+          type="button"
+          role="menuitemradio"
+          [attr.aria-checked]="isLocaleActive(option.locale)"
+          [attr.lang]="option.locale"
+          [attr.data-locale]="option.locale"
+          data-testid="cw-account-menu-language-item"
+          (click)="selectLocale(option.locale)"
+        >
+          <bit-icon
+            [name]="isLocaleActive(option.locale) ? 'bwi-check' : 'bwi-globe'"
+            class="bwi-fw"
+            aria-hidden="true"
+          ></bit-icon>
+          {{ option.label }}
+        </button>
+      }
+
+      <bit-menu-divider></bit-menu-divider>
+
       @if (canLock$ | async) {
         <button bitMenuItem type="button" (click)="lock()">
           <bit-icon name="bwi-lock" class="bwi-fw" aria-hidden="true"></bit-icon>

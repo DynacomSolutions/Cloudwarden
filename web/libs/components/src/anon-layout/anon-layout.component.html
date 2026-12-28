@@ -1,6 +1,9 @@
 <bit-landing-layout [hideBackgroundIllustration]="hideBackgroundIllustration()">
   <bit-landing-header [hideLogo]="hideLogo()">
-    <ng-content select="[slot=header-actions]"></ng-content>
+    <div class="tw-flex tw-items-center tw-gap-3">
+      <cw-language-switcher></cw-language-switcher>
+      <ng-content select="[slot=header-actions]"></ng-content>
+    </div>
   </bit-landing-header>
 
   <bit-landing-content [maxWidth]="maxWidth()" [contentVerticalPadding]="contentVerticalPadding()">

@@ -163,15 +163,17 @@
   content: "\f106";
 }
 
-/* App-wide horizontal overflow protection so long URLs, paths, logs and Thai text never break layouts. */
+/* App-wide horizontal overflow protection so long URLs, paths, logs and Thai text never break layouts.
+ * Zero-specificity :where() outside @layer base prevents Tailwind from generating an !important
+ * override, so explicit tw-min-w-* utilities always win on flex/grid children. */
+:where(.tw-flex, .tw-grid) > :where(*) {
+  min-width: 0;
+}
+
 @layer base {
   html,
   body {
     overflow-x: clip;
-  }
-
-  :where(.tw-flex, .tw-grid) > :where(*) {
-    min-width: 0;
   }
 
   /* Thai typography and layout tolerance: generous line-height for tone marks, clean wrapping,

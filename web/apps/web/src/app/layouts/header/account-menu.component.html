@@ -68,6 +68,12 @@
 
       <bit-menu-divider></bit-menu-divider>
 
+      <div class="tw-px-4 tw-py-2" appStopProp>
+        <cw-language-switcher [fullWidth]="true"></cw-language-switcher>
+      </div>
+
+      <bit-menu-divider></bit-menu-divider>
+
       @if (canLock$ | async) {
         <button bitMenuItem type="button" (click)="lock()">
           <bit-icon name="bwi-lock" class="bwi-fw" aria-hidden="true"></bit-icon>

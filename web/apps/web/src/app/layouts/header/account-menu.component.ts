@@ -9,6 +9,7 @@ import {
   VaultTimeoutSettingsService,
 } from "@bitwarden/common/key-management/vault-timeout";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
+import { CwLanguageSwitcherComponent } from "@bitwarden/components";
 import { LockService, LockSource } from "@bitwarden/unlock";
 
 import { DynamicAvatarComponent } from "../../components/dynamic-avatar.component";
@@ -17,7 +18,7 @@ import { SharedModule } from "../../shared";
 @Component({
   selector: "app-account-menu",
   templateUrl: "./account-menu.component.html",
-  imports: [SharedModule, DynamicAvatarComponent],
+  imports: [SharedModule, DynamicAvatarComponent, CwLanguageSwitcherComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class AccountMenuComponent {

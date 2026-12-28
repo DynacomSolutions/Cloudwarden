@@ -3,6 +3,7 @@
 import { Component, OnDestroy, OnInit } from "@angular/core";
 
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
+import { CwLanguageSwitcherComponent } from "@bitwarden/components";
 
 import { EnvironmentSelectorComponent } from "../components/environment-selector/environment-selector.component";
 import { SharedModule } from "../shared";
@@ -12,7 +13,7 @@ import { SharedModule } from "../shared";
 @Component({
   selector: "app-frontend-layout",
   templateUrl: "frontend-layout.component.html",
-  imports: [SharedModule, EnvironmentSelectorComponent],
+  imports: [SharedModule, EnvironmentSelectorComponent, CwLanguageSwitcherComponent],
 })
 export class FrontendLayoutComponent implements OnInit, OnDestroy {
   version: string;

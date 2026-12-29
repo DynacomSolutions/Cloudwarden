@@ -8,6 +8,7 @@ import { SmMachineAccountComponent } from "./sm-machine-account.component";
 import { SmMachineAccountsComponent } from "./sm-machine-accounts.component";
 import { SmProjectComponent } from "./sm-project.component";
 import { SmProjectsComponent } from "./sm-projects.component";
+import { SmProfilesComponent } from "./sm-profiles.component";
 import { SmSecretsPageComponent } from "./sm-secrets.component";
 import { smOrganizationGuard } from "./sm.guard";
 
@@ -32,6 +33,11 @@ export const smRoutes: Routes = [
         path: "secrets",
         component: SmSecretsPageComponent,
         data: { titleId: "secrets" } satisfies RouteDataProperties,
+      },
+      {
+        path: "profiles",
+        component: SmProfilesComponent,
+        data: { titleId: "cwProfilePageTitle" } satisfies RouteDataProperties,
       },
       {
         path: "machine-accounts",

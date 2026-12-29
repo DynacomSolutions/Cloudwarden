@@ -19645,5 +19645,206 @@
         "example": "vault.example.com"
       }
     }
+  },
+  "cwProfileNavLabel": {
+    "message": "โปรไฟล์นิติบุคคลและเจ้าของ"
+  },
+  "cwProfilePageTitle": {
+    "message": "โปรไฟล์นิติบุคคลและเจ้าของ"
+  },
+  "cwProfileZeroKnowledgeDesc": {
+    "message": "ข้อมูลโปรไฟล์จะถูกเข้ารหัสด้วยคีย์องค์กรก่อนส่งออกจากเบราว์เซอร์นี้ และจัดเก็บในโปรเจกต์ของตัวจัดการความลับตามระดับความสำคัญ"
+  },
+  "cwProfileEntitySwitcher": {
+    "message": "ตัวเลือกเอนทิตี"
+  },
+  "cwProfileEntityCompany": {
+    "message": "นิติบุคคลบริษัท"
+  },
+  "cwProfileEntityOwner": {
+    "message": "โปรไฟล์เจ้าของ"
+  },
+  "cwProfileAddEntity": {
+    "message": "เพิ่มเอนทิตี"
+  },
+  "cwProfileAddField": {
+    "message": "เพิ่มฟิลด์"
+  },
+  "cwProfileEditField": {
+    "message": "แก้ไขฟิลด์โปรไฟล์"
+  },
+  "cwProfileEntitySlug": {
+    "message": "รหัสเอนทิตี"
+  },
+  "cwProfileEntitySlugPlaceholder": {
+    "message": "company"
+  },
+  "cwProfileFieldKey": {
+    "message": "คีย์ฟิลด์"
+  },
+  "cwProfileFieldKeyPlaceholder": {
+    "message": "legal_name"
+  },
+  "cwProfileKeyPreview": {
+    "message": "คีย์ความลับ: $KEY$",
+    "placeholders": {
+      "key": {
+        "content": "$1",
+        "example": "profile.company.legal_name"
+      }
+    }
+  },
+  "cwProfileTierLabel": {
+    "message": "ระดับ"
+  },
+  "cwProfileTierFilter": {
+    "message": "ตัวกรองระดับ"
+  },
+  "cwProfileFilterAll": {
+    "message": "ทุกระดับ"
+  },
+  "cwProfileFilterTier1": {
+    "message": "ระดับ 1: สาธารณะ"
+  },
+  "cwProfileFilterTier2": {
+    "message": "ระดับ 2: จำกัดสิทธิ์"
+  },
+  "cwProfileFilterTier3": {
+    "message": "ระดับ 3: ความลับ"
+  },
+  "cwProfileTier1Badge": {
+    "message": "ระดับ 1 · สาธารณะ"
+  },
+  "cwProfileTier2Badge": {
+    "message": "ระดับ 2 · จำกัดสิทธิ์"
+  },
+  "cwProfileTier3Badge": {
+    "message": "ระดับ 3 · ความลับ"
+  },
+  "cwProfileTier1Option": {
+    "message": "ระดับ 1: สาธารณะ / ใช้งานเสมอ"
+  },
+  "cwProfileTier2Option": {
+    "message": "ระดับ 2: ข้อมูลส่วนบุคคลที่ต้องขออนุญาต"
+  },
+  "cwProfileTier3Option": {
+    "message": "ระดับ 3: ความลับ / ห้ามแสดงผล"
+  },
+  "cwProfileTier3ProjectLabel": {
+    "message": "ชื่อโปรเจกต์ระดับ 3"
+  },
+  "cwProfileChangeTier": {
+    "message": "เปลี่ยนระดับ"
+  },
+  "cwProfileTierMoved": {
+    "message": "ย้ายฟิลด์ไปยัง $TIER$ แล้ว",
+    "placeholders": {
+      "tier": {
+        "content": "$1",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      }
+    }
+  },
+  "cwProfileQuickAddTitle": {
+    "message": "เพิ่มฟิลด์แม่แบบอย่างรวดเร็ว"
+  },
+  "cwProfileQuickAddDesc": {
+    "message": "เลือกฟิลด์โครงสร้างด้านล่างเพื่อเข้ารหัสและบันทึกในโปรเจกต์ระดับเริ่มต้น"
+  },
+  "cwProfileEmptyTitle": {
+    "message": "ยังไม่มีฟิลด์โปรไฟล์"
+  },
+  "cwProfileEmptyDesc": {
+    "message": "ใช้แม่แบบด้านบนหรือเพิ่มฟิลด์กำหนดเอง ระบบจะสร้างโปรเจกต์ให้อัตโนมัติเมื่อบันทึกฟิลด์แรก"
+  },
+  "cwProfileRevealValue": {
+    "message": "แสดงค่า"
+  },
+  "cwProfileHideValue": {
+    "message": "ซ่อนค่า"
+  },
+  "cwProfileNotePlaceholder": {
+    "message": "หมายเหตุหรือบริบทการอนุมัติ (ไม่บังคับ)"
+  },
+  "cwProfileSaved": {
+    "message": "บันทึกฟิลด์โปรไฟล์แล้ว"
+  },
+  "cwProfileDeleted": {
+    "message": "ลบฟิลด์โปรไฟล์แล้ว"
+  },
+  "cwProfileInvalidKey": {
+    "message": "รหัสเอนทิตีและคีย์ฟิลด์ต้องมีตัวอักษรหรือตัวเลข"
+  },
+  "cwProfileFieldLegalName": {
+    "message": "ชื่อตามกฎหมาย"
+  },
+  "cwProfilePlaceholderLegalName": {
+    "message": "Example Corp Ltd"
+  },
+  "cwProfileFieldJurisdiction": {
+    "message": "เขตอำนาจศาล"
+  },
+  "cwProfilePlaceholderJurisdiction": {
+    "message": "เขตอำนาจศาลตัวอย่าง"
+  },
+  "cwProfileFieldRegistrationNumber": {
+    "message": "เลขทะเบียนบริษัท"
+  },
+  "cwProfilePlaceholderRegistrationNumber": {
+    "message": "00000000"
+  },
+  "cwProfileFieldRegisteredAddress": {
+    "message": "ที่อยู่สำนักงานจดทะเบียน"
+  },
+  "cwProfilePlaceholderRegisteredAddress": {
+    "message": "1 Example Street, Example City"
+  },
+  "cwProfileFieldPublicDomain": {
+    "message": "โดเมนสาธารณะ"
+  },
+  "cwProfilePlaceholderPublicDomain": {
+    "message": "example.com"
+  },
+  "cwProfileFieldPaymentProcessor": {
+    "message": "ผู้ให้บริการชำระเงิน"
+  },
+  "cwProfilePlaceholderPaymentProcessor": {
+    "message": "Example Payments"
+  },
+  "cwProfileFieldPublicEmail": {
+    "message": "อีเมลติดต่อหรือกฎหมายสาธารณะ"
+  },
+  "cwProfilePlaceholderPublicEmail": {
+    "message": "support@example.com"
+  },
+  "cwProfileFieldDisplayName": {
+    "message": "ชื่อที่แสดงต่อสาธารณะ"
+  },
+  "cwProfilePlaceholderDisplayName": {
+    "message": "Alex Example"
+  },
+  "cwProfileFieldLivingAddress": {
+    "message": "ที่อยู่พักอาศัย"
+  },
+  "cwProfilePlaceholderLivingAddress": {
+    "message": "2 Example Lane, Example Town"
+  },
+  "cwProfileFieldMobileNumber": {
+    "message": "หมายเลขโทรศัพท์มือถือ"
+  },
+  "cwProfilePlaceholderMobileNumber": {
+    "message": "+00 0000 000000"
+  },
+  "cwProfileFieldPrivateEmail": {
+    "message": "อีเมลส่วนตัว"
+  },
+  "cwProfilePlaceholderPrivateEmail": {
+    "message": "user@example.com"
+  },
+  "cwProfileFieldPersonalIdRef": {
+    "message": "รหัสอ้างอิงเอกสารส่วนตัว"
+  },
+  "cwProfilePlaceholderPersonalIdRef": {
+    "message": "REF-00000000"
   }
 }

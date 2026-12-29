@@ -19645,5 +19645,206 @@
         "example": "vault.example.com"
       }
     }
+  },
+  "cwProfileNavLabel": {
+    "message": "Entity & Owner Profiles"
+  },
+  "cwProfilePageTitle": {
+    "message": "Entity & Owner Profiles"
+  },
+  "cwProfileZeroKnowledgeDesc": {
+    "message": "Profile fields are encrypted with the organisation key before they leave this browser and stored in Secrets Manager projects by tier."
+  },
+  "cwProfileEntitySwitcher": {
+    "message": "Entity switcher"
+  },
+  "cwProfileEntityCompany": {
+    "message": "Company Entity"
+  },
+  "cwProfileEntityOwner": {
+    "message": "Owner Profile"
+  },
+  "cwProfileAddEntity": {
+    "message": "Add entity"
+  },
+  "cwProfileAddField": {
+    "message": "Add field"
+  },
+  "cwProfileEditField": {
+    "message": "Edit profile field"
+  },
+  "cwProfileEntitySlug": {
+    "message": "Entity slug"
+  },
+  "cwProfileEntitySlugPlaceholder": {
+    "message": "company"
+  },
+  "cwProfileFieldKey": {
+    "message": "Field key"
+  },
+  "cwProfileFieldKeyPlaceholder": {
+    "message": "legal_name"
+  },
+  "cwProfileKeyPreview": {
+    "message": "Secret key: $KEY$",
+    "placeholders": {
+      "key": {
+        "content": "$1",
+        "example": "profile.company.legal_name"
+      }
+    }
+  },
+  "cwProfileTierLabel": {
+    "message": "Tier"
+  },
+  "cwProfileTierFilter": {
+    "message": "Tier filter"
+  },
+  "cwProfileFilterAll": {
+    "message": "All Tiers"
+  },
+  "cwProfileFilterTier1": {
+    "message": "Tier 1: Public"
+  },
+  "cwProfileFilterTier2": {
+    "message": "Tier 2: Gated"
+  },
+  "cwProfileFilterTier3": {
+    "message": "Tier 3: Secret"
+  },
+  "cwProfileTier1Badge": {
+    "message": "Tier 1 · Public"
+  },
+  "cwProfileTier2Badge": {
+    "message": "Tier 2 · Gated"
+  },
+  "cwProfileTier3Badge": {
+    "message": "Tier 3 · Secret"
+  },
+  "cwProfileTier1Option": {
+    "message": "Tier 1: Public / Always-Applied"
+  },
+  "cwProfileTier2Option": {
+    "message": "Tier 2: Permission-Gated PII"
+  },
+  "cwProfileTier3Option": {
+    "message": "Tier 3: Secret / Never-Printed"
+  },
+  "cwProfileTier3ProjectLabel": {
+    "message": "Tier 3 project name"
+  },
+  "cwProfileChangeTier": {
+    "message": "Change tier"
+  },
+  "cwProfileTierMoved": {
+    "message": "Moved field to $TIER$",
+    "placeholders": {
+      "tier": {
+        "content": "$1",
+        "example": "Tier 2 · Gated"
+      }
+    }
+  },
+  "cwProfileQuickAddTitle": {
+    "message": "Quick-add template fields"
+  },
+  "cwProfileQuickAddDesc": {
+    "message": "Select a structured field below to encrypt and save it in its default tier project."
+  },
+  "cwProfileEmptyTitle": {
+    "message": "No profile fields yet"
+  },
+  "cwProfileEmptyDesc": {
+    "message": "Use a quick-add template above or add a custom field. Projects are created automatically when you save your first field."
+  },
+  "cwProfileRevealValue": {
+    "message": "Reveal value"
+  },
+  "cwProfileHideValue": {
+    "message": "Hide value"
+  },
+  "cwProfileNotePlaceholder": {
+    "message": "Optional context or approval note"
+  },
+  "cwProfileSaved": {
+    "message": "Profile field saved"
+  },
+  "cwProfileDeleted": {
+    "message": "Profile field deleted"
+  },
+  "cwProfileInvalidKey": {
+    "message": "Entity slug and field key must contain letters or numbers."
+  },
+  "cwProfileFieldLegalName": {
+    "message": "Legal name"
+  },
+  "cwProfilePlaceholderLegalName": {
+    "message": "Example Corp Ltd"
+  },
+  "cwProfileFieldJurisdiction": {
+    "message": "Jurisdiction"
+  },
+  "cwProfilePlaceholderJurisdiction": {
+    "message": "Example Jurisdiction"
+  },
+  "cwProfileFieldRegistrationNumber": {
+    "message": "Registration number"
+  },
+  "cwProfilePlaceholderRegistrationNumber": {
+    "message": "00000000"
+  },
+  "cwProfileFieldRegisteredAddress": {
+    "message": "Registered office address"
+  },
+  "cwProfilePlaceholderRegisteredAddress": {
+    "message": "1 Example Street, Example City"
+  },
+  "cwProfileFieldPublicDomain": {
+    "message": "Public domain"
+  },
+  "cwProfilePlaceholderPublicDomain": {
+    "message": "example.com"
+  },
+  "cwProfileFieldPaymentProcessor": {
+    "message": "Payment processor"
+  },
+  "cwProfilePlaceholderPaymentProcessor": {
+    "message": "Example Payments"
+  },
+  "cwProfileFieldPublicEmail": {
+    "message": "Public support/legal email"
+  },
+  "cwProfilePlaceholderPublicEmail": {
+    "message": "support@example.com"
+  },
+  "cwProfileFieldDisplayName": {
+    "message": "Public display name"
+  },
+  "cwProfilePlaceholderDisplayName": {
+    "message": "Alex Example"
+  },
+  "cwProfileFieldLivingAddress": {
+    "message": "Living address"
+  },
+  "cwProfilePlaceholderLivingAddress": {
+    "message": "2 Example Lane, Example Town"
+  },
+  "cwProfileFieldMobileNumber": {
+    "message": "Mobile number"
+  },
+  "cwProfilePlaceholderMobileNumber": {
+    "message": "+00 0000 000000"
+  },
+  "cwProfileFieldPrivateEmail": {
+    "message": "Private email"
+  },
+  "cwProfilePlaceholderPrivateEmail": {
+    "message": "user@example.com"
+  },
+  "cwProfileFieldPersonalIdRef": {
+    "message": "Personal ID ref"
+  },
+  "cwProfilePlaceholderPersonalIdRef": {
+    "message": "REF-00000000"
   }
 }

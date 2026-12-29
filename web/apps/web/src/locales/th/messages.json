@@ -19846,5 +19846,43 @@
   },
   "cwProfilePlaceholderPersonalIdRef": {
     "message": "REF-00000000"
+  },
+  "cwProfileReservedProjectName": {
+    "message": "ชื่อโปรเจกต์ \"canonical-public\" และ \"owner-profile-gated\" ถูกสงวนไว้สำหรับระดับ 1 และระดับ 2 และไม่สามารถใช้กับระดับ 3 ได้"
+  },
+  "cwProfileInvalidEntitySlug": {
+    "message": "ชื่อเอนทิตีต้องมีตัวอักษรภาษาอังกฤษ (a-z) หรือตัวเลข (0-9) อย่างน้อยหนึ่งตัว"
+  },
+  "cwProfileDowngradeTitle": {
+    "message": "ย้ายฟิลด์ไปยังระดับที่จำกัดสิทธิ์น้อยลงหรือไม่"
+  },
+  "cwProfileDowngradeTierDesc": {
+    "message": "การย้ายฟิลด์นี้จาก $FROM$ ไปยัง $TO$ จะทำให้สามารถอ่านได้กว้างขึ้น ระบบจะสร้างรายการลับใหม่โดยไม่มีประวัติเวอร์ชันเก่าหรือสิทธิ์เข้าถึงโดยตรง และจะลบรายการเดิม",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "ระดับ 3 · ข้อมูลลับ"
+      },
+      "to": {
+        "content": "$2",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      }
+    }
+  },
+  "cwProfileDowngradeToTier1Desc": {
+    "message": "การย้ายฟิลด์นี้จาก $FROM$ ไปยัง $TO$ จะทำให้เป็นสาธารณะและเอเจนต์ทั้งหมดสามารถอ่านได้โดยอัตโนมัติ ระบบจะสร้างรายการลับใหม่โดยไม่มีประวัติเวอร์ชันเก่าหรือสิทธิ์เข้าถึงโดยตรง และจะลบรายการเดิม",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      },
+      "to": {
+        "content": "$2",
+        "example": "ระดับ 1 · สาธารณะ"
+      }
+    }
+  },
+  "cwProfileDowngradeConfirm": {
+    "message": "ย้ายฟิลด์"
   }
 }

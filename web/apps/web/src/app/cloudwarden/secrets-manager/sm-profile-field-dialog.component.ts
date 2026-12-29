@@ -17,9 +17,33 @@ import {
   TIER2_PROJECT_NAME,
   TIER3_DEFAULT_PROJECT_NAME,
   buildProfileSecretKey,
+  isDowngradeTierMove,
+  isReservedTierProjectName,
   normalizeProfileSegment,
   shouldMaskTierByDefault,
+  tierBadgeI18nKey,
 } from "./sm-profiles";
+
+/** Opens a confirmation dialog warning before moving a field to a less restricted tier. */
+export function confirmTierDowngrade(
+  dialogs: DialogService,
+  i18n: I18nService,
+  fromTier: ProfileTier,
+  toTier: ProfileTier,
+): Promise<boolean> {
+  const contentKey =
+    toTier === "tier1" ? "cwProfileDowngradeToTier1Desc" : "cwProfileDowngradeTierDesc";
+  return dialogs.openSimpleDialog({
+    title: i18n.t("cwProfileDowngradeTitle"),
+    content: i18n.t(
+      contentKey,
+      i18n.t(tierBadgeI18nKey(fromTier)),
+      i18n.t(tierBadgeI18nKey(toTier)),
+    ),
+    type: "warning",
+    acceptButtonText: { key: "cwProfileDowngradeConfirm" },
+  });
+}
 
 export interface ProfileFieldDialogData {
   organizationId: string;
@@ -106,12 +130,22 @@ export interface ProfileFieldDialogData {
 
           <bit-form-field class="tw-min-w-0">
             <bit-label>{{ data.fieldLabel ?? ("value" | i18n) }}</bit-label>
-            @if (data.multiline && revealed()) {
+            @if (isMultiline && revealed()) {
               <textarea
                 bitInput
                 rows="3"
                 formControlName="value"
                 [placeholder]="data.placeholder ?? ''"
+                data-testid="cw-profile-field-value"
+              ></textarea>
+            } @else if (isMultiline) {
+              <textarea
+                bitInput
+                rows="3"
+                [value]="maskedMultilinePlaceholder()"
+                readonly
+                aria-readonly="true"
+                [attr.aria-label]="data.fieldLabel ?? ('value' | i18n)"
                 data-testid="cw-profile-field-value"
               ></textarea>
             } @else if (revealed()) {
@@ -173,12 +207,15 @@ export class SmProfileFieldDialogComponent {
   protected readonly data = inject<ProfileFieldDialogData>(DIALOG_DATA);
   protected readonly ref = inject<DialogRef<boolean>>(DialogRef);
   private readonly profileService = inject(SmProfileService);
+  private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
 
   protected readonly tier1Project = TIER1_PROJECT_NAME;
   protected readonly tier2Project = TIER2_PROJECT_NAME;
   protected readonly defaultTier3Project = TIER3_DEFAULT_PROJECT_NAME;
+  protected readonly isMultiline =
+    Boolean(this.data.multiline) || (this.data.value ?? "").includes("\n");
 
   protected readonly saving = signal(false);
   protected readonly revealed = signal(
@@ -216,6 +253,11 @@ export class SmProfileFieldDialogComponent {
     return buildProfileSecretKey(entity, field);
   }
 
+  protected maskedMultilinePlaceholder(): string {
+    const lineCount = (this.form.value.value ?? "").split("\n").length;
+    return Array.from({ length: Math.max(1, lineCount) }, () => "••••••••••••").join("\n");
+  }
+
   protected async save() {
     if (this.form.invalid || this.saving()) {
       return;
@@ -227,6 +269,23 @@ export class SmProfileFieldDialogComponent {
       toastError(this.toast, new Error(this.i18n.t("cwProfileInvalidKey")));
       return;
     }
+    const targetTier = (raw.tier ?? "tier2") as ProfileTier;
+    const tier3ProjectName = (raw.tier3ProjectName ?? TIER3_DEFAULT_PROJECT_NAME).trim();
+    if (targetTier === "tier3" && isReservedTierProjectName(tier3ProjectName)) {
+      toastError(this.toast, new Error(this.i18n.t("cwProfileReservedProjectName")));
+      return;
+    }
+    if (this.data.secretId && isDowngradeTierMove(this.data.tier, targetTier)) {
+      const confirmed = await confirmTierDowngrade(
+        this.dialogs,
+        this.i18n,
+        this.data.tier,
+        targetTier,
+      );
+      if (!confirmed) {
+        return;
+      }
+    }
     this.saving.set(true);
     try {
       await this.profileService.upsertField(
@@ -236,8 +295,8 @@ export class SmProfileFieldDialogComponent {
           fieldKey,
           value: raw.value ?? "",
           note: raw.note ?? "",
-          tier: (raw.tier ?? "tier2") as ProfileTier,
-          tier3ProjectName: raw.tier3ProjectName ?? TIER3_DEFAULT_PROJECT_NAME,
+          tier: targetTier,
+          tier3ProjectName: tier3ProjectName || TIER3_DEFAULT_PROJECT_NAME,
           existingSecretId: this.data.secretId,
         },
         this.data.projects,

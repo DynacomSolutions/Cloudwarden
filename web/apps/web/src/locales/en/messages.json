@@ -19846,5 +19846,43 @@
   },
   "cwProfilePlaceholderPersonalIdRef": {
     "message": "REF-00000000"
+  },
+  "cwProfileReservedProjectName": {
+    "message": "Project names \"canonical-public\" and \"owner-profile-gated\" are reserved for Tier 1 and Tier 2 and cannot be used for Tier 3."
+  },
+  "cwProfileInvalidEntitySlug": {
+    "message": "Entity name must contain at least one letter (a-z) or number (0-9)."
+  },
+  "cwProfileDowngradeTitle": {
+    "message": "Move field to a less restricted tier?"
+  },
+  "cwProfileDowngradeTierDesc": {
+    "message": "Moving this field from $FROM$ to $TO$ makes it more broadly readable. A new secret will be created without old version history or direct access grants, and the previous secret will be deleted.",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "Tier 3 · Secret"
+      },
+      "to": {
+        "content": "$2",
+        "example": "Tier 2 · Gated"
+      }
+    }
+  },
+  "cwProfileDowngradeToTier1Desc": {
+    "message": "Moving this field from $FROM$ to $TO$ makes it public and automatically readable by all agents. A new secret will be created without old version history or direct access grants, and the previous secret will be deleted.",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "Tier 2 · Gated"
+      },
+      "to": {
+        "content": "$2",
+        "example": "Tier 1 · Public"
+      }
+    }
+  },
+  "cwProfileDowngradeConfirm": {
+    "message": "Move field"
   }
 }

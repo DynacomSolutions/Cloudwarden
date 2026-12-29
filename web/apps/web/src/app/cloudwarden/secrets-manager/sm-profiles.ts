@@ -10,6 +10,16 @@ export type ProfileTierFilter = "all" | ProfileTier;
 export const TIER1_PROJECT_NAME = "canonical-public";
 export const TIER2_PROJECT_NAME = "owner-profile-gated";
 export const TIER3_DEFAULT_PROJECT_NAME = "owner-only";
+export const RESERVED_TIER_PROJECT_NAMES: readonly string[] = [
+  TIER1_PROJECT_NAME,
+  TIER2_PROJECT_NAME,
+];
+
+const TIER_RESTRICTION_RANK: Record<ProfileTier, number> = {
+  tier1: 1,
+  tier2: 2,
+  tier3: 3,
+};
 
 export const PROFILE_KEY_PREFIX = "profile.";
 
@@ -196,6 +206,17 @@ export function tierForProjectName(projectName: string | null | undefined): Prof
   return "tier3";
 }
 
+/** True when a custom Tier 3 project name collides with a reserved Tier 1 or Tier 2 project name. */
+export function isReservedTierProjectName(name: string | null | undefined): boolean {
+  const normalized = (name ?? "").trim().toLowerCase();
+  return RESERVED_TIER_PROJECT_NAMES.includes(normalized);
+}
+
+/** True when moving from `fromTier` to `toTier` makes the field less restricted. */
+export function isDowngradeTierMove(fromTier: ProfileTier, toTier: ProfileTier): boolean {
+  return TIER_RESTRICTION_RANK[toTier] < TIER_RESTRICTION_RANK[fromTier];
+}
+
 /** Returns the canonical SM project name for a tier. */
 export function projectNameForTier(tier: ProfileTier, tier3ProjectName?: string): string {
   if (tier === "tier1") {
@@ -205,6 +226,11 @@ export function projectNameForTier(tier: ProfileTier, tier3ProjectName?: string)
     return TIER2_PROJECT_NAME;
   }
   const custom = tier3ProjectName?.trim();
+  if (custom && isReservedTierProjectName(custom)) {
+    throw new Error(
+      `Project name "${custom}" is reserved for Tier 1 or Tier 2 and cannot be used for Tier 3.`,
+    );
+  }
   return custom || TIER3_DEFAULT_PROJECT_NAME;
 }
 
@@ -356,5 +382,5 @@ export function tierBadgeClasses(tier: ProfileTier): string {
   if (tier === "tier2") {
     return "tw-border tw-border-solid tw-border-primary-300 tw-bg-primary-100 tw-text-primary-700";
   }
-  return "tw-border tw-border-solid tw-border-primary-600 tw-bg-primary-600 tw-text-white";
+  return "tw-border tw-border-solid tw-border-primary-600 tw-bg-primary-600 tw-text-fg-white";
 }

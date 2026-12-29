@@ -1,9 +1,19 @@
+import { NO_ERRORS_SCHEMA } from "@angular/core";
 import { TestBed } from "@angular/core/testing";
+import { provideNoopAnimations } from "@angular/platform-browser/animations";
+import { ActivatedRoute, provideRouter } from "@angular/router";
 import { mock } from "jest-mock-extended";
 
-import { SmApiService, SmProject, SmSecretListItem } from "./sm-api.service";
+import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
+import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
+import { DialogService, ToastService } from "@bitwarden/components";
+
+import { HeaderModule } from "../../layouts/header/header.module";
+
+import { SM_DECRYPT_ERROR, SmApiService, SmProject, SmSecretListItem } from "./sm-api.service";
 import { SmProfileService } from "./sm-profile.service";
 import {
+  ProfileFieldRecord,
   TIER1_PROJECT_NAME,
   TIER2_PROJECT_NAME,
   TIER3_DEFAULT_PROJECT_NAME,
@@ -12,13 +22,17 @@ import {
   extractProfileFields,
   filterProfileFields,
   humanizeSlug,
+  isDowngradeTierMove,
+  isReservedTierProjectName,
   listEntitySlugs,
   normalizeProfileSegment,
   parseProfileSecretKey,
   projectNameForTier,
   shouldMaskTierByDefault,
+  tierBadgeClasses,
   tierForProjectName,
 } from "./sm-profiles";
+import { SmProfilesComponent } from "./sm-profiles.component";
 
 const ORG = "00000000-0000-4000-8000-000000000000";
 
@@ -89,6 +103,33 @@ describe("sm-profiles helpers", () => {
     expect(shouldMaskTierByDefault("tier3")).toBe(true);
   });
 
+  it("H1: rejects reserved Tier 1 and Tier 2 names for Tier 3 case-insensitively", () => {
+    expect(isReservedTierProjectName("canonical-public")).toBe(true);
+    expect(isReservedTierProjectName("  CANONICAL-PUBLIC ")).toBe(true);
+    expect(isReservedTierProjectName("owner-profile-gated")).toBe(true);
+    expect(isReservedTierProjectName("  Owner-Profile-Gated  ")).toBe(true);
+    expect(isReservedTierProjectName("owner-only")).toBe(false);
+
+    expect(() => projectNameForTier("tier3", "CANONICAL-PUBLIC")).toThrow(/reserved/i);
+    expect(() => projectNameForTier("tier3", " owner-profile-gated ")).toThrow(/reserved/i);
+  });
+
+  it("H3: detects moves to less restricted tiers", () => {
+    expect(isDowngradeTierMove("tier3", "tier2")).toBe(true);
+    expect(isDowngradeTierMove("tier3", "tier1")).toBe(true);
+    expect(isDowngradeTierMove("tier2", "tier1")).toBe(true);
+
+    expect(isDowngradeTierMove("tier1", "tier2")).toBe(false);
+    expect(isDowngradeTierMove("tier1", "tier3")).toBe(false);
+    expect(isDowngradeTierMove("tier2", "tier3")).toBe(false);
+    expect(isDowngradeTierMove("tier2", "tier2")).toBe(false);
+  });
+
+  it("L1: uses tw-text-fg-white on Tier 3 badge for contrast", () => {
+    expect(tierBadgeClasses("tier3")).toContain("tw-text-fg-white");
+    expect(tierBadgeClasses("tier3")).not.toContain("tw-text-white");
+  });
+
   it("extracts, counts, lists entities and filters profile records", () => {
     const projects = [
       makeProject("p1", TIER1_PROJECT_NAME),
@@ -125,6 +166,7 @@ describe("SmProfileService", () => {
   it("lazily creates the canonical-public project when missing on first save", async () => {
     const { service, smApi } = setup();
     const created = makeProject("p-pub", TIER1_PROJECT_NAME);
+    smApi.listSecrets.mockResolvedValue([]);
     smApi.listProjects.mockResolvedValue([]);
     smApi.createProject.mockResolvedValue(created);
     smApi.createSecret.mockResolvedValue({ id: "sec-1" });
@@ -151,7 +193,33 @@ describe("SmProfileService", () => {
     expect(res.project.id).toBe("p-pub");
   });
 
-  it("moves a field between tiers atomically by updating projectId", async () => {
+  it("H1: rejects reserved project names in upsertField and moveFieldTier", async () => {
+    const { service, smApi } = setup();
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REF-1",
+          tier: "tier3",
+          tier3ProjectName: "CANONICAL-PUBLIC",
+        },
+        [],
+      ),
+    ).rejects.toThrow(/reserved/i);
+
+    await expect(
+      service.moveFieldTier(ORG, "sec-1", "tier3", [], " owner-profile-gated "),
+    ).rejects.toThrow(/reserved/i);
+
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+    expect(smApi.getSecret).not.toHaveBeenCalled();
+  });
+
+  it("H2 & M5: recreates secret on tier change and deletes old secret only after create succeeds", async () => {
     const { service, smApi } = setup();
     const pubProject = makeProject("p-pub", TIER1_PROJECT_NAME);
     const gatedProject = makeProject("p-gated", TIER2_PROJECT_NAME);
@@ -166,17 +234,137 @@ describe("SmProfileService", () => {
       read: true,
       write: true,
     });
-    smApi.updateSecret.mockResolvedValue({ id: "sec-2" });
+    smApi.createSecret.mockResolvedValue({ id: "sec-2-new" });
+    smApi.deleteSecrets.mockResolvedValue([{ id: "sec-2", error: null }]);
 
     const res = await service.moveFieldTier(ORG, "sec-2", "tier1", [pubProject, gatedProject]);
 
     expect(res.moved).toBe(true);
-    expect(smApi.updateSecret).toHaveBeenCalledWith(ORG, "sec-2", {
+    expect(res.secretId).toBe("sec-2-new");
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+    expect(smApi.createSecret).toHaveBeenCalledWith(ORG, {
       key: "profile.owner.living_address",
       value: "2 Example Lane",
       note: "Encrypted note",
       projectId: "p-pub",
     });
+    expect(smApi.deleteSecrets).toHaveBeenCalledWith(["sec-2"]);
+  });
+
+  it("H2 & M5: recreates secret in upsertField when editing a field and changing tier", async () => {
+    const { service, smApi } = setup();
+    const gatedProject = makeProject("p-gated", TIER2_PROJECT_NAME);
+    const tier3Project = makeProject("p-t3", TIER3_DEFAULT_PROJECT_NAME);
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-old",
+      key: "profile.owner.mobile_number",
+      value: "+00 1111",
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+    smApi.createSecret.mockResolvedValue({ id: "sec-new" });
+    smApi.deleteSecrets.mockResolvedValue([{ id: "sec-old", error: null }]);
+
+    const res = await service.upsertField(
+      ORG,
+      {
+        entitySlug: "owner",
+        fieldKey: "mobile_number",
+        value: "+00 2222",
+        note: "Promoted",
+        tier: "tier3",
+        existingSecretId: "sec-old",
+      },
+      [gatedProject, tier3Project],
+    );
+
+    expect(res.secretId).toBe("sec-new");
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+    expect(smApi.createSecret).toHaveBeenCalledWith(ORG, {
+      key: "profile.owner.mobile_number",
+      value: "+00 2222",
+      note: "Promoted",
+      projectId: "p-t3",
+    });
+    expect(smApi.deleteSecrets).toHaveBeenCalledWith(["sec-old"]);
+  });
+
+  it("H2: does not delete old secret if creating the new secret fails", async () => {
+    const { service, smApi } = setup();
+    const pubProject = makeProject("p-pub", TIER1_PROJECT_NAME);
+    const gatedProject = makeProject("p-gated", TIER2_PROJECT_NAME);
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-2",
+      key: "profile.owner.living_address",
+      value: "2 Example Lane",
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+    smApi.createSecret.mockRejectedValue(new Error("Create failed"));
+
+    await expect(
+      service.moveFieldTier(ORG, "sec-2", "tier1", [pubProject, gatedProject]),
+    ).rejects.toThrow("Create failed");
+    expect(smApi.deleteSecrets).not.toHaveBeenCalled();
+  });
+
+  it("M2: throws when bulk delete returns a per-row error", async () => {
+    const { service, smApi } = setup();
+    smApi.deleteSecrets.mockResolvedValue([{ id: "sec-9", error: "Access denied" }]);
+
+    await expect(service.deleteField("sec-9")).rejects.toThrow("Access denied");
+  });
+
+  it("M3: rejects duplicate profile keys across tiers on create", async () => {
+    const { service, smApi } = setup();
+    smApi.listSecrets.mockResolvedValue([
+      makeSecret("existing-1", "profile.company.legal_name", "p1", TIER1_PROJECT_NAME),
+    ]);
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "company",
+          fieldKey: "legal_name",
+          value: "Duplicate",
+          tier: "tier2",
+        },
+        [makeProject("p2", TIER2_PROJECT_NAME)],
+      ),
+    ).rejects.toThrow(/already exists/i);
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+  });
+
+  it("M4: aborts move when secret contains SM_DECRYPT_ERROR or [error: prefix", async () => {
+    const { service, smApi } = setup();
+    const pubProject = makeProject("p-pub", TIER1_PROJECT_NAME);
+    const gatedProject = makeProject("p-gated", TIER2_PROJECT_NAME);
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-bad",
+      key: "profile.owner.living_address",
+      value: SM_DECRYPT_ERROR,
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+
+    await expect(
+      service.moveFieldTier(ORG, "sec-bad", "tier1", [pubProject, gatedProject]),
+    ).rejects.toThrow(/decrypt/i);
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+    expect(smApi.deleteSecrets).not.toHaveBeenCalled();
   });
 
   it("skips update when secret is already in the target tier project", async () => {
@@ -198,5 +386,131 @@ describe("SmProfileService", () => {
 
     expect(res.moved).toBe(false);
     expect(smApi.updateSecret).not.toHaveBeenCalled();
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+  });
+});
+
+describe("SmProfilesComponent", () => {
+  async function createComponent() {
+    const profileService = mock<SmProfileService>();
+    const dialogs = mock<DialogService>();
+    const toast = mock<ToastService>();
+
+    TestBed.overrideComponent(SmProfilesComponent, {
+      remove: { imports: [HeaderModule] },
+      add: { schemas: [NO_ERRORS_SCHEMA] },
+    });
+    TestBed.overrideProvider(DialogService, { useValue: dialogs });
+
+    await TestBed.configureTestingModule({
+      imports: [SmProfilesComponent],
+      providers: [
+        provideRouter([]),
+        provideNoopAnimations(),
+        { provide: SmProfileService, useValue: profileService },
+        { provide: DialogService, useValue: dialogs },
+        { provide: ToastService, useValue: toast },
+        { provide: PlatformUtilsService, useValue: mock<PlatformUtilsService>() },
+        {
+          provide: I18nService,
+          useValue: { t: (k: string, ...a: string[]) => [k, ...a].join(" ") },
+        },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            parent: {
+              snapshot: { paramMap: { get: (k: string) => (k === "organizationId" ? ORG : null) } },
+            },
+          },
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(SmProfilesComponent);
+    return { component: fixture.componentInstance, profileService, dialogs, toast };
+  }
+
+  const tier2Record: ProfileFieldRecord = {
+    secretId: "sec-2",
+    key: "profile.owner.living_address",
+    entitySlug: "owner",
+    fieldKey: "living_address",
+    tier: "tier2",
+    projectId: "p-gated",
+    projectName: TIER2_PROJECT_NAME,
+    revisionDate: "2026-01-01T00:00:00Z",
+    read: true,
+    write: true,
+  };
+
+  it("H3 & M1: confirms downgrade move and resets select when cancelled", async () => {
+    const { component, profileService, dialogs } = await createComponent();
+    dialogs.openSimpleDialog.mockResolvedValue(false);
+    const selectEl = { value: "tier1" } as HTMLSelectElement;
+
+    await (component as any).changeTier(tier2Record, "tier1", selectEl);
+
+    expect(dialogs.openSimpleDialog).toHaveBeenCalled();
+    expect(profileService.moveFieldTier).not.toHaveBeenCalled();
+    expect(selectEl.value).toBe("tier2");
+  });
+
+  it("M1: resets select when moveFieldTier fails", async () => {
+    const { component, profileService, dialogs, toast } = await createComponent();
+    dialogs.openSimpleDialog.mockResolvedValue(true);
+    profileService.moveFieldTier.mockRejectedValue(new Error("Move failed"));
+    const selectEl = { value: "tier1" } as HTMLSelectElement;
+
+    await (component as any).changeTier(tier2Record, "tier1", selectEl);
+
+    expect(selectEl.value).toBe("tier2");
+    expect(toast.showToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", message: "Move failed" }),
+    );
+  });
+
+  it("L3: shows error toast when custom entity slug normalises to empty", async () => {
+    const { component, toast } = await createComponent();
+
+    (component as any).addEntitySlug("บริษัท");
+
+    expect(toast.showToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", message: "cwProfileInvalidEntitySlug" }),
+    );
+  });
+
+  it("L5: clears revealedValues when hiding, deleting, or moving a field", async () => {
+    const { component, profileService, dialogs } = await createComponent();
+    profileService.loadProfiles.mockResolvedValue({ projects: [], records: [], isAdmin: true });
+
+    // Hide clears plaintext
+    (component as any).revealedValues.set({ "sec-2": "sensitive" });
+    (component as any).revealedIds.set(new Set(["sec-2"]));
+    await (component as any).toggleReveal(tier2Record);
+    expect((component as any).revealedValues()["sec-2"]).toBeUndefined();
+    expect((component as any).revealedIds().has("sec-2")).toBe(false);
+
+    // Move clears plaintext
+    (component as any).revealedValues.set({ "sec-2": "sensitive" });
+    (component as any).revealedIds.set(new Set(["sec-2"]));
+    profileService.moveFieldTier.mockResolvedValue({
+      secretId: "sec-2-new",
+      tier: "tier3",
+      project: makeProject("p-t3", TIER3_DEFAULT_PROJECT_NAME),
+      projects: [],
+      moved: true,
+    });
+    await (component as any).changeTier(tier2Record, "tier3");
+    expect((component as any).revealedValues()["sec-2"]).toBeUndefined();
+    expect((component as any).revealedIds().has("sec-2")).toBe(false);
+
+    // Delete clears plaintext
+    (component as any).revealedValues.set({ "sec-2": "sensitive" });
+    (component as any).revealedIds.set(new Set(["sec-2"]));
+    dialogs.openSimpleDialog.mockResolvedValue(true);
+    profileService.deleteField.mockResolvedValue();
+    await (component as any).deleteField(tier2Record);
+    expect((component as any).revealedValues()["sec-2"]).toBeUndefined();
+    expect((component as any).revealedIds().has("sec-2")).toBe(false);
   });
 });

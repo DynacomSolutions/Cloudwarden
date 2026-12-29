@@ -1,6 +1,5 @@
 // Cloudwarden: Entity & Owner Profiles page backed by zero-knowledge Secrets Manager projects.
 import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from "@angular/core";
-import { FormsModule } from "@angular/forms";
 import { ActivatedRoute, RouterModule } from "@angular/router";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
@@ -12,7 +11,10 @@ import { SharedModule } from "../../shared";
 
 import { SmProject } from "./sm-api.service";
 import { SmNameDialogComponent, confirmDelete, toastError, toastSuccess } from "./sm-dialogs";
-import { SmProfileFieldDialogComponent } from "./sm-profile-field-dialog.component";
+import {
+  SmProfileFieldDialogComponent,
+  confirmTierDowngrade,
+} from "./sm-profile-field-dialog.component";
 import { SmProfileService } from "./sm-profile.service";
 import {
   ProfileFieldRecord,
@@ -26,6 +28,7 @@ import {
   filterProfileFields,
   findTemplateField,
   humanizeSlug,
+  isDowngradeTierMove,
   listEntitySlugs,
   normalizeProfileSegment,
   shouldMaskTierByDefault,
@@ -37,7 +40,7 @@ import {
 @Component({
   selector: "cw-sm-profiles",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [SharedModule, HeaderModule, FormsModule, RouterModule],
+  imports: [SharedModule, HeaderModule, RouterModule],
   template: `
     <app-header [title]="'cwProfilePageTitle' | i18n">
       <button
@@ -276,9 +279,10 @@ import {
 
                   <div class="tw-flex tw-flex-wrap tw-items-center tw-gap-2 md:tw-justify-end">
                     <select
+                      #tierSelect
                       class="tw-rounded-lg tw-border tw-border-solid tw-border-secondary-300 tw-bg-background tw-px-2.5 tw-py-1.5 tw-text-sm tw-text-main"
-                      [ngModel]="rec.tier"
-                      (ngModelChange)="changeTier(rec, $event)"
+                      [value]="rec.tier"
+                      (change)="changeTier(rec, $any($event.target).value, tierSelect)"
                       [disabled]="!rec.write || busyIds().has(rec.secretId)"
                       [attr.aria-label]="'cwProfileChangeTier' | i18n"
                       [attr.data-testid]="'cw-profile-tier-select-' + rec.fieldKey"
@@ -461,9 +465,7 @@ export class SmProfilesComponent implements OnInit {
 
   protected async toggleReveal(rec: ProfileFieldRecord) {
     if (this.isRevealed(rec)) {
-      const next = new Set(this.revealedIds());
-      next.delete(rec.secretId);
-      this.revealedIds.set(next);
+      this.clearRevealed(rec.secretId);
       return;
     }
     await this.withBusy(rec.secretId, async () => {
@@ -549,9 +551,7 @@ export class SmProfilesComponent implements OnInit {
           lockEntityAndField: true,
         });
         if (saved) {
-          const nextValues = { ...this.revealedValues() };
-          delete nextValues[rec.secretId];
-          this.revealedValues.set(nextValues);
+          this.clearRevealed(rec.secretId);
           await this.load();
         }
       } catch (e) {
@@ -560,9 +560,27 @@ export class SmProfilesComponent implements OnInit {
     });
   }
 
-  protected async changeTier(rec: ProfileFieldRecord, targetTier: ProfileTier) {
+  protected async changeTier(
+    rec: ProfileFieldRecord,
+    targetTier: ProfileTier,
+    selectEl?: HTMLSelectElement,
+  ) {
     if (targetTier === rec.tier) {
       return;
+    }
+    if (isDowngradeTierMove(rec.tier, targetTier)) {
+      const confirmed = await confirmTierDowngrade(
+        this.dialogs,
+        this.i18n,
+        rec.tier,
+        targetTier,
+      );
+      if (!confirmed) {
+        if (selectEl) {
+          selectEl.value = rec.tier;
+        }
+        return;
+      }
     }
     await this.withBusy(rec.secretId, async () => {
       try {
@@ -573,18 +591,19 @@ export class SmProfilesComponent implements OnInit {
           this.projects(),
         );
         if (result.moved) {
-          if (shouldMaskTierByDefault(targetTier)) {
-            const nextRevealed = new Set(this.revealedIds());
-            nextRevealed.delete(rec.secretId);
-            this.revealedIds.set(nextRevealed);
-          }
+          this.clearRevealed(rec.secretId);
           toastSuccess(
             this.toast,
             this.i18n.t("cwProfileTierMoved", this.i18n.t(this.badgeKey(targetTier))),
           );
           await this.load();
+        } else if (selectEl) {
+          selectEl.value = rec.tier;
         }
       } catch (e) {
+        if (selectEl) {
+          selectEl.value = rec.tier;
+        }
         toastError(this.toast, e);
       }
     });
@@ -598,6 +617,7 @@ export class SmProfilesComponent implements OnInit {
     await this.withBusy(rec.secretId, async () => {
       try {
         await this.profileService.deleteField(rec.secretId);
+        this.clearRevealed(rec.secretId);
         toastSuccess(this.toast, this.i18n.t("cwProfileDeleted"));
         await this.load();
       } catch (e) {
@@ -620,12 +640,24 @@ export class SmProfilesComponent implements OnInit {
   protected addEntitySlug(slug: string) {
     const normalized = normalizeProfileSegment(slug);
     if (!normalized) {
+      toastError(this.toast, new Error(this.i18n.t("cwProfileInvalidEntitySlug")));
       return;
     }
     if (!this.entitySlugs().includes(normalized)) {
       this.customEntities.set([...this.customEntities(), normalized]);
     }
     this.selectedEntity.set(normalized);
+  }
+
+  private clearRevealed(secretId: string) {
+    const nextIds = new Set(this.revealedIds());
+    nextIds.delete(secretId);
+    this.revealedIds.set(nextIds);
+    if (secretId in this.revealedValues()) {
+      const nextValues = { ...this.revealedValues() };
+      delete nextValues[secretId];
+      this.revealedValues.set(nextValues);
+    }
   }
 
   private async withBusy(id: string, fn: () => Promise<void>) {

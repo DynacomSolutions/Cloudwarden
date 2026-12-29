@@ -10,7 +10,12 @@ import { SharedModule } from "../../shared";
 
 import { SmProject } from "./sm-api.service";
 import { toastError, toastSuccess } from "./sm-dialogs";
-import { ProfileMoveRollbackError, SmProfileService } from "./sm-profile.service";
+import {
+  ProfileMoveRollbackError,
+  ProfileProjectAccessConfirmError,
+  ProjectAccessGrantSummary,
+  SmProfileService,
+} from "./sm-profile.service";
 import {
   ProfileTier,
   TIER1_PROJECT_NAME,
@@ -42,6 +47,26 @@ export function confirmTierDowngrade(
     ),
     type: "warning",
     acceptButtonText: { key: "cwProfileDowngradeConfirm" },
+  });
+}
+
+/** Opens a confirmation dialog warning before saving to a Tier 2 or custom Tier 3 project with existing grants. */
+export function confirmProjectAccessGrants(
+  dialogs: DialogService,
+  i18n: I18nService,
+  summary: ProjectAccessGrantSummary,
+): Promise<boolean> {
+  return dialogs.openSimpleDialog({
+    title: i18n.t("cwProfileConfirmProjectAccessTitle"),
+    content: i18n.t(
+      "cwProfileConfirmProjectAccessDesc",
+      summary.projectName,
+      String(summary.users),
+      String(summary.groups),
+      String(summary.machines),
+    ),
+    type: "warning",
+    acceptButtonText: { key: "cwProfileConfirmProjectAccessButton" },
   });
 }
 
@@ -288,19 +313,31 @@ export class SmProfileFieldDialogComponent {
     }
     this.saving.set(true);
     try {
-      await this.profileService.upsertField(
-        this.data.organizationId,
-        {
-          entitySlug,
-          fieldKey,
-          value: raw.value ?? "",
-          note: raw.note ?? "",
-          tier: targetTier,
-          tier3ProjectName: tier3ProjectName || TIER3_DEFAULT_PROJECT_NAME,
-          existingSecretId: this.data.secretId,
-        },
-        this.data.projects,
-      );
+      const input = {
+        entitySlug,
+        fieldKey,
+        value: raw.value ?? "",
+        note: raw.note ?? "",
+        tier: targetTier,
+        tier3ProjectName: tier3ProjectName || TIER3_DEFAULT_PROJECT_NAME,
+        existingSecretId: this.data.secretId,
+      };
+      try {
+        await this.profileService.upsertField(this.data.organizationId, input, this.data.projects);
+      } catch (e) {
+        if (!(e instanceof ProfileProjectAccessConfirmError)) {
+          throw e;
+        }
+        const confirmed = await confirmProjectAccessGrants(this.dialogs, this.i18n, e.summary);
+        if (!confirmed) {
+          return;
+        }
+        await this.profileService.upsertField(
+          this.data.organizationId,
+          { ...input, confirmedProjectIds: new Set([e.summary.projectId]) },
+          this.data.projects,
+        );
+      }
       toastSuccess(this.toast, this.i18n.t("cwProfileSaved"));
       this.ref.close(true);
     } catch (e) {

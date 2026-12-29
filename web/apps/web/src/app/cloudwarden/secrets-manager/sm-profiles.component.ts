@@ -13,9 +13,14 @@ import { SmProject } from "./sm-api.service";
 import { SmNameDialogComponent, confirmDelete, toastError, toastSuccess } from "./sm-dialogs";
 import {
   SmProfileFieldDialogComponent,
+  confirmProjectAccessGrants,
   confirmTierDowngrade,
 } from "./sm-profile-field-dialog.component";
-import { ProfileMoveRollbackError, SmProfileService } from "./sm-profile.service";
+import {
+  ProfileMoveRollbackError,
+  ProfileProjectAccessConfirmError,
+  SmProfileService,
+} from "./sm-profile.service";
 import {
   ProfileFieldRecord,
   ProfileTemplateField,
@@ -584,12 +589,34 @@ export class SmProfilesComponent implements OnInit {
     }
     await this.withBusy(rec.secretId, async () => {
       try {
-        const result = await this.profileService.moveFieldTier(
-          this.orgId,
-          rec.secretId,
-          targetTier,
-          this.projects(),
-        );
+        let result;
+        try {
+          result = await this.profileService.moveFieldTier(
+            this.orgId,
+            rec.secretId,
+            targetTier,
+            this.projects(),
+          );
+        } catch (e) {
+          if (!(e instanceof ProfileProjectAccessConfirmError)) {
+            throw e;
+          }
+          const confirmed = await confirmProjectAccessGrants(this.dialogs, this.i18n, e.summary);
+          if (!confirmed) {
+            if (selectEl) {
+              selectEl.value = rec.tier;
+            }
+            return;
+          }
+          result = await this.profileService.moveFieldTier(
+            this.orgId,
+            rec.secretId,
+            targetTier,
+            this.projects(),
+            undefined,
+            new Set([e.summary.projectId]),
+          );
+        }
         if (result.moved) {
           this.clearRevealed(rec.secretId);
           toastSuccess(

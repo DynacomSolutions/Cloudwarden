@@ -19926,13 +19926,55 @@
     }
   },
   "cwProfileUnexpectedProjectAccess": {
-    "message": "Refusing to write to project \"$NAME$\" because it has unexpected non-admin or machine account write access policies. Verify it was not pre-created and remove unintended write access first.",
+    "message": "Refusing to write to project \"$NAME$\" because it has unexpected non-admin or machine account read or write access policies. Verify it was not pre-created and remove unintended access first.",
     "placeholders": {
       "name": {
         "content": "$1",
         "example": "owner-profile-gated"
       }
     }
+  },
+  "cwProfileOwnerOnlyHasAccessGrants": {
+    "message": "Refusing to write to project \"$NAME$\" because it has explicit user, group, or machine account access grants. The default owner-only project must not have explicit read or write grants.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-only"
+      }
+    }
+  },
+  "cwProfileConfirmProjectAccessTitle": {
+    "message": "Confirm project access grants"
+  },
+  "cwProfileConfirmProjectAccessDesc": {
+    "message": "Project \"$NAME$\" has existing access grants ($USERS$ users, $GROUPS$ groups, $MACHINES$ machine accounts) with read or write access. Confirm only if you intend to save this field where those grantees can access it.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      },
+      "users": {
+        "content": "$2",
+        "example": "1"
+      },
+      "groups": {
+        "content": "$3",
+        "example": "0"
+      },
+      "machines": {
+        "content": "$4",
+        "example": "0"
+      }
+    }
+  },
+  "cwProfileConfirmProjectAccessButton": {
+    "message": "Save anyway"
+  },
+  "cwProfileSecretAccessCheckFailed": {
+    "message": "Could not verify direct access grants for this profile field. Refusing to update until access can be checked."
+  },
+  "cwProfileUnexpectedSecretAccess": {
+    "message": "Refusing to update this profile field because the secret has direct access grants. Remove direct access grants from the secret before saving."
   },
   "cwProfileMoveRollbackFailed": {
     "message": "Moving this profile field failed to remove the old copy and could not roll back the new copy. Both copies currently exist; reload and remove the duplicate."

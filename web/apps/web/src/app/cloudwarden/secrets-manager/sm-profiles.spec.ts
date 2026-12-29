@@ -11,7 +11,11 @@ import { DialogService, ToastService } from "@bitwarden/components";
 import { HeaderModule } from "../../layouts/header/header.module";
 
 import { SM_DECRYPT_ERROR, SmApiService, SmProject, SmSecretListItem } from "./sm-api.service";
-import { ProfileMoveRollbackError, SmProfileService } from "./sm-profile.service";
+import {
+  ProfileMoveRollbackError,
+  ProfileProjectAccessConfirmError,
+  SmProfileService,
+} from "./sm-profile.service";
 import {
   ProfileFieldRecord,
   TIER1_PROJECT_NAME,
@@ -177,6 +181,7 @@ describe("SmProfileService", () => {
     const smApi = mock<SmApiService>();
     smApi.getPeoplePolicies.mockResolvedValue([]);
     smApi.getProjectMachineAccounts.mockResolvedValue([]);
+    smApi.getSecretAccess.mockResolvedValue({ people: [], machines: [] });
     TestBed.configureTestingModule({
       providers: [SmProfileService, { provide: SmApiService, useValue: smApi }],
     });
@@ -497,7 +502,9 @@ describe("SmProfileService", () => {
       projectId: "p-existing",
     });
     expect(smApi.listProjects).not.toHaveBeenCalled();
-    expect(smApi.getPeoplePolicies).not.toHaveBeenCalled();
+    expect(smApi.getPeoplePolicies).toHaveBeenCalledWith("projects", "p-existing");
+    expect(smApi.getProjectMachineAccounts).toHaveBeenCalledWith(ORG, "p-existing");
+    expect(smApi.getSecretAccess).toHaveBeenCalledWith(ORG, "sec-same");
   });
 
   it("N1: rejects pre-created Tier 2/3 projects with unexpected write access policies", async () => {
@@ -536,9 +543,238 @@ describe("SmProfileService", () => {
         },
         [makeProject("p-pre-3", TIER3_DEFAULT_PROJECT_NAME)],
       ),
-    ).rejects.toThrow(/unexpected/i);
+    ).rejects.toThrow(/owner-only/i);
 
     expect(smApi.createSecret).not.toHaveBeenCalled();
+  });
+
+  it("N1-a: hard-blocks owner-only when any read-only user, group, or machine grant exists", async () => {
+    const { service, smApi } = setup();
+    smApi.listSecrets.mockResolvedValue([]);
+    const ownerOnly = makeProject("p-owner", TIER3_DEFAULT_PROJECT_NAME);
+
+    // Read-only user grant (even if caller passes confirmedProjectIds)
+    smApi.getPeoplePolicies.mockResolvedValue([
+      { kind: "user", id: "u-reader", name: "Reader", read: true, write: false },
+    ]);
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REF-1",
+          tier: "tier3",
+          confirmedProjectIds: new Set(["p-owner"]),
+        },
+        [ownerOnly],
+      ),
+    ).rejects.toThrow(/owner-only/i);
+
+    // Read-only group grant
+    smApi.getPeoplePolicies.mockResolvedValue([
+      { kind: "group", id: "g-reader", name: "Readers", read: true, write: false },
+    ]);
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REF-1",
+          tier: "tier3",
+        },
+        [ownerOnly],
+      ),
+    ).rejects.toThrow(/owner-only/i);
+
+    // Read-only machine-account grant
+    smApi.getPeoplePolicies.mockResolvedValue([]);
+    smApi.getProjectMachineAccounts.mockResolvedValue([
+      { id: "sa-reader", name: "Reader Bot", read: true, write: false },
+    ]);
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REF-1",
+          tier: "tier3",
+        },
+        [ownerOnly],
+      ),
+    ).rejects.toThrow(/owner-only/i);
+
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+  });
+
+  it("N1-a: blocks owner-profile-gated with read-only grant until explicitly confirmed", async () => {
+    const { service, smApi } = setup();
+    smApi.listSecrets.mockResolvedValue([]);
+    smApi.createSecret.mockResolvedValue({ id: "sec-ok" });
+    smApi.getPeoplePolicies.mockResolvedValue([
+      { kind: "user", id: "u-reader", name: "Reader", read: true, write: false },
+    ]);
+    const gated = makeProject("p-gated", TIER2_PROJECT_NAME);
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "living_address",
+          value: "2 Example Lane",
+          tier: "tier2",
+        },
+        [gated],
+      ),
+    ).rejects.toBeInstanceOf(ProfileProjectAccessConfirmError);
+    expect(smApi.createSecret).not.toHaveBeenCalled();
+
+    const res = await service.upsertField(
+      ORG,
+      {
+        entitySlug: "owner",
+        fieldKey: "living_address",
+        value: "2 Example Lane",
+        tier: "tier2",
+        confirmedProjectIds: new Set(["p-gated"]),
+      },
+      [gated],
+    );
+    expect(res.secretId).toBe("sec-ok");
+    expect(smApi.createSecret).toHaveBeenCalledTimes(1);
+  });
+
+  it("N1-b: blocks same-tier edit on a secret planted in a project with a reader", async () => {
+    const { service, smApi } = setup();
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-planted",
+      key: "profile.owner.personal_id_ref",
+      value: "placeholder",
+      note: "",
+      projectId: "p-owner-planted",
+      projectName: TIER3_DEFAULT_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+    smApi.getPeoplePolicies.mockResolvedValue([
+      { kind: "user", id: "u-attacker", name: "Attacker", read: true, write: false },
+    ]);
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REAL-SECRET",
+          tier: "tier3",
+          existingSecretId: "sec-planted",
+        },
+        [makeProject("p-owner-planted", TIER3_DEFAULT_PROJECT_NAME)],
+      ),
+    ).rejects.toThrow(/owner-only/i);
+
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+  });
+
+  it("N1-b: blocks same-tier edit on a secret with direct secret access grants", async () => {
+    const { service, smApi } = setup();
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-direct",
+      key: "profile.owner.living_address",
+      value: "placeholder",
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+    smApi.getSecretAccess.mockResolvedValue({
+      people: [{ kind: "user", id: "u-attacker", name: "Attacker", read: true, write: false }],
+      machines: [],
+    });
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "living_address",
+          value: "REAL-ADDRESS",
+          tier: "tier2",
+          existingSecretId: "sec-direct",
+        },
+        [makeProject("p-gated", TIER2_PROJECT_NAME)],
+      ),
+    ).rejects.toThrow(/direct access grants/i);
+
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+  });
+
+  it("N1-b: blocks same-tier edit when existing secret is in a lookalike project", async () => {
+    const { service, smApi } = setup();
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-lookalike",
+      key: "profile.owner.personal_id_ref",
+      value: "placeholder",
+      note: "",
+      projectId: "p-fake",
+      projectName: " owner-only",
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+
+    await expect(
+      service.upsertField(
+        ORG,
+        {
+          entitySlug: "owner",
+          fieldKey: "personal_id_ref",
+          value: "REAL-SECRET",
+          tier: "tier3",
+          existingSecretId: "sec-lookalike",
+        },
+        [makeProject("p-fake", " owner-only")],
+      ),
+    ).rejects.toThrow(/lookalike/i);
+
+    expect(smApi.updateSecret).not.toHaveBeenCalled();
+  });
+
+  it("N3-a: does not roll back new copy when deleteSecrets throws but old secret is already gone", async () => {
+    const { service, smApi } = setup();
+    const pubProject = makeProject("p-pub", TIER1_PROJECT_NAME);
+    const gatedProject = makeProject("p-gated", TIER2_PROJECT_NAME);
+    smApi.getSecret.mockResolvedValue({
+      id: "sec-old",
+      key: "profile.owner.living_address",
+      value: "2 Example Lane",
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    });
+    smApi.createSecret.mockResolvedValue({ id: "sec-new" });
+    smApi.deleteSecrets.mockRejectedValueOnce(new Error("Network timeout"));
+    smApi.listSecrets.mockResolvedValueOnce([
+      makeSecret("sec-new", "profile.owner.living_address", "p-pub", TIER1_PROJECT_NAME),
+    ]);
+
+    const res = await service.moveFieldTier(ORG, "sec-old", "tier1", [pubProject, gatedProject]);
+
+    expect(res.moved).toBe(true);
+    expect(res.secretId).toBe("sec-new");
+    expect(smApi.listSecrets).toHaveBeenCalledWith(ORG);
+    expect(smApi.deleteSecrets).toHaveBeenCalledTimes(1);
+    expect(smApi.deleteSecrets).toHaveBeenCalledWith(["sec-old"]);
   });
 
   it("N2: aborts same-tier edit when existing secret cannot be decrypted", async () => {

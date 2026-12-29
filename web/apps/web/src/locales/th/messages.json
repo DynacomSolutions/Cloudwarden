@@ -19645,5 +19645,357 @@
         "example": "vault.example.com"
       }
     }
+  },
+  "cwProfileNavLabel": {
+    "message": "โปรไฟล์นิติบุคคลและเจ้าของ"
+  },
+  "cwProfilePageTitle": {
+    "message": "โปรไฟล์นิติบุคคลและเจ้าของ"
+  },
+  "cwProfileZeroKnowledgeDesc": {
+    "message": "ข้อมูลโปรไฟล์จะถูกเข้ารหัสด้วยคีย์องค์กรก่อนส่งออกจากเบราว์เซอร์นี้ และจัดเก็บในโปรเจกต์ของตัวจัดการความลับตามระดับความสำคัญ"
+  },
+  "cwProfileEntitySwitcher": {
+    "message": "ตัวเลือกเอนทิตี"
+  },
+  "cwProfileEntityCompany": {
+    "message": "นิติบุคคลบริษัท"
+  },
+  "cwProfileEntityOwner": {
+    "message": "โปรไฟล์เจ้าของ"
+  },
+  "cwProfileAddEntity": {
+    "message": "เพิ่มเอนทิตี"
+  },
+  "cwProfileAddField": {
+    "message": "เพิ่มฟิลด์"
+  },
+  "cwProfileEditField": {
+    "message": "แก้ไขฟิลด์โปรไฟล์"
+  },
+  "cwProfileEntitySlug": {
+    "message": "รหัสเอนทิตี"
+  },
+  "cwProfileEntitySlugPlaceholder": {
+    "message": "company"
+  },
+  "cwProfileFieldKey": {
+    "message": "คีย์ฟิลด์"
+  },
+  "cwProfileFieldKeyPlaceholder": {
+    "message": "legal_name"
+  },
+  "cwProfileKeyPreview": {
+    "message": "คีย์ความลับ: $KEY$",
+    "placeholders": {
+      "key": {
+        "content": "$1",
+        "example": "profile.company.legal_name"
+      }
+    }
+  },
+  "cwProfileTierLabel": {
+    "message": "ระดับ"
+  },
+  "cwProfileTierFilter": {
+    "message": "ตัวกรองระดับ"
+  },
+  "cwProfileFilterAll": {
+    "message": "ทุกระดับ"
+  },
+  "cwProfileFilterTier1": {
+    "message": "ระดับ 1: สาธารณะ"
+  },
+  "cwProfileFilterTier2": {
+    "message": "ระดับ 2: จำกัดสิทธิ์"
+  },
+  "cwProfileFilterTier3": {
+    "message": "ระดับ 3: ความลับ"
+  },
+  "cwProfileTier1Badge": {
+    "message": "ระดับ 1 · สาธารณะ"
+  },
+  "cwProfileTier2Badge": {
+    "message": "ระดับ 2 · จำกัดสิทธิ์"
+  },
+  "cwProfileTier3Badge": {
+    "message": "ระดับ 3 · ความลับ"
+  },
+  "cwProfileTier1Option": {
+    "message": "ระดับ 1: สาธารณะ / ใช้งานเสมอ"
+  },
+  "cwProfileTier2Option": {
+    "message": "ระดับ 2: ข้อมูลส่วนบุคคลที่ต้องขออนุญาต"
+  },
+  "cwProfileTier3Option": {
+    "message": "ระดับ 3: ความลับ / ห้ามแสดงผล"
+  },
+  "cwProfileTier3ProjectLabel": {
+    "message": "ชื่อโปรเจกต์ระดับ 3"
+  },
+  "cwProfileChangeTier": {
+    "message": "เปลี่ยนระดับ"
+  },
+  "cwProfileTierMoved": {
+    "message": "ย้ายฟิลด์ไปยัง $TIER$ แล้ว",
+    "placeholders": {
+      "tier": {
+        "content": "$1",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      }
+    }
+  },
+  "cwProfileQuickAddTitle": {
+    "message": "เพิ่มฟิลด์แม่แบบอย่างรวดเร็ว"
+  },
+  "cwProfileQuickAddDesc": {
+    "message": "เลือกฟิลด์โครงสร้างด้านล่างเพื่อเข้ารหัสและบันทึกในโปรเจกต์ระดับเริ่มต้น"
+  },
+  "cwProfileEmptyTitle": {
+    "message": "ยังไม่มีฟิลด์โปรไฟล์"
+  },
+  "cwProfileEmptyDesc": {
+    "message": "ใช้แม่แบบด้านบนหรือเพิ่มฟิลด์กำหนดเอง ระบบจะสร้างโปรเจกต์ให้อัตโนมัติเมื่อบันทึกฟิลด์แรก"
+  },
+  "cwProfileRevealValue": {
+    "message": "แสดงค่า"
+  },
+  "cwProfileHideValue": {
+    "message": "ซ่อนค่า"
+  },
+  "cwProfileNotePlaceholder": {
+    "message": "หมายเหตุหรือบริบทการอนุมัติ (ไม่บังคับ)"
+  },
+  "cwProfileSaved": {
+    "message": "บันทึกฟิลด์โปรไฟล์แล้ว"
+  },
+  "cwProfileDeleted": {
+    "message": "ลบฟิลด์โปรไฟล์แล้ว"
+  },
+  "cwProfileInvalidKey": {
+    "message": "รหัสเอนทิตีและคีย์ฟิลด์ต้องมีตัวอักษรหรือตัวเลข"
+  },
+  "cwProfileFieldLegalName": {
+    "message": "ชื่อตามกฎหมาย"
+  },
+  "cwProfilePlaceholderLegalName": {
+    "message": "Example Corp Ltd"
+  },
+  "cwProfileFieldJurisdiction": {
+    "message": "เขตอำนาจศาล"
+  },
+  "cwProfilePlaceholderJurisdiction": {
+    "message": "เขตอำนาจศาลตัวอย่าง"
+  },
+  "cwProfileFieldRegistrationNumber": {
+    "message": "เลขทะเบียนบริษัท"
+  },
+  "cwProfilePlaceholderRegistrationNumber": {
+    "message": "00000000"
+  },
+  "cwProfileFieldRegisteredAddress": {
+    "message": "ที่อยู่สำนักงานจดทะเบียน"
+  },
+  "cwProfilePlaceholderRegisteredAddress": {
+    "message": "1 Example Street, Example City"
+  },
+  "cwProfileFieldPublicDomain": {
+    "message": "โดเมนสาธารณะ"
+  },
+  "cwProfilePlaceholderPublicDomain": {
+    "message": "example.com"
+  },
+  "cwProfileFieldPaymentProcessor": {
+    "message": "ผู้ให้บริการชำระเงิน"
+  },
+  "cwProfilePlaceholderPaymentProcessor": {
+    "message": "Example Payments"
+  },
+  "cwProfileFieldPublicEmail": {
+    "message": "อีเมลติดต่อหรือกฎหมายสาธารณะ"
+  },
+  "cwProfilePlaceholderPublicEmail": {
+    "message": "support@example.com"
+  },
+  "cwProfileFieldDisplayName": {
+    "message": "ชื่อที่แสดงต่อสาธารณะ"
+  },
+  "cwProfilePlaceholderDisplayName": {
+    "message": "Alex Example"
+  },
+  "cwProfileFieldLivingAddress": {
+    "message": "ที่อยู่พักอาศัย"
+  },
+  "cwProfilePlaceholderLivingAddress": {
+    "message": "2 Example Lane, Example Town"
+  },
+  "cwProfileFieldMobileNumber": {
+    "message": "หมายเลขโทรศัพท์มือถือ"
+  },
+  "cwProfilePlaceholderMobileNumber": {
+    "message": "+00 0000 000000"
+  },
+  "cwProfileFieldPrivateEmail": {
+    "message": "อีเมลส่วนตัว"
+  },
+  "cwProfilePlaceholderPrivateEmail": {
+    "message": "user@example.com"
+  },
+  "cwProfileFieldPersonalIdRef": {
+    "message": "รหัสอ้างอิงเอกสารส่วนตัว"
+  },
+  "cwProfilePlaceholderPersonalIdRef": {
+    "message": "REF-00000000"
+  },
+  "cwProfileReservedProjectName": {
+    "message": "ชื่อโปรเจกต์ \"canonical-public\" และ \"owner-profile-gated\" ถูกสงวนไว้สำหรับระดับ 1 และระดับ 2 และไม่สามารถใช้กับระดับ 3 ได้"
+  },
+  "cwProfileInvalidEntitySlug": {
+    "message": "ชื่อเอนทิตีต้องมีตัวอักษรภาษาอังกฤษ (a-z) หรือตัวเลข (0-9) อย่างน้อยหนึ่งตัว"
+  },
+  "cwProfileDowngradeTitle": {
+    "message": "ย้ายฟิลด์ไปยังระดับที่จำกัดสิทธิ์น้อยลงหรือไม่"
+  },
+  "cwProfileDowngradeTierDesc": {
+    "message": "การย้ายฟิลด์นี้จาก $FROM$ ไปยัง $TO$ จะทำให้สามารถอ่านได้กว้างขึ้น ระบบจะสร้างรายการลับใหม่โดยไม่มีประวัติเวอร์ชันเก่าหรือสิทธิ์เข้าถึงโดยตรง และจะย้ายรายการเดิมไปที่ถังขยะของ Secrets Manager",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "ระดับ 3 · ข้อมูลลับ"
+      },
+      "to": {
+        "content": "$2",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      }
+    }
+  },
+  "cwProfileDowngradeToTier1Desc": {
+    "message": "การย้ายฟิลด์นี้จาก $FROM$ ไปยัง $TO$ จะทำให้เป็นสาธารณะและเอเจนต์ทั้งหมดสามารถอ่านได้โดยอัตโนมัติ ระบบจะสร้างรายการลับใหม่โดยไม่มีประวัติเวอร์ชันเก่าหรือสิทธิ์เข้าถึงโดยตรง และจะย้ายรายการเดิมไปที่ถังขยะของ Secrets Manager",
+    "placeholders": {
+      "from": {
+        "content": "$1",
+        "example": "ระดับ 2 · จำกัดสิทธิ์"
+      },
+      "to": {
+        "content": "$2",
+        "example": "ระดับ 1 · สาธารณะ"
+      }
+    }
+  },
+  "cwProfileDowngradeConfirm": {
+    "message": "ย้ายฟิลด์"
+  },
+  "cwProfileDuplicateTierProject": {
+    "message": "พบโปรเจกต์ Secrets Manager หลายรายการที่ตรงกับ \"$NAME$\" กรุณาลบรายการที่ซ้ำก่อนบันทึกฟิลด์โปรไฟล์นี้",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileLookalikeTierProject": {
+    "message": "ปฏิเสธการบันทึกไปยังโปรเจกต์ที่คล้ายคลึง \"$ACTUAL$\" ต้องใช้ชื่อมาตรฐานที่ตรงกันทุกตัวอักษร \"$EXPECTED$\"",
+    "placeholders": {
+      "actual": {
+        "content": "$1",
+        "example": " owner-only"
+      },
+      "expected": {
+        "content": "$2",
+        "example": "owner-only"
+      }
+    }
+  },
+  "cwProfilePinnedTierProjectMismatch": {
+    "message": "โปรเจกต์ \"$NAME$\" เปลี่ยนเป็นรหัสโปรเจกต์อื่นระหว่างเซสชันนี้ กรุณาโหลดใหม่และตรวจสอบนโยบายสิทธิ์เข้าถึงก่อนบันทึก",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileProjectAccessCheckFailed": {
+    "message": "ไม่สามารถตรวจสอบนโยบายสิทธิ์เข้าถึงสำหรับโปรเจกต์ \"$NAME$\" ได้ ปฏิเสธการบันทึกจนกว่าจะตรวจสอบสิทธิ์ได้",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileUnexpectedProjectAccess": {
+    "message": "ปฏิเสธการบันทึกไปยังโปรเจกต์ \"$NAME$\" เนื่องจากมีนโยบายสิทธิ์อ่านหรือเขียนที่ไม่คาดคิดสำหรับสมาชิกทั่วไปหรือบัญชีเครื่อง กรุณาตรวจสอบว่าไม่ได้ถูกสร้างล่วงหน้าและลบสิทธิ์ที่ไม่ตั้งใจก่อน",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileOwnerOnlyHasAccessGrants": {
+    "message": "ปฏิเสธการบันทึกไปยังโปรเจกต์ \"$NAME$\" เนื่องจากมีการให้สิทธิ์เข้าถึงโดยตรงแก่ผู้ใช้ กลุ่ม หรือบัญชีเครื่อง โปรเจกต์ owner-only เริ่มต้นต้องไม่มีสิทธิ์อ่านหรือเขียนที่ระบุโดยตรง",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-only"
+      }
+    }
+  },
+  "cwProfileConfirmProjectAccessTitle": {
+    "message": "ยืนยันสิทธิ์การเข้าถึงโปรเจกต์"
+  },
+  "cwProfileConfirmProjectAccessDesc": {
+    "message": "โปรเจกต์ \"$NAME$\" มีการให้สิทธิ์เข้าถึงอยู่แล้ว ($GRANTS$) ที่มีสิทธิ์อ่านหรือเขียน ยืนยันเฉพาะเมื่อคุณต้องการบันทึกฟิลด์นี้ในที่ที่ผู้รับสิทธิ์เหล่านี้เข้าถึงได้",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      },
+      "grants": {
+        "content": "$2",
+        "example": "1 ผู้ใช้, 2 กลุ่ม, 1 บัญชีเครื่อง"
+      }
+    }
+  },
+  "cwProfileGrantUsers": {
+    "message": "$COUNT$ ผู้ใช้",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "1"
+      }
+    }
+  },
+  "cwProfileGrantGroups": {
+    "message": "$COUNT$ กลุ่ม",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "cwProfileGrantMachineAccounts": {
+    "message": "$COUNT$ บัญชีเครื่อง",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "1"
+      }
+    }
+  },
+  "cwProfileConfirmProjectAccessButton": {
+    "message": "บันทึกต่อไป"
+  },
+  "cwProfileSecretAccessCheckFailed": {
+    "message": "ไม่สามารถตรวจสอบสิทธิ์การเข้าถึงโดยตรงสำหรับฟิลด์โปรไฟล์นี้ได้ ปฏิเสธการอัปเดตจนกว่าจะตรวจสอบสิทธิ์ได้"
+  },
+  "cwProfileUnexpectedSecretAccess": {
+    "message": "ปฏิเสธการอัปเดตฟิลด์โปรไฟล์นี้เนื่องจากข้อมูลลับมีการให้สิทธิ์เข้าถึงโดยตรง กรุณาลบสิทธิ์การเข้าถึงโดยตรงออกจากข้อมูลลับก่อนบันทึก"
+  },
+  "cwProfileMoveRollbackFailed": {
+    "message": "การย้ายฟิลด์โปรไฟล์นี้ไม่สามารถลบรายการเดิมและไม่สามารถย้อนกลับรายการใหม่ได้ ขณะนี้มีทั้งสองรายการอยู่ กรุณาโหลดใหม่และลบรายการที่ซ้ำ"
   }
 }

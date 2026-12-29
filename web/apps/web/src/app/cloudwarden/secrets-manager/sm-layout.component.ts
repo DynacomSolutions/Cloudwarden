@@ -32,6 +32,11 @@ import { WebLayoutModule } from "../../layouts/web-layout.module";
           [route]="['/sm', organizationId(), 'secrets']"
         ></bit-nav-item>
         <bit-nav-item
+          icon="bwi-id-card"
+          [text]="'cwProfileNavLabel' | i18n"
+          [route]="['/sm', organizationId(), 'profiles']"
+        ></bit-nav-item>
+        <bit-nav-item
           icon="bwi-wrench"
           [text]="'machineAccounts' | i18n"
           [route]="['/sm', organizationId(), 'machine-accounts']"

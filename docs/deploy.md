@@ -134,3 +134,9 @@ Cloudwarden runs an hourly Cron Trigger (`17 * * * *`) that removes:
 
 The domain, `MAIL_FROM` (whole value, address, local part, domain and display name), account id and D1 id are each
 masked separately in logs, because tools may print a truncated value that a mask of the whole value would miss. Worker secrets (step 4) are intentionally not touched by CI.
+
+### Workers Free backup budget
+
+For a Workers Free deployment, set the Worker variable `BACKUP_MAX_QUERIES=32`. This keeps the
+scheduled backup below the per-invocation D1 query budget and uses the checkpointed resume path
+when the export needs more work. Paid plans can leave it unset to use the standard defaults.

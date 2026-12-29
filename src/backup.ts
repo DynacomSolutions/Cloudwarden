@@ -187,6 +187,13 @@ export interface RunBackupOptions {
   lockTtlMs?: number
 }
 
+/** Reads the deployment-specific D1 budget without allowing an unusable zero or a huge value. */
+export function backupQueryLimit(value: string | undefined, fallback: number): number {
+  if (!value) return fallback
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 1000 ? parsed : fallback
+}
+
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 
 function toBase64(bytes: number[]): string {
@@ -718,7 +725,8 @@ export async function runBackup(
       pageSize: options.pageSize,
       partBytes: options.partBytes ?? PART_BYTES,
       env,
-      maxQueries: options.maxQueries ?? MAX_QUERIES_PER_RUN,
+      maxQueries:
+        options.maxQueries ?? backupQueryLimit(env.BACKUP_MAX_QUERIES, MAX_QUERIES_PER_RUN),
       maxStepMs: options.maxStepMs ?? MAX_STEP_MS,
       clock: options.clock,
       checkpointIntervalMs: options.checkpointIntervalMs,
@@ -799,6 +807,7 @@ export async function resumeBackupIfPending(
   if (!pending) return null
   return runBackup(env, now, {
     ...options,
-    maxQueries: options.maxQueries ?? MAX_QUERIES_PER_HOURLY_RESUME,
+    maxQueries:
+      options.maxQueries ?? backupQueryLimit(env.BACKUP_MAX_QUERIES, MAX_QUERIES_PER_HOURLY_RESUME),
   })
 }

@@ -75,6 +75,8 @@ export default defineConfig({
       ICONS_ENABLED: bindings.text(env.ICONS_ENABLED || 'true'),
       // Audit event retention in days (default 365; set 0 to disable pruning; docs/events.md).
       EVENT_RETENTION_DAYS: bindings.text(env.EVENT_RETENTION_DAYS || '365'),
+      // Set BACKUP_MAX_QUERIES=32 for Workers Free, whose per-invocation D1 limit is 50.
+      BACKUP_MAX_QUERIES: bindings.text(env.BACKUP_MAX_QUERIES || ''),
       // Federated organisations, off by default (docs/federation.md).
       FEDERATION_ENABLED: bindings.text(env.FEDERATION_ENABLED || 'false'),
       MAIL_FROM: bindings.text(env.MAIL_FROM || 'Cloudwarden <noreply@example.com>'),

@@ -81,6 +81,8 @@ export interface Bindings {
   CF_WORKER_NAME?: string
   /** CPU limit shown in Instance admin > Health, in milliseconds. Default 10 (Workers Free). */
   WORKER_CPU_LIMIT_MS?: string
+  /** Maximum D1 queries used by one backup invocation. Set to 32 on Workers Free. */
+  BACKUP_MAX_QUERIES?: string
   /** Yubico API client id and base64 secret key for YubiKey OTP two-factor (key portal). */
   YUBICO_CLIENT_ID?: string
   YUBICO_SECRET_KEY?: string

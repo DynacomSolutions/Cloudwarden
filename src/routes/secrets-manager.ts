@@ -46,6 +46,7 @@ import {
   secretListJson,
   serviceAccountJson,
 } from '../sm/data'
+import { privateEtag } from '../sm/etag'
 import { parseBody } from '../validation'
 import { chunk } from '../vault/ciphers'
 
@@ -87,6 +88,17 @@ const param = (c: Ctx, name: string) => {
 const ctxFor = (c: Ctx, _db: Db, orgUuid: string) =>
   loadContext(createDb(c.env.DB_PRIMARY ?? c.env.DB), actorOf(c), orgUuid)
 
+const secretsRevision = async (db: Db, orgUuid: string) => {
+  const [org] = await db
+    .select({
+      revision: schema.organizations.secretsRevisionDate,
+      createdAt: schema.organizations.createdAt,
+    })
+    .from(schema.organizations)
+    .where(eq(schema.organizations.uuid, orgUuid))
+  return org?.revision ?? org?.createdAt ?? 0
+}
+
 /** Read access or 404; write access or 403 (the caller can see it but not change it). */
 function check(rw: Rw, need: 'read' | 'write', what: string) {
   if (!rw.read && !rw.write) throw notFound(what)
@@ -123,7 +135,10 @@ secretsManager.post('/api/organizations/:orgId/projects', async (c) => {
 
 secretsManager.get('/api/organizations/:orgId/projects', async (c) => {
   const db = db_(c)
-  const ctx = await ctxFor(c, db, param(c, 'orgId'))
+  const orgUuid = param(c, 'orgId')
+  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
+  const notModified = await privateEtag(c, ctx, revision, 'organization-projects')
+  if (notModified) return notModified
   const rows = await db
     .select()
     .from(schema.smProjects)
@@ -141,9 +156,14 @@ secretsManager.get('/api/organizations/:orgId/projects', async (c) => {
 secretsManager.get('/api/projects/:id', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'id'))
-  const ctx = await ctxFor(c, db, p.organizationUuid)
+  const [ctx, revision] = await Promise.all([
+    ctxFor(c, db, p.organizationUuid),
+    secretsRevision(db, p.organizationUuid),
+  ])
   const rw = projectAccess(ctx, p.uuid)
   check(rw, 'read', 'Project')
+  const notModified = await privateEtag(c, ctx, revision, `project:${p.uuid}`)
+  if (notModified) return notModified
   // Machine accounts reading a project are recorded (event 2200), as for secrets.
   if (ctx.actor.kind === 'machine') {
     await batch(db, [
@@ -564,15 +584,23 @@ async function secretsWithProjects(db: Db, ctx: SmContext, projectUuid?: string)
 
 secretsManager.get('/api/organizations/:orgId/secrets', async (c) => {
   const db = db_(c)
-  const ctx = await ctxFor(c, db, param(c, 'orgId'))
+  const orgUuid = param(c, 'orgId')
+  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
+  const notModified = await privateEtag(c, ctx, revision, 'organization-secrets')
+  if (notModified) return notModified
   return c.json(await secretsWithProjects(db, ctx))
 })
 
 secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'projectId'))
-  const ctx = await ctxFor(c, db, p.organizationUuid)
+  const [ctx, revision] = await Promise.all([
+    ctxFor(c, db, p.organizationUuid),
+    secretsRevision(db, p.organizationUuid),
+  ])
   check(projectAccess(ctx, p.uuid), 'read', 'Project')
+  const notModified = await privateEtag(c, ctx, revision, `project-secrets:${p.uuid}`)
+  if (notModified) return notModified
   return c.json(await secretsWithProjects(db, ctx, p.uuid))
 })
 
@@ -1363,8 +1391,11 @@ secretsManager.get(
 
 secretsManager.get('/api/organizations/:orgId/sm-counts', async (c) => {
   const db = db_(c)
-  const ctx = await ctxFor(c, db, param(c, 'orgId'))
+  const orgUuid = param(c, 'orgId')
+  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
   requireUser(ctx)
+  const notModified = await privateEtag(c, ctx, revision, 'organization-counts')
+  if (notModified) return notModified
   const projects = await db
     .select({ uuid: schema.smProjects.uuid })
     .from(schema.smProjects)

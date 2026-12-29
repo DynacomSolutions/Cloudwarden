@@ -10,7 +10,7 @@ import { SharedModule } from "../../shared";
 
 import { SmProject } from "./sm-api.service";
 import { toastError, toastSuccess } from "./sm-dialogs";
-import { SmProfileService } from "./sm-profile.service";
+import { ProfileMoveRollbackError, SmProfileService } from "./sm-profile.service";
 import {
   ProfileTier,
   TIER1_PROJECT_NAME,
@@ -305,6 +305,9 @@ export class SmProfileFieldDialogComponent {
       this.ref.close(true);
     } catch (e) {
       toastError(this.toast, e);
+      if (e instanceof ProfileMoveRollbackError && e.needsReload) {
+        this.ref.close(true);
+      }
     } finally {
       this.saving.set(false);
     }

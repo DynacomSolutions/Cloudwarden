@@ -15,7 +15,7 @@ import {
   SmProfileFieldDialogComponent,
   confirmTierDowngrade,
 } from "./sm-profile-field-dialog.component";
-import { SmProfileService } from "./sm-profile.service";
+import { ProfileMoveRollbackError, SmProfileService } from "./sm-profile.service";
 import {
   ProfileFieldRecord,
   ProfileTemplateField,
@@ -605,6 +605,9 @@ export class SmProfilesComponent implements OnInit {
           selectEl.value = rec.tier;
         }
         toastError(this.toast, e);
+        if (e instanceof ProfileMoveRollbackError && e.needsReload) {
+          await this.load();
+        }
       }
     });
   }

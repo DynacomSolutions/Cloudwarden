@@ -194,9 +194,36 @@ export function parseProfileSecretKey(key: string): ParsedProfileKey | null {
   return { entitySlug, fieldKey };
 }
 
+const UNICODE_WS_TRIM_RE =
+  /^[\s\u00A0\u200B-\u200D\uFEFF]+|[\s\u00A0\u200B-\u200D\uFEFF]+$/g;
+
+/** Trims standard and invisible Unicode whitespace from both ends of a string. */
+export function trimUnicodeWhitespace(raw: string | null | undefined): string {
+  return (raw ?? "").replace(UNICODE_WS_TRIM_RE, "");
+}
+
+/** Normalises a project name for collision, reserved-name and lookalike checks. */
+export function normalizeProjectName(name: string | null | undefined): string {
+  return trimUnicodeWhitespace(name).toLowerCase();
+}
+
+/** Normalises a full `profile.<entity>.<field>` key for duplicate detection. */
+export function normalizeProfileKey(key: string): string {
+  const parsed = parseProfileSecretKey(key);
+  if (!parsed) {
+    return trimUnicodeWhitespace(key).toLowerCase();
+  }
+  const entity = normalizeProfileSegment(parsed.entitySlug);
+  const field = normalizeProfileSegment(parsed.fieldKey);
+  if (!entity || !field) {
+    return trimUnicodeWhitespace(key).toLowerCase();
+  }
+  return `${PROFILE_KEY_PREFIX}${entity}.${field}`;
+}
+
 /** Resolves a field's tier from the name of the Secrets Manager project it belongs to. */
 export function tierForProjectName(projectName: string | null | undefined): ProfileTier {
-  const normalized = (projectName ?? "").trim().toLowerCase();
+  const normalized = normalizeProjectName(projectName);
   if (normalized === TIER1_PROJECT_NAME) {
     return "tier1";
   }
@@ -208,7 +235,7 @@ export function tierForProjectName(projectName: string | null | undefined): Prof
 
 /** True when a custom Tier 3 project name collides with a reserved Tier 1 or Tier 2 project name. */
 export function isReservedTierProjectName(name: string | null | undefined): boolean {
-  const normalized = (name ?? "").trim().toLowerCase();
+  const normalized = normalizeProjectName(name);
   return RESERVED_TIER_PROJECT_NAMES.includes(normalized);
 }
 
@@ -225,7 +252,7 @@ export function projectNameForTier(tier: ProfileTier, tier3ProjectName?: string)
   if (tier === "tier2") {
     return TIER2_PROJECT_NAME;
   }
-  const custom = tier3ProjectName?.trim();
+  const custom = trimUnicodeWhitespace(tier3ProjectName);
   if (custom && isReservedTierProjectName(custom)) {
     throw new Error(
       `Project name "${custom}" is reserved for Tier 1 or Tier 2 and cannot be used for Tier 3.`,
@@ -239,10 +266,18 @@ export function shouldMaskTierByDefault(tier: ProfileTier): boolean {
   return tier !== "tier1";
 }
 
-/** Finds a project by case-insensitive exact name. */
+/** Finds all projects matching `name` after trimming Unicode whitespace and lowercasing. */
+export function findProjectsByNormalizedName(
+  projects: readonly SmProject[],
+  name: string,
+): SmProject[] {
+  const target = normalizeProjectName(name);
+  return projects.filter((p) => normalizeProjectName(p.name) === target);
+}
+
+/** Finds a project by normalised name. */
 export function findProjectByName(projects: readonly SmProject[], name: string): SmProject | null {
-  const target = name.trim().toLowerCase();
-  return projects.find((p) => p.name.trim().toLowerCase() === target) ?? null;
+  return findProjectsByNormalizedName(projects, name)[0] ?? null;
 }
 
 /** Maps SM secret list items that follow the `profile.<entity>.<field>` convention into records. */

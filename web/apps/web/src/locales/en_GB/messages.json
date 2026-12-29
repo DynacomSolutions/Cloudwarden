@@ -19857,7 +19857,7 @@
     "message": "Move field to a less restricted tier?"
   },
   "cwProfileDowngradeTierDesc": {
-    "message": "Moving this field from $FROM$ to $TO$ makes it more broadly readable. A new secret will be created without old version history or direct access grants, and the previous secret will be deleted.",
+    "message": "Moving this field from $FROM$ to $TO$ makes it more broadly readable. A new secret will be created without old version history or direct access grants, and the previous secret will be moved to Secrets Manager trash.",
     "placeholders": {
       "from": {
         "content": "$1",
@@ -19870,7 +19870,7 @@
     }
   },
   "cwProfileDowngradeToTier1Desc": {
-    "message": "Moving this field from $FROM$ to $TO$ makes it public and automatically readable by all agents. A new secret will be created without old version history or direct access grants, and the previous secret will be deleted.",
+    "message": "Moving this field from $FROM$ to $TO$ makes it public and automatically readable by all agents. A new secret will be created without old version history or direct access grants, and the previous secret will be moved to Secrets Manager trash.",
     "placeholders": {
       "from": {
         "content": "$1",
@@ -19884,5 +19884,57 @@
   },
   "cwProfileDowngradeConfirm": {
     "message": "Move field"
+  },
+  "cwProfileDuplicateTierProject": {
+    "message": "Multiple Secrets Manager projects match \"$NAME$\". Remove duplicates before saving this profile field.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileLookalikeTierProject": {
+    "message": "Refusing to write to lookalike project \"$ACTUAL$\". Expected exact canonical name \"$EXPECTED$\".",
+    "placeholders": {
+      "actual": {
+        "content": "$1",
+        "example": " owner-only"
+      },
+      "expected": {
+        "content": "$2",
+        "example": "owner-only"
+      }
+    }
+  },
+  "cwProfilePinnedTierProjectMismatch": {
+    "message": "Project \"$NAME$\" changed to a different project ID during this session. Reload and verify access policies before writing.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileProjectAccessCheckFailed": {
+    "message": "Could not verify access policies for project \"$NAME$\". Refusing to write until access can be checked.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileUnexpectedProjectAccess": {
+    "message": "Refusing to write to project \"$NAME$\" because it has unexpected non-admin or machine account write access policies. Verify it was not pre-created and remove unintended write access first.",
+    "placeholders": {
+      "name": {
+        "content": "$1",
+        "example": "owner-profile-gated"
+      }
+    }
+  },
+  "cwProfileMoveRollbackFailed": {
+    "message": "Moving this profile field failed to remove the old copy and could not roll back the new copy. Both copies currently exist; reload and remove the duplicate."
   }
 }

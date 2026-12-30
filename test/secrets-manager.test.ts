@@ -636,6 +636,59 @@ describe('counts', () => {
     expect(counts.secrets).toBeGreaterThan(0)
     expect(counts.serviceAccounts).toBeGreaterThan(0)
   })
+
+  it('keeps all project references and counts each readable live secret once', async () => {
+    const root = `/api/organizations/${orgId}`
+    const one = await member.json(`${root}/projects`, 'POST', { name: enc('first') })
+    const two = await member.json(`${root}/projects`, 'POST', { name: enc('second') })
+    const before = await member.json(`${root}/sm-counts`)
+    const all = await owner.json(`${root}/sm-counts`)
+    const shared = await owner.json(`${root}/secrets`, 'POST', {
+      key: enc('shared'),
+      value: enc('value'),
+      note: '',
+      projectIds: [one.id],
+    })
+    // The write API accepts a single project. Existing rows can have multiple links.
+    await env.DB.prepare(
+      'INSERT INTO sm_secrets_projects (secret_uuid, project_uuid) VALUES (?, ?)',
+    )
+      .bind(shared.id, two.id)
+      .run()
+    await owner.json(`${root}/secrets`, 'POST', {
+      key: enc('hidden'),
+      value: enc('value'),
+      note: '',
+    })
+    await owner.json(`${root}/secrets`, 'POST', {
+      key: enc('unlinked'),
+      value: enc('value'),
+      note: '',
+      accessPoliciesRequests: {
+        userAccessPolicyRequests: [{ granteeId: memberOrgUserId, read: true, write: false }],
+      },
+    })
+    expect((await member.json(`${root}/sm-counts`)).secrets).toBe(before.secrets + 2)
+    expect((await owner.json(`${root}/sm-counts`)).secrets).toBe(all.secrets + 3)
+    for (const p of [one, two]) {
+      const path = `/api/projects/${p.id}`
+      const list = await member.json(`${path}/secrets`)
+      expect(list.secrets).toHaveLength(1)
+      expect(list.secrets[0].id).toBe(shared.id)
+      expect(list.secrets[0].projects.map((x: { id: string }) => x.id).sort()).toEqual(
+        [one.id, two.id].sort(),
+      )
+      expect(await member.json(`${path}/sm-counts`)).toMatchObject({
+        secrets: 1,
+        people: 1,
+        serviceAccounts: 0,
+      })
+    }
+    await owner.json('/api/secrets/delete', 'POST', [shared.id])
+    expect((await member.json(`${root}/sm-counts`)).secrets).toBe(before.secrets + 1)
+    expect((await owner.json(`${root}/sm-counts`)).secrets).toBe(all.secrets + 2)
+    expect((await member.json(`/api/projects/${one.id}/sm-counts`)).secrets).toBe(0)
+  })
 })
 
 describe('security review fixes', () => {
@@ -930,6 +983,8 @@ describe('ES256 access tokens (F-09)', () => {
     )
     expect(grantRes.status).toBe(200)
     const mTok = await machineToken(m)
+    const unsupported = await signAccessJwt(signingEnv, decodeJwt(mTok))
+    expect((await callAs(unsupported, `/api/organizations/${orgId}/projects`)).status).toBe(401)
     const mProjects = await callAs(mTok, `/api/organizations/${orgId}/projects`)
     expect(mProjects.status).toBe(200)
     const mProjectsBody = (await mProjects.json()) as { data: { id: string }[] }
@@ -953,5 +1008,121 @@ describe('ES256 access tokens (F-09)', () => {
     expect((await callAs(esOwnerToken, '/api/projects/delete', 'POST', [project.id])).status).toBe(
       200,
     )
+  })
+})
+
+describe('private validators', () => {
+  async function get(path: string, token: string, tag?: string) {
+    const { default: worker } = await import('../src/index')
+    return worker.fetch(
+      new Request(`${BASE}${path}`, {
+        headers: { Authorization: `Bearer ${token}`, ...(tag ? { 'If-None-Match': tag } : {}) },
+      }),
+      env,
+    )
+  }
+
+  function privateTag(r: Response, status = 200) {
+    expect(r.status).toBe(status)
+    expect(r.headers.get('Cache-Control')).toBe('private, no-cache')
+    expect(r.headers.get('Vary')?.toLowerCase()).toContain('authorization')
+    const tag = r.headers.get('ETag')
+    expect(tag).toMatch(/^W\/"[\w-]{43}"$/)
+    return tag as string
+  }
+
+  it('revalidates private representations and distinguishes callers, variants and resources', async () => {
+    const path = `/api/organizations/${orgId}`
+    const machine = await newMachine('etag')
+    const p = await owner.json(`${path}/projects`, 'POST', { name: enc('etag') })
+    const seen = new Set<string>()
+    for (const url of [
+      `${path}/projects`,
+      `${path}/secrets`,
+      `${path}/sm-counts`,
+      `${path}/service-accounts`,
+      `${path}/service-accounts?includeAccessToSecrets=true`,
+      `/api/projects/${p.id}`,
+      `/api/projects/${p.id}/secrets`,
+      `/api/projects/${p.id}/sm-counts`,
+      `/api/service-accounts/${machine.saId}/sm-counts`,
+      `/api/service-accounts/${machine.saId}/access-tokens`,
+    ]) {
+      const tag = privateTag(await get(url, owner.token))
+      expect(seen.has(tag)).toBe(false)
+      seen.add(tag)
+      const hit = await get(url, owner.token, `"unrelated", ${tag.slice(2)}`)
+      expect(privateTag(hit, 304)).toBe(tag)
+      expect(await hit.text()).toBe('')
+    }
+    const list = `${path}/projects`
+    const ownerTag = privateTag(await get(list, owner.token))
+    expect(privateTag(await get(list, await machineToken(machine), ownerTag))).not.toBe(ownerTag)
+    expect((await get(list, owner.token, '*')).status).toBe(304)
+    for (const denied of [
+      await get(list, outsider.token, ownerTag),
+      await get(list, 'invalid', '*'),
+    ]) {
+      expect([401, 404]).toContain(denied.status)
+      expect(denied.headers.has('ETag')).toBe(false)
+      expect(denied.headers.get('Cache-Control')).toBe('no-store')
+    }
+    const sync = await get(`${path}/secrets/sync`, owner.token, '*')
+    expect(sync.headers.has('ETag')).toBe(false)
+    expect(sync.headers.get('Cache-Control')).toBe('no-store')
+  })
+
+  it('advances counts on service-account writes even when the clock does not advance', async () => {
+    const path = `/api/organizations/${orgId}`
+    const counts = `${path}/sm-counts`
+    const now = Date.now()
+    const { vi } = await import('vitest')
+    const time = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      let tag = privateTag(await get(counts, owner.token))
+      const account = await owner.json(`${path}/service-accounts`, 'POST', { name: enc('counts') })
+      for (const mutation of [
+        async () => {},
+        () => owner.json(`/api/service-accounts/${account.id}`, 'PUT', { name: enc('updated') }),
+        () => owner.json('/api/service-accounts/delete', 'POST', [account.id]),
+      ]) {
+        await mutation()
+        const next = privateTag(await get(counts, owner.token, tag))
+        expect(next).not.toBe(tag)
+        tag = next
+      }
+    } finally {
+      time.mockRestore()
+    }
+  })
+
+  it('checks token revocation, changes grants and records machine event 2200 even on 304', async () => {
+    const m = await newMachine('scope')
+    const token = await machineToken(m)
+    const list = `/api/organizations/${orgId}/projects`
+    const p = await owner.json(list, 'POST', { name: enc('scoped') })
+    const project = `/api/projects/${p.id}`
+    const grant = (read: boolean) =>
+      owner.json(`${project}/access-policies/service-accounts`, 'PUT', {
+        serviceAccountAccessPolicyRequests: read ? [{ granteeId: m.saId, read, write: false }] : [],
+      })
+    const before = privateTag(await get(list, token))
+    expect(privateTag(await get(list, token, before), 304)).toBe(before)
+    await grant(true)
+    const after = privateTag(await get(list, token, before))
+    expect(after).not.toBe(before)
+    const tag = privateTag(await get(project, token))
+    expect(privateTag(await get(project, token, tag), 304)).toBe(tag)
+    const events = await owner.json(`/api/organization/${orgId}/projects/${p.id}/events`)
+    expect(events.data.filter((e: { type: number }) => e.type === 2200)).toHaveLength(2)
+    await grant(false)
+    expect((await get(project, token, tag)).status).toBe(404)
+    const latest = privateTag(await get(list, token, after))
+    expect(latest).not.toBe(after)
+    const tokens = `/api/service-accounts/${m.saId}/access-tokens`
+    const tokensTag = privateTag(await get(tokens, owner.token))
+    await owner.call(`${tokens}/revoke`, 'POST', { ids: [m.tokenId] })
+    expect(privateTag(await get(tokens, owner.token, tokensTag))).not.toBe(tokensTag)
+    expect((await get(list, token, latest)).status).toBe(401)
   })
 })

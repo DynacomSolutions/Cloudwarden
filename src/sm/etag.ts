@@ -1,50 +1,53 @@
 import type { Context } from 'hono'
 import { sha256B64u } from '../auth/crypto'
-import type { Env } from '../env'
+import type { Env, SmActor } from '../env'
 import type { SmContext } from './access'
 
+type Machine = Extract<SmActor, { kind: 'machine' }>
+
+const grants = (map: SmContext['projects']) =>
+  [...map].sort(([a], [b]) => a.localeCompare(b)).map(([id, rw]) => [id, rw.read, rw.write])
+
 /**
- * Adds a caller-scoped validator to a private Secrets Manager response.
- * The organisation revision invalidates the tag after any Secrets Manager write, while the
- * actor and policy scope prevent one caller's representation from matching another caller's.
+ * Machine policies are direct grants. Their writes commit with the organisation revision.
+ * Membership and group grants can change independently, so member validators also bind the
+ * effective access maps. Only call after the live token and resource checks have passed.
  */
 export async function privateEtag(
   c: Context<Env>,
-  ctx: SmContext,
-  revision: number,
+  scope: SmContext | Machine,
   resource: string,
 ): Promise<Response | null> {
-  const actor =
-    ctx.actor.kind === 'machine'
-      ? `machine:${ctx.actor.serviceAccountUuid}`
-      : `user:${ctx.actor.user.uuid}`
-  const policy = (
-    map: SmContext['projects'] | SmContext['secrets'] | SmContext['serviceAccounts'],
-  ) =>
-    [...map.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([id, rw]) => `${id}:${rw.read ? 1 : 0}${rw.write ? 1 : 0}`)
-      .join(',')
-  const scope = [
-    actor,
-    ctx.memberUuid ?? '',
-    ctx.serviceAccountUuid ?? '',
-    ctx.admin ? 'admin' : 'member',
-    policy(ctx.projects),
-    policy(ctx.secrets),
-    policy(ctx.serviceAccounts),
-  ].join('|')
-  const digest = await sha256B64u(`${ctx.orgUuid}|${revision}|${resource}|${scope}`)
+  if (scope.revision === undefined) return null
+  const actor = 'actor' in scope ? scope.actor : scope
+  const identity =
+    actor.kind === 'machine'
+      ? [actor.organizationUuid, actor.serviceAccountUuid, actor.accessTokenUuid]
+      : [actor.user.uuid]
+  const member =
+    'actor' in scope && scope.actor.kind === 'user'
+      ? [
+          scope.orgUuid,
+          scope.memberUuid,
+          scope.admin,
+          grants(scope.projects),
+          grants(scope.secrets),
+          grants(scope.serviceAccounts),
+        ]
+      : null
+  const digest = await sha256B64u(
+    JSON.stringify([resource, scope.revision, actor.kind, identity, member]),
+  )
   const etag = `W/"${digest}"`
-  c.header('ETag', etag)
-  c.header('Cache-Control', 'private, no-cache')
-  c.header('Vary', 'Authorization')
-
+  c.set('privateEtag', etag)
   const supplied = c.req.header('If-None-Match')
   if (!supplied) return null
-  const matches = supplied.split(',').some((value) => {
-    const candidate = value.trim()
-    return candidate === '*' || candidate === etag || candidate === etag.slice(2)
-  })
+  // Weak comparison for GET/HEAD. The wildcard is valid only as the entire field value.
+  const matches =
+    supplied.trim() === '*' ||
+    supplied.split(',').some((value) => {
+      const candidate = value.trim()
+      return candidate === etag || candidate === etag.slice(2)
+    })
   return matches ? c.body(null, 304) : null
 }

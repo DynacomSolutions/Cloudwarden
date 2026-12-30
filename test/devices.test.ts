@@ -1,6 +1,9 @@
 import { SELF } from 'cloudflare:test'
+import { env } from 'cloudflare:workers'
 import { expect, it } from 'vitest'
 import { toB64u, utf8 } from '../src/auth/crypto'
+import { newDeviceState } from '../src/auth/new-device'
+import { createDb } from '../src/db'
 import { authed, BASE, createSession, form, login, registerUser } from './helpers'
 
 const known = (email: string, id: string) =>
@@ -25,9 +28,33 @@ it('registers a device on login and lists it', async () => {
 
 it('re-login from the same device updates it instead of duplicating', async () => {
   const s = await createSession('dup2@example.com')
-  await login('dup2@example.com')
+  const second = await login('dup2@example.com')
+  const { refresh_token } = (await second.json()) as { refresh_token: string }
+  expect(refresh_token.split('.')[0]).toBe(s.refresh_token.split('.')[0])
+  expect(refresh_token).not.toBe(s.refresh_token)
+  expect(
+    (await form('/identity/connect/token', { grant_type: 'refresh_token', refresh_token })).status,
+  ).toBe(200)
   const body = (await (await authed('/api/devices', s.access_token)).json()) as any
   expect(body.data).toHaveLength(1)
+})
+
+it('distinguishes first, known and additional devices within the same account', async () => {
+  await createSession('separate@example.com')
+  const email = 'device-state@example.com'
+  await registerUser(email)
+  const uuid = await env.DB.prepare('SELECT uuid FROM users WHERE email = ?')
+    .bind(email)
+    .first<string>('uuid')
+  if (!uuid) throw new Error('Missing test user')
+  const state = (id: string) => newDeviceState(createDb(env.DB), uuid, id)
+  expect(await state('device-1')).toEqual({ isNew: true, hasOthers: false })
+  expect((await login(email)).status).toBe(200)
+  expect(await state('device-1')).toEqual({ isNew: false, hasOthers: false })
+  expect(await state('device-2')).toEqual({ isNew: true, hasOthers: true })
+  expect((await login(email, undefined, { deviceIdentifier: 'device-2' })).status).toBe(200)
+  expect(await state('device-1')).toEqual({ isNew: false, hasOthers: true })
+  expect(await state('device-2')).toEqual({ isNew: false, hasOthers: true })
 })
 
 it('same device identifier can belong to two users', async () => {

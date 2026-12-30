@@ -86,22 +86,17 @@ export async function viewUserSecret(
   return opened.value
 }
 
-/** Encrypts every remaining plain value. D1 cannot do this in SQL, so reads and the backup export do. */
-export async function sealLegacyUserSecrets(env: Bindings): Promise<void> {
-  const { results } = await env.DB.prepare(
-    "SELECT uuid, api_key, totp_recover FROM users WHERE (api_key IS NOT NULL AND api_key NOT LIKE 'v1.%') OR (totp_recover IS NOT NULL AND totp_recover NOT LIKE 'v1.%')",
-  ).all<{ uuid: string; api_key: string | null; totp_recover: string | null }>()
-  for (const r of results) {
-    for (const [kind, stored] of [
-      ['api-key', r.api_key],
-      ['recovery-code', r.totp_recover],
-    ] as const) {
-      if (stored && !isSealed(stored))
-        await resealIfNeeded(env, r.uuid, kind, stored, {
-          value: stored,
-          legacy: true,
-          stale: false,
-        })
-    }
+/** Seal the legacy fields in a single export row, without a second scan of the users table. */
+export async function sealBackupUserSecrets(
+  env: Bindings,
+  uuid: string,
+  apiKey: string | null,
+  recoveryCode: string | null,
+) {
+  const protect = (kind: UserSecretKind, value: string | null) =>
+    value && !isSealed(value) ? sealUserSecret(env, uuid, kind, value) : value
+  return {
+    api_key: await protect('api-key', apiKey),
+    totp_recover: await protect('recovery-code', recoveryCode),
   }
 }

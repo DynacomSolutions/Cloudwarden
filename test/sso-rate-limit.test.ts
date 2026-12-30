@@ -50,7 +50,7 @@ describe('sso rate limit setting API', () => {
   })
 
   it('reports the effective default: 20 with the binding, 30 without', async () => {
-    const call = await person(true)
+    const _call = await person(true)
     expect(
       (await ssoRateLimitView({ ...env, LOGIN_LIMITER: undefined } as any)).ssoRateLimitPerMinute,
     ).toBe(30)

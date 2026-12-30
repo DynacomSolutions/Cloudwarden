@@ -22,12 +22,12 @@ export type Policy = typeof schema.smAccessPolicies.$inferSelect
 /** The caller inside one organisation, with every access policy that names them. */
 export interface SmContext {
   orgUuid: string
+  revision: number | undefined
   actor: SmActor
   /** Owners and admins with Secrets Manager access see and change everything. */
   admin: boolean
   /** The caller's membership (users only). */
   memberUuid: string | null
-  groupUuids: string[]
   serviceAccountUuid: string | null
   projects: Map<string, Rw>
   secrets: Map<string, Rw>
@@ -56,10 +56,10 @@ export function requireUser(ctx: SmContext) {
 export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Promise<SmContext> {
   const ctx: SmContext = {
     orgUuid,
+    revision: actor.kind === 'machine' ? actor.revision : undefined,
     actor,
     admin: false,
     memberUuid: null,
-    groupUuids: [],
     serviceAccountUuid: null,
     projects: new Map(),
     secrets: new Map(),
@@ -73,28 +73,38 @@ export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Prom
   } else {
     const uo = schema.usersOrganizations
     const [m] = await db
-      .select()
+      .select({
+        uuid: uo.uuid,
+        status: uo.status,
+        accessSecretsManager: uo.accessSecretsManager,
+        atype: uo.atype,
+        revision: schema.organizations.secretsRevisionDate,
+        createdAt: schema.organizations.createdAt,
+      })
       .from(uo)
+      .innerJoin(schema.organizations, eq(schema.organizations.uuid, uo.organizationUuid))
       .where(and(eq(uo.userUuid, actor.user.uuid), eq(uo.organizationUuid, orgUuid)))
       .limit(1)
     if (!m || m.status !== Status.Confirmed || !m.accessSecretsManager) {
       throw notFound('Organization')
     }
     ctx.memberUuid = m.uuid
+    ctx.revision = m.revision ?? m.createdAt
     ctx.admin = m.atype === Role.Owner || m.atype === Role.Admin
-    const groups = await db
-      .select({ g: schema.groupsUsers.groupUuid })
-      .from(schema.groupsUsers)
-      .where(eq(schema.groupsUsers.organizationUserUuid, m.uuid))
-    ctx.groupUuids = groups.map((g) => g.g)
     grantees.push(eq(schema.smAccessPolicies.organizationUserUuid, m.uuid))
-    if (ctx.groupUuids.length) {
-      grantees.push(inArray(schema.smAccessPolicies.groupUuid, ctx.groupUuids))
-    }
+    // A subquery avoids one round trip and one bound parameter per membership.
+    grantees.push(inArray(schema.smAccessPolicies.groupUuid, memberGroups(db, m.uuid)))
   }
   if (ctx.admin) return ctx
+  const grants = schema.smAccessPolicies
   const rows = await db
-    .select()
+    .select({
+      grantedProjectUuid: grants.grantedProjectUuid,
+      grantedSecretUuid: grants.grantedSecretUuid,
+      grantedServiceAccountUuid: grants.grantedServiceAccountUuid,
+      read: grants.read,
+      write: grants.write,
+    })
     .from(schema.smAccessPolicies)
     .where(and(eq(schema.smAccessPolicies.organizationUuid, orgUuid), or(...grantees)))
   for (const p of rows) {
@@ -112,6 +122,12 @@ export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Prom
   }
   return ctx
 }
+
+export const memberGroups = (db: Db, memberUuid: string) =>
+  db
+    .select({ id: schema.groupsUsers.groupUuid })
+    .from(schema.groupsUsers)
+    .where(eq(schema.groupsUsers.organizationUserUuid, memberUuid))
 
 export const projectAccess = (ctx: SmContext, projectUuid: string): Rw =>
   ctx.admin ? FULL : (ctx.projects.get(projectUuid) ?? NONE)
@@ -157,7 +173,9 @@ export const bumpSecretsRevision = (db: Db, orgUuid: string, now: number) =>
   db
     .update(schema.organizations)
     .set({
-      secretsRevisionDate: sql`max(coalesce(${schema.organizations.secretsRevisionDate}, 0), ${now})`,
+      // Date.now() can repeat inside one D1 batch. Advance at least one millisecond so every
+      // committed write invalidates an earlier validator, even when two writes share a clock tick.
+      secretsRevisionDate: sql`max(coalesce(${schema.organizations.secretsRevisionDate}, ${schema.organizations.createdAt}, 0) + 1, ${now})`,
     })
     .where(eq(schema.organizations.uuid, orgUuid))
 

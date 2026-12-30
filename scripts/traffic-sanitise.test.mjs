@@ -42,7 +42,7 @@ test('treats the registration authentication hash like the login password', () =
 })
 
 test('replaces the push token a mobile app registers for its device', () => {
-  const token = 'fakeFcmInstanceId0000:APA91b' + '0'.repeat(58)
+  const token = `fakeFcmInstanceId0000:APA91b${'0'.repeat(58)}`
   const out = createSanitiser().value({ pushToken: token })
   assert.equal(out.pushToken, '__PUSHTOKEN__')
   assert.deepEqual(

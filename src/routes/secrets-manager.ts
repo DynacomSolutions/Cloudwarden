@@ -1,7 +1,7 @@
 // Secrets Manager API (TASKS #220): projects, secrets, machine accounts, access tokens, access
 // policies, counts and events. Paths and shapes are documented under the `secrets-manager` tag in
 // docs/api/openapi.yaml; the access model is in docs/secrets-manager.md.
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
+import { and, count, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -20,6 +20,7 @@ import {
   creatorPolicy,
   forbidden,
   loadContext,
+  memberGroups,
   notFound,
   type Policy,
   projectAccess,
@@ -77,26 +78,30 @@ const idList = z.array(z.string()).min(1).max(MAX_BULK)
 const policyRequest = z.object({ granteeId: z.string(), read: z.boolean(), write: z.boolean() })
 const policyList = z.array(policyRequest).max(MAX_BULK).nullish()
 
-const db_ = (c: Ctx) => createDb(c.env.DB)
+// A validator read from the primary must never describe an older replica body.
+const db_ = (c: Ctx) => createDb(c.env.DB_PRIMARY ?? c.env.DB)
 const param = (c: Ctx, name: string) => {
   const v = c.req.param(name) ?? ''
   if (!isUuid(v)) throw notFound()
   return v.toLowerCase()
 }
-// Membership, SM access and policies decide access, so they are always read from the primary
-// (docs/d1-sessions.md), whatever handle the route uses for its own reads.
-const ctxFor = (c: Ctx, _db: Db, orgUuid: string) =>
-  loadContext(createDb(c.env.DB_PRIMARY ?? c.env.DB), actorOf(c), orgUuid)
+const ctxFor = (c: Ctx, db: Db, orgUuid: string) => loadContext(db, actorOf(c), orgUuid)
 
-const secretsRevision = async (db: Db, orgUuid: string) => {
-  const [org] = await db
-    .select({
-      revision: schema.organizations.secretsRevisionDate,
-      createdAt: schema.organizations.createdAt,
-    })
-    .from(schema.organizations)
-    .where(eq(schema.organizations.uuid, orgUuid))
-  return org?.revision ?? org?.createdAt ?? 0
+/** Only these two lists are available to every live machine in its own organisation, even
+ * with zero grants. A match avoids reading any policies or materialising the list. */
+async function listContext(
+  c: Ctx,
+  db: Db,
+  resource: 'organization-projects' | 'organization-secrets',
+) {
+  const orgUuid = param(c, 'orgId')
+  const actor = actorOf(c)
+  if (actor.kind === 'machine') {
+    if (actor.organizationUuid !== orgUuid) throw notFound('Organization')
+    return (await privateEtag(c, actor, resource)) ?? loadContext(db, actor, orgUuid)
+  }
+  const ctx = await loadContext(db, actor, orgUuid)
+  return (await privateEtag(c, ctx, resource)) ?? ctx
 }
 
 /** Read access or 404; write access or 403 (the caller can see it but not change it). */
@@ -135,10 +140,8 @@ secretsManager.post('/api/organizations/:orgId/projects', async (c) => {
 
 secretsManager.get('/api/organizations/:orgId/projects', async (c) => {
   const db = db_(c)
-  const orgUuid = param(c, 'orgId')
-  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
-  const notModified = await privateEtag(c, ctx, revision, 'organization-projects')
-  if (notModified) return notModified
+  const ctx = await listContext(c, db, 'organization-projects')
+  if (ctx instanceof Response) return ctx
   const rows = await db
     .select()
     .from(schema.smProjects)
@@ -155,26 +158,30 @@ secretsManager.get('/api/organizations/:orgId/projects', async (c) => {
 
 secretsManager.get('/api/projects/:id', async (c) => {
   const db = db_(c)
-  const p = await findProject(db, param(c, 'id'))
-  const [ctx, revision] = await Promise.all([
-    ctxFor(c, db, p.organizationUuid),
-    secretsRevision(db, p.organizationUuid),
-  ])
-  const rw = projectAccess(ctx, p.uuid)
+  const id = param(c, 'id')
+  const [scope] = await db
+    .select({ organizationUuid: schema.smProjects.organizationUuid })
+    .from(schema.smProjects)
+    .where(eq(schema.smProjects.uuid, id))
+  if (!scope) throw notFound('Project')
+  const ctx = await ctxFor(c, db, scope.organizationUuid)
+  const rw = projectAccess(ctx, id)
   check(rw, 'read', 'Project')
-  const notModified = await privateEtag(c, ctx, revision, `project:${p.uuid}`)
-  if (notModified) return notModified
+  const notModified = await privateEtag(c, ctx, `project:${id}`)
   // Machine accounts reading a project are recorded (event 2200), as for secrets.
   if (ctx.actor.kind === 'machine') {
     await batch(db, [
       eventStatement(db, c, {
         type: EventType.ProjectRetrieved,
         organizationUuid: ctx.orgUuid,
-        projectUuid: p.uuid,
+        projectUuid: id,
         ...actorEventFields(ctx),
       }),
     ])
   }
+  if (notModified) return notModified
+  const p = await findProject(db, id)
+  if (p.organizationUuid !== ctx.orgUuid) throw notFound('Project')
   return c.json(projectJson(p, rw))
 })
 
@@ -492,20 +499,14 @@ async function secretResponse(db: Db, ctx: SmContext, s: Secret) {
   )
 }
 
-/** Secrets of the organisation the caller can read, each with its projects and access. */
-async function readableSecrets(db: Db, ctx: SmContext, only?: string[]) {
-  const rows = only
-    ? await inChunks(only, (part) =>
-        db.select().from(schema.smSecrets).where(inArray(schema.smSecrets.uuid, part)),
-      )
-    : await db
-        .select()
-        .from(schema.smSecrets)
-        .where(eq(schema.smSecrets.organizationUuid, ctx.orgUuid))
-  const projects = await projectsOfSecrets(
-    db,
-    rows.map((s) => s.uuid),
-  )
+const liveSecrets = (orgUuid: string) =>
+  and(eq(schema.smSecrets.organizationUuid, orgUuid), isNull(schema.smSecrets.deletedAt))
+
+function readableRows<T extends Pick<Secret, 'uuid' | 'organizationUuid' | 'deletedAt'>>(
+  ctx: SmContext,
+  rows: T[],
+  projects: Map<string, ProjectRef[]>,
+) {
   return rows
     .filter((s) => s.organizationUuid === ctx.orgUuid && s.deletedAt === null)
     .map((s) => {
@@ -521,6 +522,16 @@ async function readableSecrets(db: Db, ctx: SmContext, only?: string[]) {
       }
     })
     .filter((x) => x.rw.read)
+}
+
+/** The full value is needed by sync and export only. */
+async function readableSecrets(db: Db, ctx: SmContext) {
+  const rows = await db.select().from(schema.smSecrets).where(liveSecrets(ctx.orgUuid))
+  const projects = await projectsOfSecrets(
+    db,
+    rows.map((s) => s.uuid),
+  )
+  return readableRows(ctx, rows, projects)
 }
 
 /** Machine accounts reading secret values are recorded (event 2100). */
@@ -542,13 +553,8 @@ async function recordRetrieval(c: Ctx, db: Db, ctx: SmContext, secrets: { uuid: 
 secretsManager.get('/api/organizations/:orgId/secrets/sync', async (c) => {
   const db = db_(c)
   const ctx = await ctxFor(c, db, param(c, 'orgId'))
-  const [org] = await db
-    .select()
-    .from(schema.organizations)
-    .where(eq(schema.organizations.uuid, ctx.orgUuid))
   const last = Date.parse(c.req.query('lastSyncedDate') ?? '')
-  const revision = org?.secretsRevisionDate ?? org?.createdAt ?? 0
-  if (Number.isFinite(last) && revision <= last) {
+  if (Number.isFinite(last) && ctx.revision !== undefined && ctx.revision <= last) {
     return c.json({ object: 'secretsSync', hasChanges: false, secrets: null })
   }
   const rows = await readableSecrets(db, ctx)
@@ -567,12 +573,51 @@ secretsManager.get('/api/organizations/:orgId/secrets/sync', async (c) => {
 
 /** `SecretWithProjectsListResponseModel`: secrets without values, plus the readable projects. */
 async function secretsWithProjects(db: Db, ctx: SmContext, projectUuid?: string) {
-  let rows = await readableSecrets(db, ctx)
-  if (projectUuid) rows = rows.filter((r) => r.projects.some((p) => p.id === projectUuid))
-  const projects = await db
-    .select()
-    .from(schema.smProjects)
-    .where(eq(schema.smProjects.organizationUuid, ctx.orgUuid))
+  // Project names are returned once. The list never needs encrypted values or notes.
+  const s = schema.smSecrets
+  const links = schema.smSecretsProjects
+  const p = schema.smProjects
+  // Apply the same selection to the secrets and their links. Constrain secret IDs, not
+  // the returned links, so a secret in several projects keeps all its project references.
+  const selected = and(
+    liveSecrets(ctx.orgUuid),
+    projectUuid
+      ? inArray(
+          s.uuid,
+          db.select({ id: links.secretUuid }).from(links).where(eq(links.projectUuid, projectUuid)),
+        )
+      : undefined,
+  )
+  const [secrets, projectLinks, projects] = await db.batch([
+    db
+      .select({
+        uuid: s.uuid,
+        organizationUuid: s.organizationUuid,
+        key: s.key,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        deletedAt: s.deletedAt,
+      })
+      .from(s)
+      .where(selected),
+    db
+      .select({ secret: links.secretUuid, project: links.projectUuid })
+      .from(links)
+      .innerJoin(s, eq(s.uuid, links.secretUuid))
+      .where(selected),
+    db.select({ uuid: p.uuid, name: p.name }).from(p).where(eq(p.organizationUuid, ctx.orgUuid)),
+  ])
+  const names = new Map(projects.map((p) => [p.uuid, p.name]))
+  const refs = new Map<string, ProjectRef[]>()
+  for (const { secret, project } of projectLinks) {
+    const name = names.get(project)
+    if (name === undefined) continue
+    const ref = { id: project, name }
+    const existing = refs.get(secret)
+    if (existing) existing.push(ref)
+    else refs.set(secret, [ref])
+  }
+  const rows = readableRows(ctx, secrets, refs)
   return {
     object: 'SecretsWithProjectsList',
     secrets: rows.map((r) => secretListJson(r.s, r.projects, r.rw)),
@@ -584,22 +629,17 @@ async function secretsWithProjects(db: Db, ctx: SmContext, projectUuid?: string)
 
 secretsManager.get('/api/organizations/:orgId/secrets', async (c) => {
   const db = db_(c)
-  const orgUuid = param(c, 'orgId')
-  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
-  const notModified = await privateEtag(c, ctx, revision, 'organization-secrets')
-  if (notModified) return notModified
+  const ctx = await listContext(c, db, 'organization-secrets')
+  if (ctx instanceof Response) return ctx
   return c.json(await secretsWithProjects(db, ctx))
 })
 
 secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'projectId'))
-  const [ctx, revision] = await Promise.all([
-    ctxFor(c, db, p.organizationUuid),
-    secretsRevision(db, p.organizationUuid),
-  ])
+  const ctx = await ctxFor(c, db, p.organizationUuid)
   check(projectAccess(ctx, p.uuid), 'read', 'Project')
-  const notModified = await privateEtag(c, ctx, revision, `project-secrets:${p.uuid}`)
+  const notModified = await privateEtag(c, ctx, `project-secrets:${p.uuid}`)
   if (notModified) return notModified
   return c.json(await secretsWithProjects(db, ctx, p.uuid))
 })
@@ -616,7 +656,7 @@ secretsManager.post('/api/secrets/get-by-ids', async (c) => {
   // One organisation per request, like the SDK sends; anything missing or unreadable is a 404.
   if (rows.length !== uuids.length || orgs.length !== 1) throw notFound('Secret')
   const ctx = await ctxFor(c, db, orgs[0] as string)
-  const readable = await readableSecrets(db, ctx, uuids)
+  const readable = readableRows(ctx, rows, await projectsOfSecrets(db, uuids))
   if (readable.length !== uuids.length) throw notFound('Secret')
   await recordRetrieval(
     c,
@@ -789,6 +829,7 @@ secretsManager.post('/api/organizations/:orgId/service-accounts', async (c) => {
       updatedAt: now,
     }),
     ...creatorPolicy(db, ctx, { serviceAccount: uuid }, now),
+    bumpSecretsRevision(db, ctx.orgUuid, now),
     eventStatement(db, c, {
       type: EventType.ServiceAccountCreated,
       organizationUuid: ctx.orgUuid,
@@ -802,13 +843,15 @@ secretsManager.get('/api/organizations/:orgId/service-accounts', async (c) => {
   const db = db_(c)
   const ctx = await ctxFor(c, db, param(c, 'orgId'))
   requireUser(ctx)
+  const include = c.req.query('includeAccessToSecrets') === 'true'
+  const notModified = await privateEtag(c, ctx, `service-accounts:${include}`)
+  if (notModified) return notModified
   const rows = (
     await db
       .select()
       .from(schema.smServiceAccounts)
       .where(eq(schema.smServiceAccounts.organizationUuid, ctx.orgUuid))
   ).filter((sa) => serviceAccountAccess(ctx, sa.uuid).read)
-  const include = c.req.query('includeAccessToSecrets') === 'true'
   const counts = include
     ? await accessToSecrets(
         db,
@@ -882,9 +925,18 @@ secretsManager.put('/api/service-accounts/:id', async (c) => {
 
 secretsManager.get('/api/service-accounts/:id/access-tokens', async (c) => {
   const db = db_(c)
-  const { sa } = await serviceAccountFor(c, db, 'write')
+  const { sa, ctx } = await serviceAccountFor(c, db, 'write')
+  const notModified = await privateEtag(c, ctx, `service-account-tokens:${sa.uuid}`)
+  if (notModified) return notModified
+  const t = schema.smAccessTokens
   const rows = await db
-    .select()
+    .select({
+      uuid: t.uuid,
+      name: t.name,
+      expiresAt: t.expiresAt,
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt,
+    })
     .from(schema.smAccessTokens)
     .where(eq(schema.smAccessTokens.serviceAccountUuid, sa.uuid))
   return c.json(list(rows.map(accessTokenJson)))
@@ -941,28 +993,21 @@ secretsManager.post('/api/service-accounts/:id/access-tokens', async (c) => {
   const now = Date.now()
   const uuid = crypto.randomUUID()
   const clientSecret = newClientSecret()
-  await db.insert(schema.smAccessTokens).values({
-    uuid,
-    serviceAccountUuid: sa.uuid,
-    name: body.name,
-    clientSecretHash: await sha256B64u(clientSecret),
-    encryptedPayload: body.encryptedPayload,
-    key: body.key,
-    expiresAt,
-    createdAt: now,
-    updatedAt: now,
-  })
-  const t = accessTokenJson({
-    uuid,
-    serviceAccountUuid: sa.uuid,
-    name: body.name,
-    clientSecretHash: '',
-    encryptedPayload: '',
-    key: '',
-    expiresAt,
-    createdAt: now,
-    updatedAt: now,
-  })
+  await batch(db, [
+    db.insert(schema.smAccessTokens).values({
+      uuid,
+      serviceAccountUuid: sa.uuid,
+      name: body.name,
+      clientSecretHash: await sha256B64u(clientSecret),
+      encryptedPayload: body.encryptedPayload,
+      key: body.key,
+      expiresAt,
+      createdAt: now,
+      updatedAt: now,
+    }),
+    bumpSecretsRevision(db, ctx.orgUuid, now),
+  ])
+  const t = accessTokenJson({ uuid, name: body.name, expiresAt, createdAt: now, updatedAt: now })
   // The client secret is shown once; only its hash is stored.
   return c.json({
     object: 'accessTokenCreation',
@@ -978,12 +1023,11 @@ secretsManager.post('/api/service-accounts/:id/access-tokens', async (c) => {
 secretsManager.post('/api/service-accounts/:id/access-tokens/revoke', async (c) => {
   const { ids } = await parseBody(c, z.object({ ids: idList }))
   const db = db_(c)
-  const { sa } = await serviceAccountFor(c, db, 'write')
+  const { sa, ctx } = await serviceAccountFor(c, db, 'write')
   const uuids = [...new Set(ids.filter(isUuid).map((s) => s.toLowerCase()))]
   if (uuids.length) {
-    await batch(
-      db,
-      chunk(uuids).map((part) =>
+    await batch(db, [
+      ...chunk(uuids).map((part) =>
         db
           .delete(schema.smAccessTokens)
           .where(
@@ -993,7 +1037,8 @@ secretsManager.post('/api/service-accounts/:id/access-tokens/revoke', async (c) 
             ),
           ),
       ),
-    )
+      bumpSecretsRevision(db, ctx.orgUuid, Date.now()),
+    ])
   }
   return c.body(null, 200)
 })
@@ -1028,6 +1073,7 @@ async function policiesOn(db: Db, orgUuid: string, granted: Granted) {
 async function peoplePoliciesJson(db: Db, ctx: SmContext, policies: Policy[], object: string) {
   const members = await memberNames(db, ctx.orgUuid)
   const groups = await groupNames(db, ctx.orgUuid)
+  const mine = await callerGroups(db, ctx)
   return {
     object,
     userAccessPolicies: policies
@@ -1048,7 +1094,7 @@ async function peoplePoliciesJson(db: Db, ctx: SmContext, policies: Policy[], ob
         write: p.write,
         groupId: p.groupUuid,
         groupName: groups.get(p.groupUuid as string) ?? null,
-        currentUserInGroup: ctx.groupUuids.includes(p.groupUuid as string),
+        currentUserInGroup: mine.has(p.groupUuid as string),
       })),
   }
 }
@@ -1209,6 +1255,7 @@ secretsManager.put('/api/service-accounts/:id/access-policies/people', async (c)
     ),
     ...groups.added.map((id) => ev(EventType.ServiceAccountGroupAdded, 'groupUuid', id)),
     ...groups.removed.map((id) => ev(EventType.ServiceAccountGroupRemoved, 'groupUuid', id)),
+    bumpSecretsRevision(db, ctx.orgUuid, now),
   ])
   const policies = await policiesOn(db, ctx.orgUuid, { serviceAccount: sa.uuid })
   return c.json(await peoplePoliciesJson(db, ctx, policies, 'serviceAccountPeopleAccessPolicies'))
@@ -1306,6 +1353,11 @@ secretsManager.put('/api/service-accounts/:id/granted-policies', async (c) => {
 
 // ----- potential grantees -----
 
+async function callerGroups(db: Db, ctx: SmContext) {
+  const rows = ctx.memberUuid ? await memberGroups(db, ctx.memberUuid) : []
+  return new Set(rows.map((r) => r.id))
+}
+
 const grantee = (
   id: string,
   name: string | null,
@@ -1331,6 +1383,7 @@ secretsManager.get(
       (r) => r.m.accessSecretsManager && r.m.status === Status.Confirmed,
     )
     const groups = await groupNames(db, ctx.orgUuid)
+    const mine = await callerGroups(db, ctx)
     return c.json(
       list([
         ...members.map((r) =>
@@ -1340,7 +1393,7 @@ secretsManager.get(
           }),
         ),
         ...[...groups].map(([id, name]) =>
-          grantee(id, name, 'group', { currentUserInGroup: ctx.groupUuids.includes(id) }),
+          grantee(id, name, 'group', { currentUserInGroup: mine.has(id) }),
         ),
       ]),
     )
@@ -1392,22 +1445,45 @@ secretsManager.get(
 secretsManager.get('/api/organizations/:orgId/sm-counts', async (c) => {
   const db = db_(c)
   const orgUuid = param(c, 'orgId')
-  const [ctx, revision] = await Promise.all([ctxFor(c, db, orgUuid), secretsRevision(db, orgUuid)])
+  const ctx = await ctxFor(c, db, orgUuid)
   requireUser(ctx)
-  const notModified = await privateEtag(c, ctx, revision, 'organization-counts')
+  const notModified = await privateEtag(c, ctx, 'organization-counts')
   if (notModified) return notModified
-  const projects = await db
-    .select({ uuid: schema.smProjects.uuid })
-    .from(schema.smProjects)
-    .where(eq(schema.smProjects.organizationUuid, ctx.orgUuid))
-  const sas = await db
-    .select({ uuid: schema.smServiceAccounts.uuid })
-    .from(schema.smServiceAccounts)
-    .where(eq(schema.smServiceAccounts.organizationUuid, ctx.orgUuid))
+  const p = schema.smProjects
+  const sa = schema.smServiceAccounts
+  const s = schema.smSecrets
+  const links = schema.smSecretsProjects
+  if (ctx.admin) {
+    const [projects, secrets, accounts] = await db.batch([
+      db.select({ n: count() }).from(p).where(eq(p.organizationUuid, orgUuid)),
+      db.select({ n: count() }).from(s).where(liveSecrets(orgUuid)),
+      db.select({ n: count() }).from(sa).where(eq(sa.organizationUuid, orgUuid)),
+    ])
+    return c.json({
+      object: 'organizationCounts',
+      projects: projects[0]?.n ?? 0,
+      secrets: secrets[0]?.n ?? 0,
+      serviceAccounts: accounts[0]?.n ?? 0,
+    })
+  }
+  // Include unlinked direct grants. Count a secret once even when several grants apply.
+  const [projects, sas, rows] = await db.batch([
+    db.select({ uuid: p.uuid }).from(p).where(eq(p.organizationUuid, orgUuid)),
+    db.select({ uuid: sa.uuid }).from(sa).where(eq(sa.organizationUuid, orgUuid)),
+    db
+      .select({ id: s.uuid, project: links.projectUuid })
+      .from(s)
+      .leftJoin(links, eq(links.secretUuid, s.uuid))
+      .where(liveSecrets(orgUuid)),
+  ])
+  const visible = new Set<string>()
+  for (const { id, project } of rows) {
+    if (secretAccess(ctx, id, project ? [project] : []).read) visible.add(id)
+  }
   return c.json({
     object: 'organizationCounts',
     projects: projects.filter((p) => projectAccess(ctx, p.uuid).read).length,
-    secrets: (await readableSecrets(db, ctx)).length,
+    secrets: visible.size,
     serviceAccounts: sas.filter((s) => serviceAccountAccess(ctx, s.uuid).read).length,
   })
 })
@@ -1418,40 +1494,63 @@ secretsManager.get('/api/projects/:projectId/sm-counts', async (c) => {
   const ctx = await ctxFor(c, db, p.organizationUuid)
   requireUser(ctx)
   check(projectAccess(ctx, p.uuid), 'read', 'Project')
-  const policies = await policiesOn(db, ctx.orgUuid, { project: p.uuid })
-  const secrets = (await readableSecrets(db, ctx)).filter((r) =>
-    r.projects.some((x) => x.id === p.uuid),
-  )
+  const notModified = await privateEtag(c, ctx, `project-counts:${p.uuid}`)
+  if (notModified) return notModified
+  // Project read access includes every live secret linked to that project.
+  const links = schema.smSecretsProjects
+  const ap = schema.smAccessPolicies
+  const [policies, secrets] = await db.batch([
+    db
+      .select({
+        person: ap.organizationUserUuid,
+        group: ap.groupUuid,
+        account: ap.serviceAccountUuid,
+      })
+      .from(ap)
+      .where(and(eq(ap.grantedProjectUuid, p.uuid), eq(ap.organizationUuid, ctx.orgUuid))),
+    db
+      .select({ n: count() })
+      .from(links)
+      .innerJoin(schema.smSecrets, eq(schema.smSecrets.uuid, links.secretUuid))
+      .where(and(eq(links.projectUuid, p.uuid), liveSecrets(ctx.orgUuid))),
+  ])
   return c.json({
     object: 'projectCounts',
-    secrets: secrets.length,
-    people: policies.filter((x) => x.organizationUserUuid || x.groupUuid).length,
-    serviceAccounts: policies.filter((x) => x.serviceAccountUuid).length,
+    secrets: secrets[0]?.n ?? 0,
+    people: policies.filter((x) => x.person || x.group).length,
+    serviceAccounts: policies.filter((x) => x.account).length,
   })
 })
 
 secretsManager.get('/api/service-accounts/:serviceAccountId/sm-counts', async (c) => {
   const db = db_(c)
   const { sa, ctx } = await serviceAccountFor(c, db, 'read', 'serviceAccountId')
-  const people = await policiesOn(db, ctx.orgUuid, { serviceAccount: sa.uuid })
-  const granted = await db
-    .select({ uuid: schema.smAccessPolicies.uuid })
-    .from(schema.smAccessPolicies)
-    .where(
-      and(
-        eq(schema.smAccessPolicies.serviceAccountUuid, sa.uuid),
-        isNotNull(schema.smAccessPolicies.grantedProjectUuid),
+  const notModified = await privateEtag(c, ctx, `service-account-counts:${sa.uuid}`)
+  if (notModified) return notModified
+  const ap = schema.smAccessPolicies
+  const tokens = schema.smAccessTokens
+  const [people, granted, keys] = await db.batch([
+    db
+      .select({ n: count() })
+      .from(ap)
+      .where(and(eq(ap.grantedServiceAccountUuid, sa.uuid), eq(ap.organizationUuid, ctx.orgUuid))),
+    db
+      .select({ n: count() })
+      .from(ap)
+      .where(
+        and(
+          eq(ap.serviceAccountUuid, sa.uuid),
+          eq(ap.organizationUuid, ctx.orgUuid),
+          isNotNull(ap.grantedProjectUuid),
+        ),
       ),
-    )
-  const tokens = await db
-    .select({ uuid: schema.smAccessTokens.uuid })
-    .from(schema.smAccessTokens)
-    .where(eq(schema.smAccessTokens.serviceAccountUuid, sa.uuid))
+    db.select({ n: count() }).from(tokens).where(eq(tokens.serviceAccountUuid, sa.uuid)),
+  ])
   return c.json({
     object: 'serviceAccountCounts',
-    projects: granted.length,
-    people: people.length,
-    accessTokens: tokens.length,
+    projects: granted[0]?.n ?? 0,
+    people: people[0]?.n ?? 0,
+    accessTokens: keys[0]?.n ?? 0,
   })
 })
 
@@ -1870,25 +1969,17 @@ secretsManager.post('/api/sm/:orgId/import', async (c) => {
       }),
     ])
   }
-  // Written in batches (D1 limit) with whole groups only. A failure part way keeps the batches
-  // already written, and the revision is bumped either way so clients resync what exists.
+  // Invalidate atomically with each committed chunk, even if a later chunk fails.
   let batchStatements: unknown[] = []
-  let written = false
-  try {
-    for (const group of groups) {
-      if (batchStatements.length + group.length > IMPORT_CHUNK) {
-        await batch(db, batchStatements)
-        written = true
-        batchStatements = []
-      }
-      batchStatements.push(...group)
+  for (const group of groups) {
+    if (batchStatements.length && batchStatements.length + group.length + 1 > IMPORT_CHUNK) {
+      await batch(db, [...batchStatements, bumpSecretsRevision(db, ctx.orgUuid, now)])
+      batchStatements = []
     }
-    if (batchStatements.length > 0) {
-      await batch(db, batchStatements)
-      written = true
-    }
-  } finally {
-    if (written) await batch(db, [bumpSecretsRevision(db, ctx.orgUuid, now)])
+    batchStatements.push(...group)
+  }
+  if (batchStatements.length) {
+    await batch(db, [...batchStatements, bumpSecretsRevision(db, ctx.orgUuid, now)])
   }
   return c.body(null, 200)
 })

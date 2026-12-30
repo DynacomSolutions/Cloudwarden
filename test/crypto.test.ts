@@ -1,3 +1,4 @@
+import { env, withEnv } from 'cloudflare:workers'
 import { expect, it } from 'vitest'
 import { fromB64u, timingSafeEqual, toB64u, utf8 } from '../src/auth/crypto'
 import { signJwt, verifyJwt } from '../src/auth/jwt'
@@ -56,4 +57,32 @@ it('accepts the previous secret during rotation', async () => {
   const token = await signJwt({ nbf: now, exp: now + 60 }, old)
   expect(await verifyJwt(token, [SECRET])).toBeNull()
   expect(await verifyJwt(token, [SECRET, old])).not.toBeNull()
+})
+
+it('verifies existing and new password hashes across the private RPC and local paths', async () => {
+  const existing = await hashMasterPassword('hash')
+  const free = (await withEnv({ ...env, WORKERS_FREE: 'true' }, async () => {
+    expect(await verifyMasterPassword(existing, 'hash')).toBe(true)
+    expect(await verifyMasterPassword(existing, 'incorrect')).toBe(false)
+    expect(await verifyMasterPassword(null, 'hash')).toBe(false)
+    return hashMasterPassword('second')
+  })) as typeof existing
+  expect(free.passwordIterations).toBe(100_000)
+  expect(await verifyMasterPassword(free, 'second')).toBe(true)
+})
+
+it('does not retry locally or accept a password if private derivation fails', async () => {
+  const failure = new Error('derivation unavailable')
+  const offline = {
+    newUniqueId: () => {
+      throw failure
+    },
+  }
+  for (const record of [await hashMasterPassword('hash'), null]) {
+    await expect(
+      withEnv({ ...env, WORKERS_FREE: 'true', PASSWORD_KDF: offline }, () =>
+        verifyMasterPassword(record, 'hash'),
+      ),
+    ).rejects.toBe(failure)
+  }
 })

@@ -17,7 +17,7 @@ export function ipKey(ip: string): string {
   if (v4) {
     const [a, b, c, d] = v4.slice(1).map(Number) as [number, number, number, number]
     if ([a, b, c, d].some((n) => n > 255)) return ip
-    text = text.slice(0, v4.index) + `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
+    text = `${text.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
   }
   const halves = text.split('::')
   if (halves.length > 2) return ip

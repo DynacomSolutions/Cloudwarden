@@ -2,7 +2,8 @@ import { env } from 'cloudflare:workers'
 import { afterEach, describe, expect, it } from 'vitest'
 import { generateTotpKey, totpAt } from '../src/auth/totp'
 import { clock } from '../src/auth/twofactor'
-import { sealAuthenticatorData, sealLegacyTwoFactorSecrets } from '../src/auth/twofactor-secrets'
+import { sealAuthenticatorData } from '../src/auth/twofactor-secrets'
+import { exportDatabase } from '../src/backup'
 import { assert as assertion, newAuthenticator, register } from './authenticator'
 import { authed, createSession, form, json, login, type Session, withEnv } from './helpers'
 
@@ -1072,7 +1073,14 @@ describe('security hardening', () => {
       JWT_SECRET: secretB,
       JWT_SECRET_PREVIOUS: secretA,
     }
-    await sealLegacyTwoFactorSecrets(envRotating)
+    await exportDatabase(
+      env.DB,
+      env.ATTACHMENTS,
+      new Date(FIXED),
+      undefined,
+      undefined,
+      envRotating,
+    )
 
     // After removing JWT_SECRET_PREVIOUS, TOTP login still succeeds under secret B alone.
     clock.now = () => FIXED + 60_000

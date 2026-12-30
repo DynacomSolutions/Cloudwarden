@@ -2,31 +2,57 @@
 
 ## Private Secrets Manager validators
 
-The read-only Secrets Manager list, project and count endpoints return a caller-scoped weak ETag.
-The tag includes the organisation Secrets Manager revision and the resolved policy scope. A write
-advances that revision in the same D1 batch as the write. Clients can send `If-None-Match` and
-receive `304` without a JSON body. Responses remain `Cache-Control: private, no-cache` and vary on
-`Authorization`, so an intermediary must revalidate and cannot share one caller's representation
-with another caller.
+An authenticated client can save the weak `ETag` from a successful GET and send it in
+`If-None-Match` on the next GET of the same resource. The Worker returns an empty `304` on
+a match. Both responses specify `Cache-Control: private, no-cache` and `Vary: Authorization`.
+Only a private cache can retain the response, and it must revalidate before reuse. A client
+that sends no validator still receives a complete response.
 
-The validator is not used for endpoints that return encrypted secret values to a machine account,
-or for mutation routes. Retrieval audit events therefore keep their existing behaviour.
+This applies to organisation project and secret lists, individual projects, project secret
+lists, service account and token metadata lists, and organisation, project and service
+account counts. Tags include the resource, response options, caller and organisation revision.
+Member tags also cover effective permissions. Machine list requests check the live token,
+account, expiry and organisation revision in one primary read. A match skips the grants and
+list queries. Direct grants change the revision in the same D1 batch as the write. Separate
+writes in the same millisecond still receive different revisions.
 
-## Workers Free backup budget
+Machine reads of an individual project still write audit event 2200 on a match. Secret value
+retrieval, sync, credentials and mutations do not use these validators. Secret lists omit
+encrypted values and notes. A batch retrieves metadata, links and project names without
+another query for each group of secret IDs.
 
-Set `BACKUP_MAX_QUERIES=32` on a Workers Free deployment. The value is bounded to a positive
-integer no greater than 1000, and an invalid or absent value uses the existing plan-independent
-defaults. The smaller budget leaves headroom below the per-invocation D1 query limit for the
-scheduled invocation and causes the existing checkpoint/resume path to continue on the next run.
+## Workers Free
 
-## Deterministic verification
+The minute trigger makes one D1 check for due access requests, leases, rotations,
+integration deliveries and synchronisation jobs. If the check fails, the usual sweeps run.
+An active minute can use more than one statement.
 
-| Check | Result |
-| --- | --- |
-| `pnpm typecheck` | Pass |
-| `pnpm exec biome check --write` on changed files | Pass |
-| `pnpm vitest run test/backup.test.ts` | 1 file, 12 tests passed |
+Select `WORKERS_FREE=true` in the [deployment environment](deploy.md#workers-free). Private
+Durable Objects then perform [password derivation](adr/0002-password-hashing.md) and
+[backup steps](backup.md). The Worker still authenticates requests. It caches no password
+or verification result. The backup limit applies to the export and its retention work.
+The independent hourly maintenance and active minute sweeps have different workloads.
 
-The backup test uses a workerd D1 and R2 fixture. It does not claim to be a Cloudflare production
-latency measurement. Production request counts and CPU percentiles must be taken from each
-deployment's Cloudflare Workers Analytics dashboard or GraphQL API.
+## Repeat the comparison
+
+On Linux with readable process statistics and the project dependencies installed, run
+`node scripts/bench/run.mjs <base-commit>` from the repository root. Choose the commit
+before this change. The script reads its source and migrations from Git without changing the
+checkout. It uses separate local workerd instances with synthetic data and no remote bindings.
+
+The fixture includes 32 projects, 640 secrets and a user with 126 devices. The script checks
+the full project and secret responses, unchanged requests and each completed export's table
+names and row counts. It also exercises an idle minute, password verification, login and a
+small vault sync. It discards three warm-up runs and reports medians over nine samples.
+Each backup step runs once. The backup measurements include the private object.
+
+- `queries` counts D1 statements. `calls` counts binding calls, including each batch once.
+- `rowsRead` and `rowsWritten` use local D1 metadata. `d1Ms` sums elapsed time across D1
+  calls in a separate instrumented pass. Concurrent calls can overlap.
+- `wallMs` measures the whole local request. `cpuMs` includes the Worker, simulated D1, R2
+  and Durable Objects in the same process. Timings depend on the host and load.
+
+After deployment, compare equivalent traffic windows in [Health](admin.md#health) and
+Cloudflare Analytics. Check the HTTP and scheduled invocation CPU percentiles and
+`exceededCpu` counts, the Durable Object metrics and the completed R2 manifest. A local
+benchmark cannot establish compliance with the 10 ms Worker CPU limit.

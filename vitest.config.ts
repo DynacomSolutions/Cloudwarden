@@ -26,7 +26,11 @@ export default defineConfig(async () => {
             DB_PEER: 'cloudwarden-peer',
           },
           r2Buckets: ['ATTACHMENTS'],
-          durableObjects: { NOTIFICATIONS: { className: 'NotificationHub', useSQLite: true } },
+          durableObjects: {
+            NOTIFICATIONS: { className: 'NotificationHub', useSQLite: true },
+            PASSWORD_KDF: { className: 'PasswordKdf', useSQLite: true },
+            BACKUP_RUNNER: { className: 'BackupRunner', useSQLite: true },
+          },
         },
       }),
     ],

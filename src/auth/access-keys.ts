@@ -73,6 +73,17 @@ export async function verifyAccessJwt<T extends { nbf?: number; exp?: number }>(
   token: string,
   now = Math.floor(Date.now() / 1000),
 ): Promise<T | null> {
+  return (await verifySignedClaims<T>(env, token, now))?.claims ?? null
+}
+
+export type SignedClaims<T> = { algorithm: 'HS256' | 'ES256'; claims: T }
+
+/** Retain the verified algorithm for routes which accept more than one kind of caller. */
+export async function verifySignedClaims<T extends { nbf?: number; exp?: number }>(
+  env: Bindings,
+  token: string,
+  now = Math.floor(Date.now() / 1000),
+): Promise<SignedClaims<T> | null> {
   const parts = token.split('.')
   if (parts.length !== 3) return null
   const [h, p, s] = parts as [string, string, string]
@@ -82,8 +93,11 @@ export async function verifyAccessJwt<T extends { nbf?: number; exp?: number }>(
   } catch {
     return null
   }
-  if (header.alg === 'HS256') return verifyJwt<T>(token, verificationSecrets(env), now)
-  if (header.alg !== 'ES256' || typeof header.kid !== 'string') return null
+  if (header?.alg === 'HS256') {
+    const claims = await verifyJwt<T>(token, verificationSecrets(env), now)
+    return claims ? { algorithm: 'HS256', claims } : null
+  }
+  if (header?.alg !== 'ES256' || typeof header.kid !== 'string') return null
   const key = (await publicKeys(env)).find((k) => k.kid === header.kid)
   const sig = fromB64u(s)
   if (!key || !sig) return null
@@ -98,7 +112,7 @@ export async function verifyAccessJwt<T extends { nbf?: number; exp?: number }>(
     const claims = JSON.parse(new TextDecoder().decode(fromB64u(p) ?? new Uint8Array())) as T
     if (typeof claims.exp !== 'number' || claims.exp <= now) return null
     if (typeof claims.nbf === 'number' && claims.nbf > now) return null
-    return claims
+    return { algorithm: 'ES256', claims }
   } catch {
     return null
   }

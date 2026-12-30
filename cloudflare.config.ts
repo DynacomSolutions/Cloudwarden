@@ -1,4 +1,5 @@
 import { bindings, defineConfig, exports, triggers } from 'cf/config'
+import { BACKUP_CRON, FREE_MAINTENANCE_CRON, HOURLY_CRON } from './src/backup-schedule.ts'
 
 // Secrets (set with `cf workers secrets update`, never committed): JWT_SECRET (32+ characters),
 // JWT_SECRET_PREVIOUS (only while rotating), JWT_SIGNING_KEY and JWT_SIGNING_KEY_PREVIOUS (optional
@@ -75,7 +76,7 @@ export default defineConfig({
       ICONS_ENABLED: bindings.text(env.ICONS_ENABLED || 'true'),
       // Audit event retention in days (default 365; set 0 to disable pruning; docs/events.md).
       EVENT_RETENTION_DAYS: bindings.text(env.EVENT_RETENTION_DAYS || '365'),
-      // Set BACKUP_MAX_QUERIES=32 for Workers Free, whose per-invocation D1 limit is 50.
+      WORKERS_FREE: bindings.text(env.WORKERS_FREE || 'false'),
       BACKUP_MAX_QUERIES: bindings.text(env.BACKUP_MAX_QUERIES || ''),
       // Federated organisations, off by default (docs/federation.md).
       FEDERATION_ENABLED: bindings.text(env.FEDERATION_ENABLED || 'false'),
@@ -99,24 +100,26 @@ export default defineConfig({
       ATTACHMENTS: bindings.r2({
         name: 'cloudwarden-attachments',
       }),
+      PASSWORD_KDF: bindings.durableObject({ worker: 'cloudwarden', exportName: 'PasswordKdf' }),
+      BACKUP_RUNNER: bindings.durableObject({ worker: 'cloudwarden', exportName: 'BackupRunner' }),
       NOTIFICATIONS: bindings.durableObject({
         worker: 'cloudwarden',
         exportName: 'NotificationHub',
       }),
     },
-    // Hourly purge of trashed items older than 30 days, expired Sends and orphaned blobs
-    // (TASKS #84, plus resuming any checkpointed backup) and a daily event retention prune + D1
-    // export to R2 at 03:17 UTC (TASKS #162, see docs/backup.md and docs/events.md).
-    // src/scheduled.ts dispatches on the cron string, so the daily expression must equal
-    // BACKUP_CRON in src/backup.ts.
+    // Free separates the export from maintenance. Both plans retain three triggers.
     triggers: [
-      triggers.scheduled({ schedule: '17 * * * *' }),
-      triggers.scheduled({ schedule: '17 3 * * *' }),
+      triggers.scheduled({ schedule: HOURLY_CRON }),
+      triggers.scheduled({
+        schedule: env.WORKERS_FREE === 'true' ? FREE_MAINTENANCE_CRON : BACKUP_CRON,
+      }),
       // Event integrations (TASKS #274); must equal DELIVERY_CRON in src/integrations/deliver.ts.
       triggers.scheduled({ schedule: '* * * * *' }),
     ],
     exports: {
       NotificationHub: exports.durableObject({ storage: 'sqlite' }),
+      PasswordKdf: exports.durableObject({ storage: 'sqlite' }),
+      BackupRunner: exports.durableObject({ storage: 'sqlite' }),
     },
   },
 })

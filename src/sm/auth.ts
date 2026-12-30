@@ -8,11 +8,12 @@
 // sees the seed, so it cannot read that payload.
 import { and, eq } from 'drizzle-orm'
 import type { Context, MiddlewareHandler } from 'hono'
+import { verifySignedClaims } from '../auth/access-keys'
 import { safeEqualStrings, sha256B64u } from '../auth/crypto'
-import { signingSecret, signJwt, verificationSecrets, verifyJwt } from '../auth/jwt'
-import { authenticateAccessToken, issuerFor } from '../auth/middleware'
+import { signingSecret, signJwt } from '../auth/jwt'
+import { authenticateSignedUser, issuerFor } from '../auth/middleware'
 import { createDb, schema } from '../db'
-import type { Env, MachineTokenClaims } from '../env'
+import type { AccessTokenClaims, Env, MachineTokenClaims } from '../env'
 import { oauthError } from '../errors'
 
 export const MACHINE_SCOPE = 'api.secrets'
@@ -99,22 +100,24 @@ export const requireSmAuth: MiddlewareHandler<Env> = async (c, next) => {
   if (!match?.[1]) return unauthorized(c)
   const token = match[1]
 
-  // User access tokens may be ES256 (when JWT_SIGNING_KEY is set) or HS256; verify through the
-  // shared access token helper before checking HS256 machine account tokens.
-  const authed = await authenticateAccessToken(c.env, token)
-  if (authed) {
+  // Verify once. User tokens support both algorithms, machine tokens only HS256.
+  const verified = await verifySignedClaims<AccessTokenClaims | MachineTokenClaims>(c.env, token)
+  if (!verified || !Array.isArray(verified.claims.scope)) return unauthorized(c)
+  const { claims } = verified
+  if (claims.scope.includes('api')) {
+    if (!('sstamp' in claims)) return unauthorized(c)
+    const authed = await authenticateSignedUser(c.env, { ...verified, claims })
+    if (!authed) return unauthorized(c)
     c.set('user', authed.user)
     c.set('auth', { claims: authed.claims, deviceIdentifier: authed.claims.device })
     c.set('sm', { kind: 'user', user: authed.user })
     return next()
   }
 
-  const claims = await verifyJwt<MachineTokenClaims>(token, verificationSecrets(c.env))
   if (
-    !claims ||
+    verified.algorithm !== 'HS256' ||
+    !('organization' in claims) ||
     claims.iss !== issuerFor(c.env.DOMAIN) ||
-    !Array.isArray(claims.scope) ||
-    claims.scope.includes('api') ||
     !claims.scope.includes(MACHINE_SCOPE) ||
     typeof claims.client_id !== 'string' ||
     typeof claims.sub !== 'string' ||
@@ -125,31 +128,37 @@ export const requireSmAuth: MiddlewareHandler<Env> = async (c, next) => {
   // Revocation is immediate: the token row is read on every request, never from a replica.
   const db = createDb(c.env.DB_PRIMARY ?? c.env.DB)
   const [row] = await db
-    .select({ t: schema.smAccessTokens, sa: schema.smServiceAccounts })
+    .select({
+      expiresAt: schema.smAccessTokens.expiresAt,
+      revision: schema.organizations.secretsRevisionDate,
+      createdAt: schema.organizations.createdAt,
+    })
     .from(schema.smAccessTokens)
     .innerJoin(
       schema.smServiceAccounts,
       eq(schema.smServiceAccounts.uuid, schema.smAccessTokens.serviceAccountUuid),
     )
+    .innerJoin(
+      schema.organizations,
+      eq(schema.organizations.uuid, schema.smServiceAccounts.organizationUuid),
+    )
     .where(
       and(
         eq(schema.smAccessTokens.uuid, claims.client_id),
         eq(schema.smAccessTokens.serviceAccountUuid, claims.sub),
+        eq(schema.organizations.uuid, claims.organization),
       ),
     )
     .limit(1)
-  if (
-    !row ||
-    row.sa.organizationUuid !== claims.organization ||
-    (row.t.expiresAt !== null && row.t.expiresAt <= Date.now())
-  ) {
+  if (!row || (row.expiresAt !== null && row.expiresAt <= Date.now())) {
     return unauthorized(c)
   }
   c.set('sm', {
     kind: 'machine',
-    serviceAccountUuid: row.sa.uuid,
-    organizationUuid: row.sa.organizationUuid,
-    accessTokenUuid: row.t.uuid,
+    serviceAccountUuid: claims.sub,
+    organizationUuid: claims.organization,
+    accessTokenUuid: claims.client_id,
+    revision: row.revision ?? row.createdAt,
   })
   return next()
 }

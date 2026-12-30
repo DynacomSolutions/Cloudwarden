@@ -1,7 +1,21 @@
 # Backups
 
-A Cron Trigger (`17 3 * * *`, daily at 03:17 UTC, set in `cloudflare.config.ts`) runs the `scheduled` handler in
-`src/backup.ts` and exports D1 to the `ATTACHMENTS` R2 bucket.
+The scheduled handler in `src/scheduled.ts` starts a daily D1 export to the `ATTACHMENTS` R2
+bucket at 03:17 UTC. The default configuration uses a daily trigger (`17 3 * * *`) and resumes
+pending exports during hourly maintenance.
+
+With `WORKERS_FREE=true`, the hourly trigger (`17 * * * *`) starts the export at 03:17 UTC
+and checks for a checkpoint on subsequent hours. A private `BackupRunner` Durable Object runs
+each step. The separate maintenance trigger (`47 * * * *`) cannot use the export allowance.
+The daily step reserves up to six additional D1 statements for event retention. Export steps
+allow 32 statements, including table discovery, page reads and conditional updates to seal
+old credentials. This gives a maximum of 38 statements on the daily step and 32 on each
+resume. No checkpoint on a resume hour means no D1 queries for backup.
+
+The optional `BACKUP_MAX_QUERIES` setting can reduce the export allowance on either plan.
+Use an integer from 2 to the default for the step. Invalid settings log
+`backup.invalid_query_limit` and use that step's default. A page read and an update must fit
+in one step. Allow enough steps to finish before the checkpoint expires.
 
 ## Layout
 
@@ -17,7 +31,7 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/manifest.json          tables, or
   `{"$blob":"<base64>"}`.
 - Scheduled runs hold a conditional R2 lease (`backups/.lock`, 10-minute stale expiry) and give each run a random hex
   nonce in its directory prefix so concurrent invocations cannot overwrite or delete each other's parts. Runs track both
-  D1 query usage (600 queries on the daily run, 400 on hourly resume to leave headroom for purge and federation resync)
+  D1 query usage (paid defaults of 600 statements on the daily run and 400 on hourly resume)
   and wall-clock time (20 seconds per invocation). Periodic progress checkpoints (`backups/.in-progress.json`) are
   throttled to at most once every 5 seconds (staying below R2's per-key write rate limit) and logged as non-fatal
   warnings if a periodic write fails; when pausing on a step budget limit, the final checkpoint write retries with
@@ -27,8 +41,8 @@ backups/<YYYY-MM-DD>/run-<epoch seconds>-<hex>/manifest.json          tables, or
 - Before starting the daily export, the daily trigger prunes audit events older than `EVENT_RETENTION_DAYS` (default
   `365`; set `0` to disable, see `docs/events.md`) in bounded batches so unbounded event growth does not bloat backups.
 - Every run has its own directory. The manifest is written last (an older manifest at the same path is deleted first),
-  so a run directory without `manifest.json` is incomplete; do not restore from it. A failed run deletes the parts it
-  wrote.
+  so a run directory without `manifest.json` is incomplete. Do not restore from it. A failed step
+  retains parts that a saved checkpoint might reference.
 - A failure fails the scheduled invocation (the export is awaited), so it appears in the dashboard and in
   `backup.failed` log lines.
 - Backups older than 14 days are deleted after each successful export.

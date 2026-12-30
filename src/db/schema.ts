@@ -736,10 +736,7 @@ export const smSecrets = sqliteTable(
     /** Set when the secret is in the trash (soft deleted); trashed secrets are hidden from reads. */
     deletedAt: integer('deleted_at'),
   },
-  (t) => [
-    index('sm_secrets_organization_idx').on(t.organizationUuid),
-    index('sm_secrets_org_deleted_idx').on(t.organizationUuid, t.deletedAt),
-  ],
+  (t) => [index('sm_secrets_org_deleted_idx').on(t.organizationUuid, t.deletedAt)],
 )
 
 export const smSecretsProjects = sqliteTable(
@@ -755,7 +752,6 @@ export const smSecretsProjects = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.secretUuid, t.projectUuid] }),
     index('sm_secrets_projects_project_idx').on(t.projectUuid),
-    index('sm_secrets_projects_secret_idx').on(t.secretUuid, t.projectUuid),
   ],
 )
 
@@ -822,10 +818,7 @@ export const smAccessTokens = sqliteTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [
-    index('sm_access_tokens_service_account_idx').on(t.serviceAccountUuid),
-    index('sm_access_tokens_sa_expires_idx').on(t.serviceAccountUuid, t.expiresAt),
-  ],
+  (t) => [index('sm_access_tokens_service_account_idx').on(t.serviceAccountUuid)],
 )
 
 /**
@@ -868,12 +861,15 @@ export const smAccessPolicies = sqliteTable(
     index('sm_access_policies_project_idx').on(t.grantedProjectUuid),
     index('sm_access_policies_secret_idx').on(t.grantedSecretUuid),
     index('sm_access_policies_granted_sa_idx').on(t.grantedServiceAccountUuid),
-    index('sm_access_policies_sa_idx').on(t.serviceAccountUuid),
-    index('sm_access_policies_org_grantee_idx').on(
-      t.organizationUuid,
-      t.organizationUserUuid,
-      t.groupUuid,
+    // Cover the machine grant lookup. The leading column still serves FK cascades.
+    index('sm_access_policies_sa_grants_idx').on(
       t.serviceAccountUuid,
+      t.organizationUuid,
+      t.grantedProjectUuid,
+      t.grantedSecretUuid,
+      t.grantedServiceAccountUuid,
+      t.read,
+      t.write,
     ),
   ],
 )

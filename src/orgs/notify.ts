@@ -4,6 +4,7 @@ import { createDb, type Db, schema } from '../db'
 import type { Env } from '../env'
 import { PushType, pushUserUpdate } from '../notifications/publish'
 import { relayRefreshUser, relaySend } from '../notifications/relay'
+import { bumpSecretsRevision } from '../sm/access'
 import { linkedCollections } from './ciphers'
 import { Status } from './constants'
 
@@ -184,10 +185,7 @@ export const secretsRevisionOnMemberChange: MiddlewareHandler<Env> = async (c, n
   const write = c.req.method !== 'GET' && c.req.method !== 'HEAD'
   const orgUuid = c.req.param('orgId') ?? c.req.param('id')
   if (!write || !orgUuid || !c.res.ok) return
-  await createDb(c.env.DB)
-    .update(schema.organizations)
-    .set({ secretsRevisionDate: Date.now() })
-    .where(eq(schema.organizations.uuid, orgUuid))
+  await bumpSecretsRevision(createDb(c.env.DB), orgUuid, Date.now())
 }
 
 export const orgChangeNotifier: MiddlewareHandler<Env> = async (c, next) => {

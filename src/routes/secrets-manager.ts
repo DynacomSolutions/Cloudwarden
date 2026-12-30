@@ -1488,68 +1488,78 @@ secretsManager.get('/api/organizations/:orgId/sm-counts', async (c) => {
   })
 })
 
+// Directory, SCIM and account deletions can cascade to grants outside Secrets Manager.
+// Bind the live grant counts to the tag, using the same indexed lookup as the resource.
+async function grantCounts(db: Db, kind: 'project' | 'service-account', id: string) {
+  const ap = schema.smAccessPolicies
+  const target = kind === 'project' ? schema.smProjects : schema.smServiceAccounts
+  const granted = kind === 'project' ? ap.grantedProjectUuid : ap.grantedServiceAccountUuid
+  const [row] = await db
+    .select({
+      orgUuid: target.organizationUuid,
+      people: count(sql`coalesce(${ap.organizationUserUuid}, ${ap.groupUuid})`),
+      accounts: count(ap.serviceAccountUuid),
+    })
+    .from(target)
+    .leftJoin(ap, and(eq(granted, target.uuid), eq(ap.organizationUuid, target.organizationUuid)))
+    .where(eq(target.uuid, id))
+    .groupBy(target.uuid)
+  if (!row) throw notFound(kind === 'project' ? 'Project' : 'Service account')
+  return row
+}
+
 secretsManager.get('/api/projects/:projectId/sm-counts', async (c) => {
   const db = db_(c)
-  const p = await findProject(db, param(c, 'projectId'))
-  const ctx = await ctxFor(c, db, p.organizationUuid)
+  const id = param(c, 'projectId')
+  const { orgUuid, people, accounts } = await grantCounts(db, 'project', id)
+  const ctx = await ctxFor(c, db, orgUuid)
   requireUser(ctx)
-  check(projectAccess(ctx, p.uuid), 'read', 'Project')
-  const notModified = await privateEtag(c, ctx, `project-counts:${p.uuid}`)
+  check(projectAccess(ctx, id), 'read', 'Project')
+  const notModified = await privateEtag(c, ctx, `project-counts:${id}:${people}:${accounts}`)
   if (notModified) return notModified
   // Project read access includes every live secret linked to that project.
   const links = schema.smSecretsProjects
-  const ap = schema.smAccessPolicies
-  const [policies, secrets] = await db.batch([
-    db
-      .select({
-        person: ap.organizationUserUuid,
-        group: ap.groupUuid,
-        account: ap.serviceAccountUuid,
-      })
-      .from(ap)
-      .where(and(eq(ap.grantedProjectUuid, p.uuid), eq(ap.organizationUuid, ctx.orgUuid))),
-    db
-      .select({ n: count() })
-      .from(links)
-      .innerJoin(schema.smSecrets, eq(schema.smSecrets.uuid, links.secretUuid))
-      .where(and(eq(links.projectUuid, p.uuid), liveSecrets(ctx.orgUuid))),
-  ])
+  const [secrets] = await db
+    .select({ n: count() })
+    .from(links)
+    .innerJoin(schema.smSecrets, eq(schema.smSecrets.uuid, links.secretUuid))
+    .where(and(eq(links.projectUuid, id), liveSecrets(ctx.orgUuid)))
   return c.json({
     object: 'projectCounts',
-    secrets: secrets[0]?.n ?? 0,
-    people: policies.filter((x) => x.person || x.group).length,
-    serviceAccounts: policies.filter((x) => x.account).length,
+    secrets: secrets?.n ?? 0,
+    people,
+    serviceAccounts: accounts,
   })
 })
 
 secretsManager.get('/api/service-accounts/:serviceAccountId/sm-counts', async (c) => {
   const db = db_(c)
-  const { sa, ctx } = await serviceAccountFor(c, db, 'read', 'serviceAccountId')
-  const notModified = await privateEtag(c, ctx, `service-account-counts:${sa.uuid}`)
+  const id = param(c, 'serviceAccountId')
+  const { orgUuid, people } = await grantCounts(db, 'service-account', id)
+  const ctx = await ctxFor(c, db, orgUuid)
+  requireUser(ctx)
+  check(serviceAccountAccess(ctx, id), 'read', 'Service account')
+  const notModified = await privateEtag(c, ctx, `service-account-counts:${id}:${people}`)
   if (notModified) return notModified
   const ap = schema.smAccessPolicies
   const tokens = schema.smAccessTokens
-  const [people, granted, keys] = await db.batch([
-    db
-      .select({ n: count() })
-      .from(ap)
-      .where(and(eq(ap.grantedServiceAccountUuid, sa.uuid), eq(ap.organizationUuid, ctx.orgUuid))),
+  const [granted, keys] = await db.batch([
     db
       .select({ n: count() })
       .from(ap)
       .where(
         and(
-          eq(ap.serviceAccountUuid, sa.uuid),
+          eq(ap.serviceAccountUuid, id),
           eq(ap.organizationUuid, ctx.orgUuid),
           isNotNull(ap.grantedProjectUuid),
         ),
       ),
-    db.select({ n: count() }).from(tokens).where(eq(tokens.serviceAccountUuid, sa.uuid)),
+    db.select({ n: count() }).from(tokens).where(eq(tokens.serviceAccountUuid, id)),
   ])
   return c.json({
     object: 'serviceAccountCounts',
     projects: granted[0]?.n ?? 0,
-    people: people[0]?.n ?? 0,
+    people,
     accessTokens: keys[0]?.n ?? 0,
   })
 })

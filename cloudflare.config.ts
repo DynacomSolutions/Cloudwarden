@@ -1,5 +1,4 @@
 import { bindings, defineConfig, exports, triggers } from 'cf/config'
-import { BACKUP_CRON, FREE_MAINTENANCE_CRON, HOURLY_CRON } from './src/backup-schedule.ts'
 
 // Secrets (set with `cf workers secrets update`, never committed): JWT_SECRET (32+ characters),
 // JWT_SECRET_PREVIOUS (only while rotating), JWT_SIGNING_KEY and JWT_SIGNING_KEY_PREVIOUS (optional
@@ -107,11 +106,12 @@ export default defineConfig({
         exportName: 'NotificationHub',
       }),
     },
-    // Free separates the export from maintenance. Both plans retain three triggers.
+    // The Vite plugin denies access to every config dependency in the Worker. Keep these
+    // expressions local and check them against src/backup-schedule.ts in the script tests.
     triggers: [
-      triggers.scheduled({ schedule: HOURLY_CRON }),
+      triggers.scheduled({ schedule: '17 * * * *' }),
       triggers.scheduled({
-        schedule: env.WORKERS_FREE === 'true' ? FREE_MAINTENANCE_CRON : BACKUP_CRON,
+        schedule: env.WORKERS_FREE === 'true' ? '47 * * * *' : '17 3 * * *',
       }),
       // Event integrations (TASKS #274); must equal DELIVERY_CRON in src/integrations/deliver.ts.
       triggers.scheduled({ schedule: '* * * * *' }),

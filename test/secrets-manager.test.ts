@@ -4,6 +4,7 @@ import { env } from 'cloudflare:workers'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { signAccessJwt } from '../src/auth/access-keys'
 import { authed, BASE, form } from './helpers'
+import { bearer, orgApiKey, orgToken, raw } from './org-api-helpers'
 import { type Actor, actor, addMember, createOrg } from './org-helpers'
 
 const enc = (label: string) =>
@@ -1070,6 +1071,53 @@ describe('private validators', () => {
     const sync = await get(`${path}/secrets/sync`, owner.token, '*')
     expect(sync.headers.has('ETag')).toBe(false)
     expect(sync.headers.get('Cache-Control')).toBe('no-store')
+  })
+
+  it('refreshes both people counts when public API deletions cascade to grants', async () => {
+    const base = `/api/organizations/${orgId}`
+    const userId = await addMember(owner, orgId, await actor('sm-counts@example.com'))
+    await owner.json(`${base}/users/enable-secrets-manager`, 'PUT', { ids: [userId] })
+    const group = await owner.json(`${base}/groups`, 'POST', {
+      name: 'Counts',
+      accessAll: false,
+      collections: [],
+      users: [],
+    })
+    const project = await owner.json(`${base}/projects`, 'POST', { name: enc('counts') })
+    const machine = await newMachine('counts')
+    const resources = [`/api/projects/${project.id}`, `/api/service-accounts/${machine.saId}`]
+    for (const resource of resources) {
+      await owner.json(`${resource}/access-policies/people`, 'PUT', {
+        userAccessPolicyRequests: [{ granteeId: userId, read: true, write: false }],
+        groupAccessPolicyRequests: [{ granteeId: group.id, read: true, write: false }],
+      })
+    }
+    const token = await orgToken(orgId, await orgApiKey(owner, orgId))
+    expect(token.status).toBe(200)
+    const tags = new Map<string, string>()
+    const counts = async (people: number) => {
+      for (const resource of resources) {
+        const path = `${resource}/sm-counts`
+        const response = await get(path, owner.token, tags.get(path))
+        const tag = privateTag(response)
+        expect(tag).not.toBe(tags.get(path))
+        expect(await response.json()).toMatchObject({ people })
+        expect(privateTag(await get(path, owner.token, tag), 304)).toBe(tag)
+        tags.set(path, tag)
+      }
+    }
+    await counts(2)
+    for (const [target, remaining] of [
+      [`members/${userId}`, 1],
+      [`groups/${group.id}`, 0],
+    ] as const) {
+      const response = await raw(`/api/public/${target}`, {
+        method: 'DELETE',
+        headers: bearer(token.body.access_token),
+      })
+      expect(response.status).toBe(200)
+      await counts(remaining)
+    }
   })
 
   it('advances counts on service-account writes even when the clock does not advance', async () => {

@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import type { Context } from 'hono'
 import type { Db } from '../db'
 import { schema } from '../db'
@@ -56,12 +56,13 @@ export async function newDeviceState(
   userUuid: string,
   identifier: string,
 ): Promise<NewDeviceState> {
-  const rows = await db
-    .select({ identifier: schema.devices.identifier })
-    .from(schema.devices)
-    .where(eq(schema.devices.userUuid, userUuid))
-  const known = rows.some((r) => r.identifier === identifier)
-  return { isNew: !known, hasOthers: rows.some((r) => r.identifier !== identifier) }
+  // The (user_uuid, identifier) index is unique. The second EXISTS can stop
+  // after at most two entries, including when the first is this device.
+  const state = await db.get<{ known: number; others: number }>(sql`
+    SELECT EXISTS(SELECT 1 FROM devices WHERE user_uuid = ${userUuid} AND identifier = ${identifier}) AS known,
+           EXISTS(SELECT 1 FROM devices WHERE user_uuid = ${userUuid} AND identifier <> ${identifier}) AS others
+  `)
+  return { isNew: !state.known, hasOthers: Boolean(state.others) }
 }
 
 /**

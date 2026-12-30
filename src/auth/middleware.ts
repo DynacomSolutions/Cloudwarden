@@ -3,7 +3,7 @@ import type { MiddlewareHandler } from 'hono'
 import { createDb, schema } from '../db'
 import type { AccessTokenClaims, Env, User } from '../env'
 import { FEDERATION_CLIENT_ID, isStandInUser } from '../federation/standin'
-import { verifyAccessJwt } from './access-keys'
+import { type SignedClaims, verifySignedClaims } from './access-keys'
 import { safeEqualStrings } from './crypto'
 
 export const issuerFor = (domain: string): string => domain.replace(/\/+$/, '')
@@ -21,7 +21,15 @@ export async function authenticateAccessToken(
   env: Env['Bindings'],
   token: string,
 ): Promise<{ user: User; claims: AccessTokenClaims } | null> {
-  const claims = await verifyAccessJwt<AccessTokenClaims>(env, token)
+  const verified = await verifySignedClaims<AccessTokenClaims>(env, token)
+  return verified ? authenticateSignedUser(env, verified) : null
+}
+
+/** Both callers have verified the signature, expiry and not-before time. */
+export async function authenticateSignedUser(
+  env: Env['Bindings'],
+  { claims }: SignedClaims<AccessTokenClaims>,
+) {
   if (
     !claims ||
     claims.iss !== issuerFor(env.DOMAIN) ||

@@ -103,7 +103,11 @@ export const secretJson = (s: Secret, projects: ProjectRef[], rw: Rw) => ({
 })
 
 /** One entry of `SecretWithProjectsListResponseModel.secrets` (no value or note). */
-export const secretListJson = (s: Secret, projects: ProjectRef[], rw: Rw) => ({
+export const secretListJson = (
+  s: Omit<Secret, 'value' | 'note'>,
+  projects: ProjectRef[],
+  rw: Rw,
+) => ({
   id: s.uuid,
   organizationId: s.organizationUuid,
   key: s.key,
@@ -123,7 +127,9 @@ export const serviceAccountJson = (sa: ServiceAccount) => ({
   revisionDate: iso(sa.updatedAt),
 })
 
-export const accessTokenJson = (t: AccessToken) => ({
+export const accessTokenJson = (
+  t: Pick<AccessToken, 'uuid' | 'name' | 'expiresAt' | 'createdAt' | 'updatedAt'>,
+) => ({
   object: 'accessToken',
   id: t.uuid,
   name: t.name,

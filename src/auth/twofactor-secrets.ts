@@ -144,79 +144,29 @@ export async function openOrgDuoRow(
   return { host: parsed.host, clientId: parsed.clientId, clientSecret: opened.value }
 }
 
-/**
- * Encrypts any remaining legacy plaintext TOTP seeds and Duo secrets, and re-seals stale `v1.`
- * values (for example after rotating `JWT_SECRET` or setting `DATA_ENCRYPTION_KEY`), in place.
- */
-export async function sealLegacyTwoFactorSecrets(env: Bindings): Promise<void> {
-  const userRows = await env.DB.prepare(
-    'SELECT uuid, user_uuid AS userUuid, atype, data FROM twofactor WHERE atype IN (0, 2)',
-  ).all<{ uuid: string; userUuid: string; atype: number; data: string }>()
-  for (const row of userRows.results) {
-    const parsed = parseJsonObject(row.data)
-    if (!parsed) continue
-    if (row.atype === 0 && typeof parsed.key === 'string' && parsed.key) {
-      const purpose = authenticatorPurpose(row.userUuid)
-      let opened: { value: string; legacy: boolean; stale: boolean }
-      try {
-        opened = await openField(env, purpose, 'authenticator', parsed.key)
-      } catch {
-        continue
-      }
-      if (opened.legacy || opened.stale) {
-        const resealed = JSON.stringify({
-          ...parsed,
-          key: await seal(env, purpose, opened.value),
-        })
-        await env.DB.prepare('UPDATE twofactor SET data = ?1 WHERE uuid = ?2 AND data = ?3')
-          .bind(resealed, row.uuid, row.data)
-          .run()
-      }
-    } else if (row.atype === 2 && typeof parsed.clientSecret === 'string' && parsed.clientSecret) {
-      const purpose = userDuoPurpose(row.userUuid)
-      let opened: { value: string; legacy: boolean; stale: boolean }
-      try {
-        opened = await openField(env, purpose, 'duo', parsed.clientSecret)
-      } catch {
-        continue
-      }
-      if (opened.legacy || opened.stale) {
-        const resealed = JSON.stringify({
-          ...parsed,
-          clientSecret: await seal(env, purpose, opened.value),
-        })
-        await env.DB.prepare('UPDATE twofactor SET data = ?1 WHERE uuid = ?2 AND data = ?3')
-          .bind(resealed, row.uuid, row.data)
-          .run()
-      }
-    }
+/** Return a replacement for one legacy or stale field. Never overwrite an unreadable value. */
+export async function sealBackupTwoFactor(
+  env: Bindings,
+  provider: 'authenticator' | 'duo' | 'org-duo',
+  owner: string,
+  data: string,
+): Promise<string | null> {
+  const parsed = parseJsonObject(data)
+  const field = provider === 'authenticator' ? 'key' : 'clientSecret'
+  const stored = parsed?.[field]
+  if (typeof stored !== 'string' || !stored) return null
+  const purpose =
+    provider === 'authenticator'
+      ? authenticatorPurpose(owner)
+      : provider === 'duo'
+        ? userDuoPurpose(owner)
+        : orgDuoPurpose(owner)
+  let opened: Awaited<ReturnType<typeof openField>>
+  try {
+    opened = await openField(env, purpose, provider, stored)
+  } catch {
+    return null
   }
-
-  const orgRows = await env.DB.prepare(
-    'SELECT organization_uuid AS organizationUuid, data FROM organization_twofactor WHERE atype = 6',
-  ).all<{ organizationUuid: string; data: string }>()
-  for (const row of orgRows.results) {
-    const parsed = parseJsonObject(row.data)
-    if (!parsed) continue
-    if (typeof parsed.clientSecret === 'string' && parsed.clientSecret) {
-      const purpose = orgDuoPurpose(row.organizationUuid)
-      let opened: { value: string; legacy: boolean; stale: boolean }
-      try {
-        opened = await openField(env, purpose, 'org-duo', parsed.clientSecret)
-      } catch {
-        continue
-      }
-      if (opened.legacy || opened.stale) {
-        const resealed = JSON.stringify({
-          ...parsed,
-          clientSecret: await seal(env, purpose, opened.value),
-        })
-        await env.DB.prepare(
-          'UPDATE organization_twofactor SET data = ?1 WHERE organization_uuid = ?2 AND atype = 6 AND data = ?3',
-        )
-          .bind(resealed, row.organizationUuid, row.data)
-          .run()
-      }
-    }
-  }
+  if (!opened.legacy && !opened.stale) return null
+  return JSON.stringify({ ...parsed, [field]: await seal(env, purpose, opened.value) })
 }

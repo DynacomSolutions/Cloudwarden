@@ -124,7 +124,8 @@ serialised (`deploy-<environment>` concurrency group, queued rather than cancell
 
 ## 8. Scheduled maintenance and automatic trash purge
 
-Cloudwarden runs an hourly Cron Trigger (`17 * * * *`) that removes:
+Hourly maintenance runs at 17 minutes past the hour by default. With `WORKERS_FREE=true`
+it runs at 47 minutes past the hour so it cannot consume the backup query budget. It removes:
 
 - trashed personal and organisation vault items (`ciphers.deleted_at` older than 30 days), with their attachments and R2 objects;
 - expired Sends and abandoned pending uploads;
@@ -134,3 +135,21 @@ Cloudwarden runs an hourly Cron Trigger (`17 * * * *`) that removes:
 
 The domain, `MAIL_FROM` (whole value, address, local part, domain and display name), account id and D1 id are each
 masked separately in logs, because tools may print a truncated value that a mask of the whole value would miss. Worker secrets (step 4) are intentionally not touched by CI.
+
+### Workers Free
+
+Set the **environment variable** `WORKERS_FREE=true` on the intended deployment before CI
+builds the Worker configuration. This selects both the runtime behaviour and the cron expressions.
+Changing a binding after deployment alone leaves the old triggers in place. Leave the variable
+unset on paid deployments. This switch does not change the Cloudflare subscription.
+
+Free mode uses private SQLite-backed Durable Objects for server-side password derivation
+and scheduled backups. The password hash format, iteration count and client settings stay the
+same. Keep `MAIL_DISABLED=true` until the account can send to the intended recipients. See
+[running without email](emailless.md).
+
+The Free export allows 32 D1 statements per step by default. Set `BACKUP_MAX_QUERIES` to an
+integer from 2 to 32 to reduce it. Each pause saves an R2 checkpoint for the next hourly run.
+Very small limits can prevent completion within the 24-hour checkpoint lifetime. Check for a
+complete manifest and review CPU and invocation errors after deployment. See
+[performance checks](performance.md) and [backups](backup.md).

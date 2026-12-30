@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import type { Db } from '../db'
 import { createDb, schema } from '../db'
 import { emailVerifiedFor } from '../emailless'
@@ -37,7 +37,8 @@ export async function registerDevice(
   const now = Date.now()
   const uuid = crypto.randomUUID()
   const secret = randomB64u(32)
-  await db
+  const refreshToken = await sha256B64u(secret)
+  const [row] = await db
     .insert(schema.devices)
     .values({
       uuid,
@@ -45,7 +46,7 @@ export async function registerDevice(
       userUuid,
       name: d.name,
       type: d.type,
-      refreshToken: await sha256B64u(secret),
+      refreshToken,
       // The stamp the caller authenticated against, so a revocation that lands in between wins.
       refreshStamp: user.securityStamp,
       createdAt: now,
@@ -56,17 +57,14 @@ export async function registerDevice(
       set: {
         name: d.name,
         type: d.type,
-        refreshToken: await sha256B64u(secret),
+        refreshToken,
         refreshStamp: user.securityStamp,
         updatedAt: now,
       },
     })
-  const [row] = await db
-    .select({ uuid: schema.devices.uuid })
-    .from(schema.devices)
-    .where(and(eq(schema.devices.userUuid, userUuid), eq(schema.devices.identifier, d.identifier)))
-    .limit(1)
-  return `${row?.uuid ?? uuid}.${secret}`
+    .returning({ uuid: schema.devices.uuid })
+  if (!row) throw new ApiError(500, 'Could not register device.')
+  return `${row.uuid}.${secret}`
 }
 
 export async function signAccessToken(

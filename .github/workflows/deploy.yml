@@ -77,6 +77,8 @@ jobs:
       SIGNUPS_ALLOWED: ${{ vars.SIGNUPS_ALLOWED }}
       FEDERATION_ENABLED: ${{ vars.FEDERATION_ENABLED }}
       EVENT_RETENTION_DAYS: ${{ vars.EVENT_RETENTION_DAYS }}
+      BACKUP_MAX_QUERIES: ${{ vars.BACKUP_MAX_QUERIES }}
+      WORKERS_FREE: ${{ vars.WORKERS_FREE || (matrix.environment == 'personal' && 'true' || 'false') }}
     steps:
       - name: Mask deploy configuration
         # Tools such as the Cloudflare CLI print config values truncated (for example "Cloudwarden <noreply@exa..."),

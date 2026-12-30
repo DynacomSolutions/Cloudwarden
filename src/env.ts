@@ -8,6 +8,8 @@ export interface Bindings {
   /** Set by the D1 sessions middleware: the plain binding, which always reads the primary. */
   DB_PRIMARY?: D1Database
   NOTIFICATIONS: DurableObjectNamespace
+  PASSWORD_KDF: DurableObjectNamespace
+  BACKUP_RUNNER: DurableObjectNamespace
   /** Cloudflare Email Service `send_email` binding. Optional: absent means no mail is sent. */
   EMAIL?: SendEmail
   /** Workers Rate Limiting binding. When unbound, rate limiting is skipped. */
@@ -17,6 +19,10 @@ export interface Bindings {
 
   // Vars
   DOMAIN: string
+  /** Free uses separate private Durable Objects for PBKDF2 and backup processing. */
+  WORKERS_FREE?: string
+  /** Maximum D1 statements used by one backup invocation. */
+  BACKUP_MAX_QUERIES?: string
   SIGNUPS_ALLOWED: string
   /** Comma-separated domains (or full addresses) that may register when signups are closed. */
   SIGNUPS_DOMAINS_WHITELIST?: string
@@ -152,6 +158,8 @@ export type SmActor =
       serviceAccountUuid: string
       organizationUuid: string
       accessTokenUuid: string
+      /** Live organisation revision on HTTP requests. Background sync has no validators. */
+      revision?: number
     }
 
 /** Access connector token claims (privileged access, docs/privileged-access.md). */
@@ -176,6 +184,8 @@ export interface Variables {
   orgApi?: { organizationUuid: string }
   /** Set by `requireSmAuth` on Secrets Manager routes. */
   sm?: SmActor
+  /** Applied only to successful responses and their 304s. */
+  privateEtag?: string
   user: User
   auth: AuthContext
   /** Set by the token endpoint when a real second factor (not a remember token) was verified. */

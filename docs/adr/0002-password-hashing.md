@@ -24,7 +24,13 @@ WebCrypto PBKDF2-SHA256, 32 byte output, median of 15 runs on a development mach
 | 100000 | 14.7 ms |
 | 600000 | 80.3 ms |
 
-100000 iterations costs roughly 15 ms of CPU per login or password check on that hardware, and the derivation runs in native code rather than in the Worker's JavaScript. Production figures depend on Cloudflare hardware and should be re-measured after deploy. The Workers Free plan CPU limit (10 ms per request) is below this cost, so running Cloudwarden needs the Paid plan.
+On that machine, 100000 iterations cost about 15 ms, above the 10 ms Workers Free CPU limit.
+With `WORKERS_FREE=true`, a private `PasswordKdf` Durable Object runs the same Web Crypto
+operation under its own CPU allowance. It receives the input, salt and iteration count for one
+derivation. It stores nothing. Unknown accounts use the same path. An RPC failure fails the
+request. There is no fallback to a weaker hash. Other deployments keep the local derivation.
+Measure Worker and Durable Object CPU separately after deployment. Local runtime timings
+cannot prove that a complete login fits the Worker limit.
 
 ## Consequences
 

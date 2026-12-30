@@ -2,6 +2,7 @@ import { env } from 'cloudflare:workers'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   BACKUP_CRON,
+  backupQueryLimit,
   EXCLUDED_TABLES,
   exportDatabase,
   listTables,
@@ -21,6 +22,14 @@ async function readJsonl(key: string) {
 }
 
 describe('D1 export to R2', () => {
+  it('accepts a bounded deployment D1 query budget and rejects invalid values', () => {
+    expect(backupQueryLimit('32', 400)).toBe(32)
+    expect(backupQueryLimit(undefined, 400)).toBe(400)
+    expect(backupQueryLimit('0', 400)).toBe(400)
+    expect(backupQueryLimit('1001', 400)).toBe(400)
+    expect(backupQueryLimit('not-a-number', 400)).toBe(400)
+  })
+
   beforeAll(async () => {
     await env.DB.exec(
       'CREATE TABLE zz_backup_test (id INTEGER PRIMARY KEY, label TEXT, n REAL, b BLOB)',

@@ -1,7 +1,11 @@
-import { isSealedTwoFactorValue, sealLegacyTwoFactorSecrets } from './auth/twofactor-secrets'
-import { sealLegacyUserSecrets } from './auth/user-secrets'
+import { isSealedTwoFactorValue, sealBackupTwoFactor } from './auth/twofactor-secrets'
+import { sealBackupUserSecrets } from './auth/user-secrets'
+import { BACKUP_HOUR } from './backup-schedule'
 import type { Bindings } from './env'
 import { errorKind, log } from './log'
+import { pruneExpiredEvents } from './orgs/events'
+
+export { BACKUP_CRON } from './backup-schedule'
 
 /**
  * Scheduled D1 export to R2 (TASKS #162). Each run writes JSONL part files (about 5 MB each, so memory
@@ -15,8 +19,6 @@ export const BACKUP_PREFIX = 'backups/'
 export const BACKUP_CHECKPOINT_KEY = `${BACKUP_PREFIX}.in-progress.json`
 export const BACKUP_LOCK_KEY = `${BACKUP_PREFIX}.lock`
 export const RETENTION_DAYS = 14
-/** Cron expression (see cloudflare.config.ts) that triggers the export; other crons skip it. */
-export const BACKUP_CRON = '17 3 * * *'
 export const DEFAULT_PAGE_SIZE = 200
 /** Larger page size for narrow tables with only small fixed-width ID and metadata columns. */
 export const NARROW_TABLE_PAGE_SIZE = 2000
@@ -55,7 +57,7 @@ export const CHECKPOINT_INTERVAL_MS = 5_000
 export const FINAL_CHECKPOINT_RETRY_DELAYS_MS = [1_200, 2_400] as const
 /**
  * Maximum D1 queries per daily invocation before saving a checkpoint to R2 and resuming on the next
- * scheduled trigger. Leaves headroom below Cloudflare's 1,000 D1 queries/invocation paid cap.
+ * scheduled trigger. Paid deployments keep their existing export allowance.
  */
 export const MAX_QUERIES_PER_RUN = 600
 /** Lower D1 query cap on hourly resumes to leave headroom for purge and federation resync. */
@@ -185,6 +187,26 @@ export interface RunBackupOptions {
   checkpointRetryDelaysMs?: readonly number[]
   checkpointTtlMs?: number
   lockTtlMs?: number
+}
+
+// Keep the entire Free backup invocation below 40 statements, including retention.
+export const FREE_CRON_QUERIES = 39
+export const FREE_BACKUP_QUERIES = 32
+
+/** A page read and a guarded re-seal must both fit or a legacy row cannot make progress. */
+export function backupQueryLimit(value: string | undefined, fallback: number): number {
+  if (!value) return fallback
+  const parsed = Number(value)
+  if (/^[1-9]\d*$/.test(value) && parsed >= 2 && parsed <= fallback) return parsed
+  log('warn', 'backup.invalid_query_limit', { fallback })
+  return fallback
+}
+
+export function queryLimit(env: Bindings, paidLimit: number): number {
+  return backupQueryLimit(
+    env.BACKUP_MAX_QUERIES,
+    env.WORKERS_FREE === 'true' ? FREE_BACKUP_QUERIES : paidLimit,
+  )
 }
 
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
@@ -395,6 +417,58 @@ async function loadCheckpoint(
 }
 
 /**
+ * Encrypt the fields from this page before serialisation. Each row needs at most one
+ * compare-and-set. A concurrent update wins in D1, while the backup keeps the sealed
+ * snapshot it read. An unprocessed row is read again when its checkpoint resumes.
+ */
+async function prepareReseal(
+  env: Bindings,
+  db: D1Database,
+  table: string,
+  row: Record<string, unknown>,
+): Promise<D1PreparedStatement | null> {
+  if (table === 'users') {
+    const { uuid, api_key: key, totp_recover: code } = row
+    const sealed = await sealBackupUserSecrets(
+      env,
+      uuid as string,
+      key as string | null,
+      code as string | null,
+    )
+    if (sealed.api_key === key && sealed.totp_recover === code) return null
+    Object.assign(row, sealed)
+    return db
+      .prepare(
+        'UPDATE users SET api_key = ?, totp_recover = ? WHERE uuid = ? AND api_key IS ? AND totp_recover IS ?',
+      )
+      .bind(sealed.api_key, sealed.totp_recover, uuid, key, code)
+  }
+  const org = table === 'organization_twofactor'
+  const provider = org
+    ? row.atype === 6
+      ? 'org-duo'
+      : null
+    : row.atype === 0
+      ? 'authenticator'
+      : row.atype === 2
+        ? 'duo'
+        : null
+  if (!provider || typeof row.data !== 'string') return null
+  const owner = org ? row.organization_uuid : row.user_uuid
+  const original = row.data
+  const sealed = await sealBackupTwoFactor(env, provider, owner as string, original)
+  if (!sealed) return null
+  row.data = sealed
+  return db
+    .prepare(
+      org
+        ? 'UPDATE organization_twofactor SET data = ? WHERE uuid = ? AND data = ?'
+        : 'UPDATE twofactor SET data = ? WHERE uuid = ? AND data = ?',
+    )
+    .bind(sealed, row.uuid, original)
+}
+
+/**
  * Exports D1 to R2, optionally checkpointing progress to R2 when approaching the per-invocation
  * D1 query budget (`maxQueries`) so large databases complete across multiple cron invocations.
  */
@@ -450,10 +524,6 @@ export async function exportDatabaseStep(
     if (!resumed) {
       // A rerun with the same prefix must never leave an old manifest next to new parts.
       await bucket.delete(`${prefix}manifest.json`)
-      if (env) {
-        await sealLegacyUserSecrets(env)
-        await sealLegacyTwoFactorSecrets(env)
-      }
     }
 
     try {
@@ -527,6 +597,8 @@ export async function exportDatabaseStep(
         const name = tableNames[tableIndex] as string
         const tablePageSize = pageSizeForTable(name, requestedPageSize)
         const redact = REDACTED_COLUMNS[name]
+        const sensitive =
+          name === 'users' || name === 'twofactor' || name === 'organization_twofactor'
         const parts = currentParts
         let rows = currentRows
         let lines: string[] = []
@@ -568,22 +640,34 @@ export async function exportDatabaseStep(
           for (const rawRow of results) {
             const rowid = rawRow.__rowid as number
             const { __rowid: _rid, ...row } = rawRow
+            if (env && sensitive) {
+              const update = await prepareReseal(env, db, name, row)
+              if (update) {
+                if (budgetExhausted()) {
+                  await flush()
+                  currentParts = parts
+                  currentRows = rows
+                  return await saveCheckpoint()
+                }
+                queriesUsed++
+                await update.run()
+              }
+            }
             const line = encodeRow(redactRow(name, redact, row))
             lines.push(line)
             size += line.length + 1
             partRows++
             rows++
+            afterRowid = rowid
             if (size >= partBytes) {
               await flush()
               if (resume) {
-                afterRowid = rowid
                 currentParts = parts
                 currentRows = rows
                 await persistPeriodicCheckpoint()
               }
             }
           }
-          afterRowid = results[results.length - 1]?.__rowid as number
           if (results.length < tablePageSize) {
             tableDone = true
             break
@@ -659,6 +743,13 @@ function redactRow(
   row: Record<string, unknown>,
 ): Record<string, unknown> {
   const next = redact ? { ...row, ...pick(redact, row) } : { ...row }
+  if (table === 'users') {
+    // A manual export without a key must never copy legacy plaintext.
+    for (const field of ['api_key', 'totp_recover']) {
+      const value = next[field]
+      if (typeof value === 'string' && !value.startsWith('v1.')) next[field] = null
+    }
+  }
   const tfFields = REDACTED_TWOFACTOR_FIELDS[table]
   if (tfFields && typeof next.atype === 'number' && typeof next.data === 'string') {
     const field = tfFields[next.atype]
@@ -718,7 +809,7 @@ export async function runBackup(
       pageSize: options.pageSize,
       partBytes: options.partBytes ?? PART_BYTES,
       env,
-      maxQueries: options.maxQueries ?? MAX_QUERIES_PER_RUN,
+      maxQueries: options.maxQueries ?? queryLimit(env, MAX_QUERIES_PER_RUN),
       maxStepMs: options.maxStepMs ?? MAX_STEP_MS,
       clock: options.clock,
       checkpointIntervalMs: options.checkpointIntervalMs,
@@ -797,8 +888,37 @@ export async function resumeBackupIfPending(
 ): Promise<BackupResult | null> {
   const pending = await env.ATTACHMENTS.head(BACKUP_CHECKPOINT_KEY)
   if (!pending) return null
+  if (options.maxQueries !== undefined && options.maxQueries < 2) {
+    // Keep the checkpoint intact. A single spare query cannot also re-seal a legacy row.
+    log('warn', 'backup.resume_deferred', {}, env)
+    return null
+  }
   return runBackup(env, now, {
     ...options,
-    maxQueries: options.maxQueries ?? MAX_QUERIES_PER_HOURLY_RESUME,
+    maxQueries: options.maxQueries ?? queryLimit(env, MAX_QUERIES_PER_HOURLY_RESUME),
   })
+}
+
+/** A failed retention sweep must not suppress the daily backup. */
+export async function startDailyBackup(env: Bindings, now: Date): Promise<void> {
+  try {
+    // Each batch atomically deletes expired events and clamps delivery cursors.
+    const maxBatches = Math.floor((FREE_CRON_QUERIES - FREE_BACKUP_QUERIES) / 2)
+    await pruneExpiredEvents(
+      env,
+      now.getTime(),
+      env.WORKERS_FREE === 'true' ? { maxBatches } : undefined,
+    )
+  } catch (err) {
+    log('error', 'events.prune_failed', { errorKind: errorKind(err) }, env)
+  }
+  await runBackup(env, now)
+}
+
+/** One bounded Free export step. No other scheduled work shares this invocation. */
+export async function runFreeBackupStep(env: Bindings, scheduledTime: number): Promise<void> {
+  const free = { ...env, WORKERS_FREE: 'true' }
+  const now = new Date(scheduledTime)
+  if (now.getUTCHours() === BACKUP_HOUR) await startDailyBackup(free, now)
+  else await resumeBackupIfPending(free, now)
 }

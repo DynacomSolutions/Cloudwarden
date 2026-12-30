@@ -1,0 +1,53 @@
+import type { Context } from 'hono'
+import { sha256B64u } from '../auth/crypto'
+import type { Env, SmActor } from '../env'
+import type { SmContext } from './access'
+
+type Machine = Extract<SmActor, { kind: 'machine' }>
+
+const grants = (map: SmContext['projects']) =>
+  [...map].sort(([a], [b]) => a.localeCompare(b)).map(([id, rw]) => [id, rw.read, rw.write])
+
+/**
+ * Machine policies are direct grants. Their writes commit with the organisation revision.
+ * Membership and group grants can change independently, so member validators also bind the
+ * effective access maps. Only call after the live token and resource checks have passed.
+ */
+export async function privateEtag(
+  c: Context<Env>,
+  scope: SmContext | Machine,
+  resource: string,
+): Promise<Response | null> {
+  if (scope.revision === undefined) return null
+  const actor = 'actor' in scope ? scope.actor : scope
+  const identity =
+    actor.kind === 'machine'
+      ? [actor.organizationUuid, actor.serviceAccountUuid, actor.accessTokenUuid]
+      : [actor.user.uuid]
+  const member =
+    'actor' in scope && scope.actor.kind === 'user'
+      ? [
+          scope.orgUuid,
+          scope.memberUuid,
+          scope.admin,
+          grants(scope.projects),
+          grants(scope.secrets),
+          grants(scope.serviceAccounts),
+        ]
+      : null
+  const digest = await sha256B64u(
+    JSON.stringify([resource, scope.revision, actor.kind, identity, member]),
+  )
+  const etag = `W/"${digest}"`
+  c.set('privateEtag', etag)
+  const supplied = c.req.header('If-None-Match')
+  if (!supplied) return null
+  // Weak comparison for GET/HEAD. The wildcard is valid only as the entire field value.
+  const matches =
+    supplied.trim() === '*' ||
+    supplied.split(',').some((value) => {
+      const candidate = value.trim()
+      return candidate === etag || candidate === etag.slice(2)
+    })
+  return matches ? c.body(null, 304) : null
+}

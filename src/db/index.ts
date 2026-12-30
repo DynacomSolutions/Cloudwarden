@@ -1,7 +1,9 @@
 import { drizzle } from 'drizzle-orm/d1'
 import * as schema from './schema'
 
-export const createDb = (d1: D1Database) => drizzle(d1, { schema })
+// All callers use the SQL builder. Passing the full schema would rebuild Drizzle's
+// relational query metadata for every handle, including short-lived auth checks.
+export const createDb = (d1: D1Database) => drizzle(d1)
 export type Db = ReturnType<typeof createDb>
 export { schema }
 

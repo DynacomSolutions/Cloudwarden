@@ -222,7 +222,7 @@ export async function rotateAfterAccess(db: Db, lease: Pick<LeaseRow, 'cipherUui
 }
 
 /** A windowed lease that started within this time before a sweep still gets its sync push (once). */
-const START_LOOKBACK_MS = 10 * 60_000
+export const START_LOOKBACK_MS = 10 * 60_000
 
 /**
  * One pass of the access sweep: expires requests nobody decided or activated in time, marks leases

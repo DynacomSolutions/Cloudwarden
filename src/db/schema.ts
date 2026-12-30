@@ -736,7 +736,7 @@ export const smSecrets = sqliteTable(
     /** Set when the secret is in the trash (soft deleted); trashed secrets are hidden from reads. */
     deletedAt: integer('deleted_at'),
   },
-  (t) => [index('sm_secrets_organization_idx').on(t.organizationUuid)],
+  (t) => [index('sm_secrets_org_deleted_idx').on(t.organizationUuid, t.deletedAt)],
 )
 
 export const smSecretsProjects = sqliteTable(
@@ -861,7 +861,16 @@ export const smAccessPolicies = sqliteTable(
     index('sm_access_policies_project_idx').on(t.grantedProjectUuid),
     index('sm_access_policies_secret_idx').on(t.grantedSecretUuid),
     index('sm_access_policies_granted_sa_idx').on(t.grantedServiceAccountUuid),
-    index('sm_access_policies_sa_idx').on(t.serviceAccountUuid),
+    // Cover the machine grant lookup. The leading column still serves FK cascades.
+    index('sm_access_policies_sa_grants_idx').on(
+      t.serviceAccountUuid,
+      t.organizationUuid,
+      t.grantedProjectUuid,
+      t.grantedSecretUuid,
+      t.grantedServiceAccountUuid,
+      t.read,
+      t.write,
+    ),
   ],
 )
 

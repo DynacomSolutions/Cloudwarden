@@ -195,4 +195,6 @@ app.onError((err, c) => {
 
 export { app }
 export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env['Bindings']>
+export { BackupRunner } from './do/backup-runner'
 export { NotificationHub } from './do/notification-hub'
+export { PasswordKdf } from './do/password-kdf'

@@ -151,6 +151,8 @@ The proxy makes server-side requests to attacker-chosen hosts, so SSRF is the ma
 
 | Threat | Mitigation | Residual |
 |---|---|---|
+| Forged orchestrator/worker provenance or cross-project secret access | Project-namespace leases require an HS256 broker-signed JWT (`NAMESPACE_BROKER_SIGNING_SECRET`) verifying `iss`, `aud`, `iat`, `nbf`, `exp` (<= 900s), `sub` match with authenticated actor, `organizationId`, mandatory `grantGeneration`, and `threadChain` (depth derived as `threadChain.length - 1`, capped at 2). Unsigned claims return `403`. Secret routes enforce active lease + real-time generation checks on the primary database; shared `org:` namespaces are strictly read-only for non-admins. | Compromise of `NAMESPACE_BROKER_SIGNING_SECRET` allows minting provenance tokens until rotated via `NAMESPACE_BROKER_SIGNING_SECRET_PREVIOUS`. |
+| Audit log poisoning or secret leakage via provenance strings | Audit entries record the server-authenticated `actor_id` (`user:<uuid>` or `sa:<uuid>`), validate `principal`/`thread_id`/`bootstrap_approval_id` against strict regexes, and store fixed reason codes instead of unverified caller free-text. | |
 | Backup theft (R2) | Private bucket, token scoping, 14 day retention, device refresh and push tokens redacted, `backups/` prefix never served (`src/blob-keys.ts`), `docs/backup.md` | Backups are as sensitive as the database |
 | Inconsistent backup | Exports are paged, not a snapshot; documented, with D1 Time Travel as the consistent option | Related rows may be out of step after a restore |
 | Platform invocation logs leak URLs | Invocation logs disabled; only allow-listed app logs kept | |

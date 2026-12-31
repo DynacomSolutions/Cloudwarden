@@ -108,6 +108,16 @@ export interface Bindings {
   GITHUB_SYNC_TRANSPORT?: { fetch(request: Request): Promise<Response> }
   /** Test seam: replaces outbound `fetch` for Doppler Secrets Manager sync calls. */
   DOPPLER_TRANSPORT?: { fetch(request: Request): Promise<Response> }
+
+  // Project namespace signed broker provenance (mo-955iys)
+  /** HS256 signing secret (at least 32 characters) used by the agent broker to sign provenance tokens. */
+  NAMESPACE_BROKER_SIGNING_SECRET?: string
+  /** Previous broker signing secret, accepted for verification only while rotating. */
+  NAMESPACE_BROKER_SIGNING_SECRET_PREVIOUS?: string
+  /** Expected `iss` claim on broker provenance tokens. Defaults to `cloudwarden-broker`. */
+  NAMESPACE_BROKER_ISSUER?: string
+  /** Expected `aud` claim on broker provenance tokens. Defaults to `cloudwarden-sm`. */
+  NAMESPACE_BROKER_AUDIENCE?: string
 }
 
 export type User = typeof users.$inferSelect

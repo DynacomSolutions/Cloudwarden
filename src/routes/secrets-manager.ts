@@ -16,6 +16,7 @@ import { batch } from '../orgs/util'
 import {
   actorEventFields,
   actorOf,
+  assertNamespaceAccess,
   bumpSecretsRevision,
   creatorPolicy,
   forbidden,
@@ -48,6 +49,7 @@ import {
   serviceAccountJson,
 } from '../sm/data'
 import { privateEtag } from '../sm/etag'
+import { NAMESPACE_LEASE_HEADER } from '../sm/project-namespace'
 import { parseBody } from '../validation'
 import { chunk } from '../vault/ciphers'
 
@@ -85,7 +87,8 @@ const param = (c: Ctx, name: string) => {
   if (!isUuid(v)) throw notFound()
   return v.toLowerCase()
 }
-const ctxFor = (c: Ctx, db: Db, orgUuid: string) => loadContext(db, actorOf(c), orgUuid)
+const ctxFor = (c: Ctx, db: Db, orgUuid: string) =>
+  loadContext(db, actorOf(c), orgUuid, c.req.header(NAMESPACE_LEASE_HEADER))
 
 /** Only these two lists are available to every live machine in its own organisation, even
  * with zero grants. A match avoids reading any policies or materialising the list. */
@@ -96,11 +99,12 @@ async function listContext(
 ) {
   const orgUuid = param(c, 'orgId')
   const actor = actorOf(c)
+  const leaseId = c.req.header(NAMESPACE_LEASE_HEADER)
   if (actor.kind === 'machine') {
     if (actor.organizationUuid !== orgUuid) throw notFound('Organization')
-    return (await privateEtag(c, actor, resource)) ?? loadContext(db, actor, orgUuid)
+    return (await privateEtag(c, actor, resource)) ?? loadContext(db, actor, orgUuid, leaseId)
   }
-  const ctx = await loadContext(db, actor, orgUuid)
+  const ctx = await loadContext(db, actor, orgUuid, leaseId)
   return (await privateEtag(c, ctx, resource)) ?? ctx
 }
 
@@ -165,6 +169,7 @@ secretsManager.get('/api/projects/:id', async (c) => {
     .where(eq(schema.smProjects.uuid, id))
   if (!scope) throw notFound('Project')
   const ctx = await ctxFor(c, db, scope.organizationUuid)
+  assertNamespaceAccess(ctx, [id], 'read')
   const rw = projectAccess(ctx, id)
   check(rw, 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project:${id}`)
@@ -190,6 +195,7 @@ secretsManager.put('/api/projects/:id', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, p.organizationUuid)
+  assertNamespaceAccess(ctx, [p.uuid], 'write')
   check(projectAccess(ctx, p.uuid), 'write', 'Project')
   const now = Date.now()
   await batch(db, [
@@ -309,6 +315,7 @@ async function writableProjects(db: Db, ctx: SmContext, ids: string[]) {
   if (rows.length !== uuids.length || rows.some((p) => p.organizationUuid !== ctx.orgUuid)) {
     throw notFound('Project')
   }
+  assertNamespaceAccess(ctx, uuids, 'write')
   for (const p of rows) check(projectAccess(ctx, p.uuid), 'write', 'Project')
   // Only owners and admins may keep secrets outside any project.
   if (uuids.length === 0 && !ctx.admin) throw forbidden()
@@ -638,6 +645,7 @@ secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'projectId'))
   const ctx = await ctxFor(c, db, p.organizationUuid)
+  assertNamespaceAccess(ctx, [p.uuid], 'read')
   check(projectAccess(ctx, p.uuid), 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project-secrets:${p.uuid}`)
   if (notModified) return notModified
@@ -656,7 +664,15 @@ secretsManager.post('/api/secrets/get-by-ids', async (c) => {
   // One organisation per request, like the SDK sends; anything missing or unreadable is a 404.
   if (rows.length !== uuids.length || orgs.length !== 1) throw notFound('Secret')
   const ctx = await ctxFor(c, db, orgs[0] as string)
-  const readable = readableRows(ctx, rows, await projectsOfSecrets(db, uuids))
+  const projectsMap = await projectsOfSecrets(db, uuids)
+  for (const s of rows) {
+    assertNamespaceAccess(
+      ctx,
+      (projectsMap.get(s.uuid) ?? []).map((p) => p.id),
+      'read',
+    )
+  }
+  const readable = readableRows(ctx, rows, projectsMap)
   if (readable.length !== uuids.length) throw notFound('Secret')
   await recordRetrieval(
     c,
@@ -709,6 +725,12 @@ secretsManager.get('/api/secrets/:id', async (c) => {
   const db = db_(c)
   const s = await findSecret(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, s.organizationUuid)
+  const projects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
+  assertNamespaceAccess(
+    ctx,
+    projects.map((p) => p.id),
+    'read',
+  )
   const out = await secretResponse(db, ctx, s)
   check(out, 'read', 'Secret')
   await recordRetrieval(c, db, ctx, [s])
@@ -749,6 +771,12 @@ secretsManager.put('/api/secrets/:id', async (c) => {
   const db = db_(c)
   const s = await findSecret(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, s.organizationUuid)
+  const existingProjects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
+  assertNamespaceAccess(
+    ctx,
+    existingProjects.map((p) => p.id),
+    'write',
+  )
   check(await secretResponse(db, ctx, s), 'write', 'Secret')
   const now = Date.now()
   const projects = body.projectIds == null ? null : await writableProjects(db, ctx, body.projectIds)
@@ -1775,6 +1803,12 @@ const versionJson = (r: VersionRow) => ({
 async function secretFor(c: Ctx, db: Db, secretUuid: string, need: 'read' | 'write') {
   const s = await findSecret(db, secretUuid)
   const ctx = await ctxFor(c, db, s.organizationUuid)
+  const projects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
+  assertNamespaceAccess(
+    ctx,
+    projects.map((p) => p.id),
+    need,
+  )
   const out = await secretResponse(db, ctx, s)
   check(out, need, 'Secret')
   return { s, ctx }

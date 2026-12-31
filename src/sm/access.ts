@@ -5,6 +5,12 @@ import { type Db, schema } from '../db'
 import type { Env, SmActor } from '../env'
 import { ApiError } from '../errors'
 import { Role, Status } from '../orgs/constants'
+import {
+  evaluateBoundProjectAccess,
+  loadValidLease,
+  type NamespaceRow,
+  type ValidatedLease,
+} from './project-namespace'
 
 export interface Rw {
   read: boolean
@@ -32,6 +38,10 @@ export interface SmContext {
   projects: Map<string, Rw>
   secrets: Map<string, Rw>
   serviceAccounts: Map<string, Rw>
+  /** Project-namespace rows (`app:` and `org:`) linked to projects in this org (mo-955iys). */
+  namespaces: Map<string, NamespaceRow>
+  /** Real-time verified lease from `x-cloudwarden-namespace-lease`, if supplied and valid. */
+  namespaceLease: ValidatedLease | null
 }
 
 export const notFound = (what = 'Resource') => new ApiError(404, `${what} not found.`)
@@ -53,7 +63,12 @@ export function requireUser(ctx: SmContext) {
  * `accessSecretsManager`; machine accounts only reach their own organisation. Anything else is a
  * 404 so organisations stay invisible to outsiders.
  */
-export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Promise<SmContext> {
+export async function loadContext(
+  db: Db,
+  actor: SmActor,
+  orgUuid: string,
+  leaseId?: string,
+): Promise<SmContext> {
   const ctx: SmContext = {
     orgUuid,
     revision: actor.kind === 'machine' ? actor.revision : undefined,
@@ -64,6 +79,8 @@ export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Prom
     projects: new Map(),
     secrets: new Map(),
     serviceAccounts: new Map(),
+    namespaces: new Map(),
+    namespaceLease: null,
   }
   const grantees: SQL[] = []
   if (actor.kind === 'machine') {
@@ -96,6 +113,16 @@ export async function loadContext(db: Db, actor: SmActor, orgUuid: string): Prom
     grantees.push(inArray(schema.smAccessPolicies.groupUuid, memberGroups(db, m.uuid)))
   }
   if (ctx.admin) return ctx
+  const nsRows = await db
+    .select()
+    .from(schema.smProjectNamespaces)
+    .where(eq(schema.smProjectNamespaces.organizationUuid, orgUuid))
+  for (const ns of nsRows) {
+    if (ns.projectUuid) ctx.namespaces.set(ns.projectUuid, ns)
+  }
+  if (ctx.namespaces.size > 0 && leaseId) {
+    ctx.namespaceLease = await loadValidLease(db, ctx, leaseId)
+  }
   const grants = schema.smAccessPolicies
   const rows = await db
     .select({
@@ -129,14 +156,47 @@ export const memberGroups = (db: Db, memberUuid: string) =>
     .from(schema.groupsUsers)
     .where(eq(schema.groupsUsers.organizationUserUuid, memberUuid))
 
-export const projectAccess = (ctx: SmContext, projectUuid: string): Rw =>
-  ctx.admin ? FULL : (ctx.projects.get(projectUuid) ?? NONE)
+export const projectAccess = (ctx: SmContext, projectUuid: string): Rw => {
+  if (ctx.admin) return FULL
+  const base = ctx.projects.get(projectUuid) ?? NONE
+  const ns = ctx.namespaces.get(projectUuid)
+  if (!ns) return base
+  const canRead = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'read').allowed
+  const canWrite = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'write').allowed
+  return {
+    read: base.read && canRead,
+    write: base.write && canWrite,
+  }
+}
 
-/** A secret is reachable through a direct policy or through any project it belongs to. */
+/** Fails closed with 403 when any referenced project is bound to a namespace that denies `need`. */
+export function assertNamespaceAccess(
+  ctx: SmContext,
+  projectUuids: readonly string[],
+  need: 'read' | 'write',
+): void {
+  if (ctx.admin) return
+  for (const p of projectUuids) {
+    const ns = ctx.namespaces.get(p)
+    if (!ns) continue
+    const decision = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, need)
+    if (!decision.allowed) throw new ApiError(403, decision.reason)
+  }
+}
+
+/** A secret is reachable through a direct policy or through any project it belongs to.
+ * If any linked project is bound to a project/org namespace, that namespace MUST also allow access. */
 export function secretAccess(ctx: SmContext, secretUuid: string, projectUuids: string[]): Rw {
   if (ctx.admin) return FULL
   let rw = ctx.secrets.get(secretUuid) ?? NONE
-  for (const p of projectUuids) rw = merge(rw, projectAccess(ctx, p))
+  for (const p of projectUuids) rw = merge(rw, ctx.projects.get(p) ?? NONE)
+  for (const p of projectUuids) {
+    const ns = ctx.namespaces.get(p)
+    if (!ns) continue
+    const canRead = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'read').allowed
+    const canWrite = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'write').allowed
+    rw = { read: rw.read && canRead, write: rw.write && canWrite }
+  }
   return rw
 }
 

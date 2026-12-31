@@ -1218,3 +1218,5 @@ export * from '../pam/schema'
 
 // Doppler inbound sync for Secrets Manager (mo-fd4hu9).
 export * from '../sm/doppler-schema'
+// Project-scoped secret namespaces and standing RBAC (mo-955iys).
+export * from '../sm/project-namespace-schema'

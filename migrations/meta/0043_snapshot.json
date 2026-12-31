@@ -9592,6 +9592,14 @@
           "autoincrement": false,
           "default": "'active'"
         },
+        "custody_mode": {
+          "name": "custody_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": "'short_lived_lease'"
+        },
         "revoked_at": {
           "name": "revoked_at",
           "type": "integer",

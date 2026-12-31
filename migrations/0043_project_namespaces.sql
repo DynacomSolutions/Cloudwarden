@@ -78,6 +78,7 @@ CREATE TABLE `sm_project_namespaces` (
 	`grant_generation` integer DEFAULT 1 NOT NULL,
 	`bootstrap_approval_id` text NOT NULL,
 	`status` text DEFAULT 'active' NOT NULL,
+	`custody_mode` text DEFAULT 'short_lived_lease' NOT NULL,
 	`revoked_at` integer,
 	`revoked_by_user_uuid` text,
 	`revocation_reason` text,

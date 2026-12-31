@@ -44,6 +44,8 @@ export const smProjectNamespaces = sqliteTable(
     bootstrapApprovalId: text('bootstrap_approval_id').notNull(),
     /** `active` | `revoked`. */
     status: text('status').notNull().default('active'),
+    /** `short_lived_lease` | `proxy_only`. */
+    custodyMode: text('custody_mode').notNull().default('short_lived_lease'),
     revokedAt: integer('revoked_at'),
     revokedByUserUuid: text('revoked_by_user_uuid'),
     revocationReason: text('revocation_reason'),

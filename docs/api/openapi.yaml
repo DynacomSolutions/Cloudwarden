@@ -22818,6 +22818,14 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                custodyMode:
+                  type: string
+                  enum:
+                  - short_lived_lease
+                  - proxy_only
+                  default: short_lived_lease
+                  description: Custody mode for secrets in this namespace. `proxy_only` requires a `proxy_operation` lease with verified `target_app_id`.
       responses:
         '201':
           description: Namespace created or re-bootstrapped
@@ -22826,7 +22834,7 @@ paths:
         '403':
           description: Admin access required
         '409':
-          description: Active namespace already exists or projectId is already bound to another namespace
+          description: Active namespace already exists, projectId is already bound to another namespace, or revoked namespace reactivation specified a different projectId
   /api/organizations/{orgId}/project-namespaces/org:
     post:
       tags:
@@ -22846,13 +22854,21 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                custodyMode:
+                  type: string
+                  enum:
+                  - short_lived_lease
+                  - proxy_only
+                  default: short_lived_lease
+                  description: Custody mode for secrets in this org namespace. `proxy_only` requires a `proxy_operation` lease with verified `target_app_id`.
       responses:
         '201':
           description: Org namespace created
         '403':
           description: Admin access required
         '409':
-          description: Active org namespace already exists or projectId is already bound to another namespace
+          description: Active org namespace already exists, projectId is already bound to another namespace, or revoked namespace reactivation specified a different projectId
   /api/organizations/{orgId}/project-namespaces/{nsId}:
     get:
       tags:
@@ -22964,6 +22980,7 @@ paths:
       tags:
       - secrets-manager
       summary: Issue a short-lived namespace lease from a signed broker provenance JWT
+      description: Returns a `leaseId` to send in the `X-Cloudwarden-Namespace-Lease` request header on Secrets Manager API requests. For `proxy_only` secrets (`*_ASC_API_KEY_P8_BASE64` or namespaces with `custodyMode: proxy_only`), callers must request `operation: proxy_operation` with an explicit verified `targetAppId` claim.
       operationId: issueProjectNamespaceLease
       parameters:
       - name: orgId
@@ -22992,13 +23009,15 @@ paths:
                   enum:
                   - read
                   - sign
+                  - proxy_operation
                   - write
                   - update
                   - delete
                   - rotate
                 sharedRef:
-                  type: string
-                  nullable: true
+                  type:
+                  - string
+                  - 'null'
                 ttlSeconds:
                   type: integer
                   minimum: 30

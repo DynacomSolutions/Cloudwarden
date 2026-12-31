@@ -68,7 +68,27 @@ export const ACCESS_POLICIES = [
 ] as const
 export type AccessPolicy = (typeof ACCESS_POLICIES)[number]
 
-export const READ_OPERATIONS = ['read', 'sign'] as const
+export const CUSTODY_MODES = ['short_lived_lease', 'proxy_only'] as const
+export type CustodyMode = (typeof CUSTODY_MODES)[number]
+
+/** Case-sensitive suffix identifying Apple App Store Connect API keys that are strictly proxy-only. */
+export const PROXY_ONLY_KEY_SUFFIX = '_ASC_API_KEY_P8_BASE64'
+
+export function isProxyOnlyKey(key: string | null | undefined): boolean {
+  if (!key) return false
+  return key.endsWith(PROXY_ONLY_KEY_SUFFIX)
+}
+
+export function isProxyOnlySecret(
+  key: string | null | undefined,
+  nsList: readonly Pick<NamespaceRow, 'custodyMode'>[] | undefined,
+): boolean {
+  if (isProxyOnlyKey(key)) return true
+  if (!nsList) return false
+  return nsList.some((ns) => ns.custodyMode === 'proxy_only')
+}
+
+export const READ_OPERATIONS = ['read', 'sign', 'proxy_operation'] as const
 export const WRITE_OPERATIONS = ['write', 'update', 'delete', 'rotate'] as const
 export const LEASE_OPERATIONS = [...READ_OPERATIONS, ...WRITE_OPERATIONS] as const
 export type LeaseOperation = (typeof LEASE_OPERATIONS)[number]
@@ -101,6 +121,7 @@ export const projectSecretNamespaceSchema = z
     allowedPrincipals: allowedPrincipalsSchema,
     sharedReadOnlyRefs: z.array(canonicalOrgRefSchema).max(64).default([]),
     grantGeneration: z.number().int().min(1).default(1),
+    custodyMode: z.enum(CUSTODY_MODES).default('short_lived_lease'),
     bootstrapApprovalId: bootstrapApprovalIdSchema,
   })
   .strict()
@@ -150,6 +171,7 @@ export const orgNamespaceCreateSchema = z
     schemaVersion: z.literal(PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION),
     namespace: canonicalOrgRefSchema,
     projectId: z.string().uuid().nullish(),
+    custodyMode: z.enum(CUSTODY_MODES).default('short_lived_lease'),
     bootstrapApprovalId: bootstrapApprovalIdSchema,
   })
   .strict()
@@ -197,7 +219,7 @@ export interface VerifiedProvenance {
   organizationUuid: string
   principal: string
   orchestratorProject: string
-  targetAppId: string
+  targetAppId: string | null
   threadChain: string[]
   threadId: string
   parentThreadId: string | null
@@ -430,7 +452,7 @@ export async function verifyBrokerProvenanceToken(
       organizationUuid: claims.organizationId.toLowerCase(),
       principal: claims.principal,
       orchestratorProject: claims.orchestratorProject,
-      targetAppId: claims.targetAppId ?? claims.orchestratorProject,
+      targetAppId: claims.targetAppId ?? null,
       threadChain,
       threadId,
       parentThreadId,
@@ -540,6 +562,15 @@ export function evaluateNamespaceAccess(
       return deny('delegation_depth_exceeded', 'Delegation depth exceeds namespace maximum.')
     }
   }
+  if (
+    operation === 'proxy_operation' &&
+    (!provenance.targetAppId || provenance.targetAppId.trim().length === 0)
+  ) {
+    return deny(
+      'target_app_id_required',
+      'Proxy operation lease requires an explicit verified targetAppId claim.',
+    )
+  }
   if (sharedRef) {
     if (orgOfSlug(sharedRef.slice(4)) !== orgOfSlug(ns.repository)) {
       return deny(
@@ -594,6 +625,7 @@ export const namespaceJson = (ns: NamespaceRow, sharedRefs: string[]) => ({
   grantGeneration: ns.grantGeneration,
   bootstrapApprovalId: ns.bootstrapApprovalId,
   status: ns.status,
+  custodyMode: ns.custodyMode,
   revokedAt: ns.revokedAt === null ? null : iso(ns.revokedAt),
   revocationReason: ns.revocationReason,
   creationDate: iso(ns.createdAt),
@@ -953,6 +985,36 @@ export function evaluateBoundProjectAccess(
       allowed: false,
       reasonCode: 'lease_operation_denied',
       reason: 'Delete operation requires a delete or write namespace lease.',
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Deterministic enforcement for `proxy_only` secrets (`*_ASC_API_KEY_P8_BASE64` or namespaces with
+ * `custody_mode = 'proxy_only'`). Only a lease explicitly granted `proxy_operation` with a
+ * non-empty broker-verified `target_app_id` may read such a secret (mo-955iys, ADR §3.2).
+ */
+export function evaluateProxyOnlyAccess(
+  ctx: SmContext,
+  key: string | null | undefined,
+  nsList: readonly NamespaceRow[] | undefined,
+): { allowed: true } | { allowed: false; reason: string; reasonCode: string } {
+  if (!isProxyOnlySecret(key, nsList)) return { allowed: true }
+  if (ctx.admin && !ctx.namespaceLease) return { allowed: true }
+  const lease = ctx.namespaceLease?.lease ?? null
+  if (lease?.operation !== 'proxy_operation') {
+    return {
+      allowed: false,
+      reasonCode: 'proxy_only_operation_required',
+      reason: 'Proxy-only secret cannot be read with an ordinary lease; proxy_operation required.',
+    }
+  }
+  if (!lease.targetAppId || lease.targetAppId.trim().length === 0) {
+    return {
+      allowed: false,
+      reasonCode: 'target_app_id_required',
+      reason: 'Proxy operation lease requires a non-empty verified target_app_id.',
     }
   }
   return { allowed: true }

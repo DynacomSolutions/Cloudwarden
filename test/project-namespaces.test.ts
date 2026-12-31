@@ -813,6 +813,7 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       grantGeneration: 1,
       bootstrapApprovalId: 'moq-test0001',
       status: 'active',
+      custodyMode: 'short_lived_lease',
       revokedAt: null,
       revokedByUserUuid: null,
       revocationReason: null,
@@ -974,5 +975,413 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       expect(hit, `expected audit row for ${action}`).toBeTruthy()
       expect(hit.target_app_id).toBe('app:example-org/r3app')
     }
+  })
+
+  // ===== Round 4 Opus 5.6 High security review regression tests (F1, F2, F3) =====
+
+  const auditRows = async (w: Awaited<ReturnType<typeof mkWorld>>, id: string) =>
+    ((await w.owner.json(`${w.base}/${id}/audit`)) as { data: any[] }).data
+
+  it('F1: rejects reactivating a revoked org: or app: namespace onto a different projectId', async () => {
+    const w = await mkWorld('f1rebind')
+
+    // org: namespace
+    const oldOrgP = await w.project('old-org')
+    const newOrgP = await w.project('new-org')
+    const orgSecret = await w.secret(oldOrgP, 'cert-val')
+    const orgNs = await w.owner.json(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/f1cert', { projectId: oldOrgP }),
+    )
+    expect((await w.callAs(w.member, `/api/secrets/${orgSecret}`)).status).toBe(403)
+    await w.owner.json(`${w.base}/${orgNs.id}/revoke`, 'POST', { reason: 'revoked' })
+
+    const orgRebind = await w.owner.call(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/f1cert', { projectId: newOrgP }),
+    )
+    expect(orgRebind.status).toBe(409)
+    expect((await w.callAs(w.member, `/api/secrets/${orgSecret}`)).status).toBe(403)
+    expect(
+      (
+        await w.callAs(w.member, `/api/secrets/${orgSecret}`, 'PUT', null, {
+          key: enc('K'),
+          value: enc('tampered'),
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await w.owner.call(
+          w.base,
+          'POST',
+          w.appBody('example-org/f1hijack', { projectId: oldOrgP }),
+        )
+      ).status,
+    ).toBe(409)
+
+    // Reactivating on the original projectId succeeds with incremented generation
+    const orgReactivate = await w.owner.call(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/f1cert', { projectId: oldOrgP }),
+    )
+    expect(orgReactivate.status).toBe(201)
+
+    // app: namespace
+    const oldAppP = await w.project('old-app')
+    const newAppP = await w.project('new-app')
+    const appSecret = await w.secret(oldAppP, 'app-val')
+    const appNs = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f1app', { projectId: oldAppP }),
+    )
+    await w.owner.json(`${w.base}/${appNs.id}/revoke`, 'POST', { reason: 'revoked' })
+
+    const appRebind = await w.owner.call(
+      w.base,
+      'POST',
+      w.appBody('example-org/f1app', { projectId: newAppP }),
+    )
+    expect(appRebind.status).toBe(409)
+    expect((await w.callAs(w.member, `/api/secrets/${appSecret}`)).status).toBe(403)
+    expect(
+      (
+        await w.callAs(w.member, `/api/secrets/${appSecret}`, 'PUT', null, {
+          key: enc('K'),
+          value: enc('tampered'),
+        })
+      ).status,
+    ).toBe(403)
+    const appReactivate = await w.owner.call(
+      w.base,
+      'POST',
+      w.appBody('example-org/f1app', { projectId: oldAppP }),
+    )
+    expect(appReactivate.status).toBe(201)
+  })
+
+  it('F2 Case 1: audits leased PUT moving an unbound secret into a bound project', async () => {
+    const w = await mkWorld('f2c1')
+    const p = await w.project('bound')
+    const loose = await w.project('loose')
+    const s = await w.secret(loose, 'x')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c1', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/f2c1', 'update')
+    const n0 = (await auditRows(w, ns.id)).length
+    const r = await w.callAs(w.member, `/api/secrets/${s}`, 'PUT', l.body.leaseId, {
+      key: enc('K'),
+      value: enc('moved-in'),
+      projectIds: [p],
+    })
+    expect(r.status).toBe(200)
+    const added = (await auditRows(w, ns.id)).slice(0, (await auditRows(w, ns.id)).length - n0)
+    expect(added.length).toBeGreaterThanOrEqual(1)
+    expect(added.some((row) => row.action === 'secret_write' && row.outcome === 'allowed')).toBe(
+      true,
+    )
+  })
+
+  it('F2 Case 2: audits leased project access-policy changes and unleased denials', async () => {
+    const w = await mkWorld('f2c2')
+    const p = await w.project('bound')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c2', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/f2c2', 'update')
+    const body = {
+      userAccessPolicyRequests: [{ granteeId: w.mid, read: true, write: true }],
+      groupAccessPolicyRequests: [],
+    }
+    const n0 = (await auditRows(w, ns.id)).length
+    const ok = await w.callAs(
+      w.member,
+      `/api/projects/${p}/access-policies/people`,
+      'PUT',
+      l.body.leaseId,
+      body,
+    )
+    expect(ok.status).toBe(200)
+    const n1 = (await auditRows(w, ns.id)).length - n0
+    expect(n1).toBe(1)
+
+    const saOk = await w.callAs(
+      w.member,
+      `/api/projects/${p}/access-policies/service-accounts`,
+      'PUT',
+      l.body.leaseId,
+      { serviceAccountAccessPolicyRequests: [] },
+    )
+    expect(saOk.status).toBe(200)
+    const nSa = (await auditRows(w, ns.id)).length - n0 - n1
+    expect(nSa).toBe(1)
+
+    const denied = await w.callAs(
+      w.member,
+      `/api/projects/${p}/access-policies/people`,
+      'PUT',
+      null,
+      body,
+    )
+    expect(denied.status).toBe(403)
+    const n2 = (await auditRows(w, ns.id)).length - n0 - n1 - nSa
+    expect(n2).toBe(1)
+  })
+
+  it('F2 Case 3: audits denied trash restore and empty with a read-only lease', async () => {
+    const w = await mkWorld('f2c3')
+    const p = await w.project('bound')
+    const s = await w.secret(p, 'x')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c3', { projectId: p }))
+    await w.owner.call('/api/secrets/delete', 'POST', [s])
+    const l = await w.lease(ns.id, 'example-org/f2c3', 'read')
+    const n0 = (await auditRows(w, ns.id)).length
+    const a = await w.callAs(
+      w.member,
+      `/api/secrets/${w.orgId}/trash/restore`,
+      'POST',
+      l.body.leaseId,
+      [s],
+    )
+    const b = await w.callAs(
+      w.member,
+      `/api/secrets/${w.orgId}/trash/empty`,
+      'POST',
+      l.body.leaseId,
+      [s],
+    )
+    expect(a.status).toBe(403)
+    expect(b.status).toBe(403)
+    expect((await auditRows(w, ns.id)).length - n0).toBe(2)
+  })
+
+  it('F2 Case 4: audits sync, list, and export with a revoked lease as access_denied', async () => {
+    const w = await mkWorld('f2c4')
+    const p = await w.project('bound')
+    await w.secret(p, 'x')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c4', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/f2c4', 'read')
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
+    const n0 = (await auditRows(w, ns.id)).length
+    for (const u of [
+      `/api/organizations/${w.orgId}/secrets/sync`,
+      `/api/organizations/${w.orgId}/secrets`,
+      `/api/sm/${w.orgId}/export`,
+    ]) {
+      const r = await w.callAs(w.member, u, 'GET', l.body.leaseId)
+      expect(r.status).toBe(200)
+      const j = await r.json()
+      expect(JSON.stringify(j)).not.toContain(enc('x'))
+    }
+    const rows = await auditRows(w, ns.id)
+    expect(rows.length - n0).toBe(3)
+    expect(
+      rows.slice(0, 3).every((r) => r.action === 'access_denied' && r.outcome === 'denied'),
+    ).toBe(true)
+  })
+
+  it('F2 Case 5: audits lease holder without base project policy before returning 404', async () => {
+    const w = await mkWorld('f2c5')
+    const p = await w.project('bound')
+    const s = await w.secret(p, 'x')
+    await w.owner.call(`/api/projects/${p}/access-policies/people`, 'PUT', {
+      userAccessPolicyRequests: [],
+      groupAccessPolicyRequests: [],
+    })
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c5', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/f2c5', 'read')
+    const n0 = (await auditRows(w, ns.id)).length
+    const r = await w.callAs(w.member, `/api/secrets/${s}`, 'GET', l.body.leaseId)
+    expect(r.status).toBe(404)
+    const rows = await auditRows(w, ns.id)
+    expect(rows.length - n0).toBe(1)
+    expect(rows[0].action).toBe('access_denied')
+    expect(rows[0].reason).toBe('base_policy_missing')
+  })
+
+  it('F2 Case 6: audits unlink attempt (projectIds: []) before returning 403', async () => {
+    const w = await mkWorld('f2c6')
+    const p = await w.project('bound')
+    const s = await w.secret(p, 'x')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c6', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/f2c6', 'write')
+    const n0 = (await auditRows(w, ns.id)).length
+    const r = await w.callAs(w.member, `/api/secrets/${s}`, 'PUT', l.body.leaseId, {
+      key: enc('K'),
+      value: enc('y'),
+      projectIds: [],
+    })
+    expect(r.status).toBe(403)
+    const rows = await auditRows(w, ns.id)
+    expect(rows.length - n0).toBe(1)
+    expect(rows[0].action).toBe('access_denied')
+    expect(rows[0].reason).toBe('secret_project_move_forbidden')
+  })
+
+  it('F2 Case 7: audits admin reads and writes using a valid namespace lease', async () => {
+    const w = await mkWorld('f2c7')
+    const p = await w.project('bound')
+    const s = await w.secret(p, 'x')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2c7', { projectId: p }))
+    const iat = nowSec()
+    const readTok = await signBrokerProvenanceToken(
+      {
+        iss: DEFAULT_BROKER_ISSUER,
+        aud: DEFAULT_BROKER_AUDIENCE,
+        sub: w.owner.uuid,
+        organizationId: w.orgId,
+        principal: 'orchestrator:example-org/f2c7',
+        orchestratorProject: 'example-org/f2c7',
+        threadChain: ['thread-orch-admin'],
+        grantGeneration: 1,
+        iat,
+        exp: iat + 300,
+      },
+      BROKER_SECRET,
+    )
+    const readLease = (await (
+      await w.owner.call(`${w.base}/${ns.id}/leases`, 'POST', {
+        operation: 'read',
+        provenanceToken: readTok,
+      })
+    ).json()) as any
+    const writeLease = (await (
+      await w.owner.call(`${w.base}/${ns.id}/leases`, 'POST', {
+        operation: 'update',
+        provenanceToken: readTok,
+      })
+    ).json()) as any
+
+    const n0 = (await auditRows(w, ns.id)).length
+    expect((await w.callAs(w.owner, `/api/secrets/${s}`, 'GET', readLease.leaseId)).status).toBe(
+      200,
+    )
+    expect(
+      (
+        await w.callAs(w.owner, `/api/secrets/${s}`, 'PUT', writeLease.leaseId, {
+          key: enc('K'),
+          value: enc('x2'),
+        })
+      ).status,
+    ).toBe(200)
+    expect((await auditRows(w, ns.id)).length - n0).toBe(2)
+  })
+
+  it('F3 & target_app_id: denies proxy_only secrets without proxy_operation + explicit targetAppId', async () => {
+    const w = await mkWorld('f3proxy')
+    const p = await w.project('proxy-proj')
+    const p2 = await w.project('key-proj')
+    const proxyNsSecret = await w.secret(p, 'RAW-P8-IN-PROXY-NS', { key: enc('CERT_DATA') })
+    const ascKeySecret = await w.secret(p2, 'RAW-P8-BY-KEY', {
+      key: 'APP_ASC_API_KEY_P8_BASE64',
+    })
+
+    const proxyNs = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f3proxy', { projectId: p, custodyMode: 'proxy_only' }),
+    )
+    expect(proxyNs.custodyMode).toBe('proxy_only')
+
+    const keyNs = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f3key', { projectId: p2 }),
+    )
+
+    // Omitted targetAppId on ordinary read lease does NOT fall back to orchestratorProject
+    const readLease = await w.lease(proxyNs.id, 'example-org/f3proxy', 'read')
+    expect(readLease.status).toBe(201)
+    expect(readLease.body.target_app_id).toBeNull()
+
+    // (a) Ordinary read lease denied with 403 + access_denied audit on proxy_only namespace
+    const n0 = (await auditRows(w, proxyNs.id)).length
+    const deniedNsRes = await w.callAs(
+      w.member,
+      `/api/secrets/${proxyNsSecret}`,
+      'GET',
+      readLease.body.leaseId,
+    )
+    expect(deniedNsRes.status).toBe(403)
+    const nsAuditAfterDeny = await auditRows(w, proxyNs.id)
+    expect(nsAuditAfterDeny.length - n0).toBe(1)
+    expect(nsAuditAfterDeny[0].action).toBe('access_denied')
+    expect(nsAuditAfterDeny[0].reason).toBe('proxy_only_operation_required')
+
+    // (a) Ordinary read lease denied with 403 + access_denied audit on *_ASC_API_KEY_P8_BASE64 key
+    const keyReadLease = await w.lease(keyNs.id, 'example-org/f3key', 'read')
+    const nk0 = (await auditRows(w, keyNs.id)).length
+    const deniedKeyRes = await w.callAs(
+      w.member,
+      `/api/secrets/${ascKeySecret}`,
+      'GET',
+      keyReadLease.body.leaseId,
+    )
+    expect(deniedKeyRes.status).toBe(403)
+    const keyAuditAfterDeny = await auditRows(w, keyNs.id)
+    expect(keyAuditAfterDeny.length - nk0).toBe(1)
+    expect(keyAuditAfterDeny[0].action).toBe('access_denied')
+    expect(keyAuditAfterDeny[0].reason).toBe('proxy_only_operation_required')
+
+    // (c) proxy_operation lease missing targetAppId is denied with 403
+    const missingTarget = await w.lease(proxyNs.id, 'example-org/f3proxy', 'proxy_operation')
+    expect(missingTarget.status).toBe(403)
+
+    // (b) proxy_operation lease with explicit verified targetAppId succeeds and records target_app_id
+    const proxyOpLease = await w.lease(proxyNs.id, 'example-org/f3proxy', 'proxy_operation', {
+      targetAppId: 'app:example-org/f3proxy',
+    })
+    expect(proxyOpLease.status).toBe(201)
+    expect(proxyOpLease.body.target_app_id).toBe('app:example-org/f3proxy')
+    const allowedRes = await w.callAs(
+      w.member,
+      `/api/secrets/${proxyNsSecret}`,
+      'GET',
+      proxyOpLease.body.leaseId,
+    )
+    expect(allowedRes.status).toBe(200)
+    const afterAllow = await auditRows(w, proxyNs.id)
+    expect(afterAllow[0].action).toBe('secret_read')
+    expect(afterAllow[0].target_app_id).toBe('app:example-org/f3proxy')
+  })
+
+  it('Polish: ETag changes when namespace lease changes or is revoked', async () => {
+    const w = await mkWorld('etagns')
+    const p = await w.project('bound')
+    await w.secret(p, 'etag-val')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/etagns', { projectId: p }))
+    const l = await w.lease(ns.id, 'example-org/etagns', 'read')
+
+    const { default: app } = await import('../src/index')
+    const { env } = await import('cloudflare:workers')
+    const { BASE } = await import('./helpers')
+    const getList = (leaseId: string | null, ifNoneMatch?: string) =>
+      app.fetch(
+        new Request(`${BASE}/api/organizations/${w.orgId}/secrets`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${w.member.token}`,
+            ...(leaseId ? { [NAMESPACE_LEASE_HEADER]: leaseId } : {}),
+            ...(ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : {}),
+          },
+        }),
+        { ...env, ...brokerEnv },
+      )
+
+    const rNoLease = await getList(null)
+    expect(rNoLease.status).toBe(200)
+    const etagNoLease = rNoLease.headers.get('ETag')
+    expect(etagNoLease).toBeTruthy()
+
+    const rWithLease = await getList(l.body.leaseId, etagNoLease ?? undefined)
+    expect(rWithLease.status).toBe(200)
+    const etagWithLease = rWithLease.headers.get('ETag')
+    expect(etagWithLease).toBeTruthy()
+    expect(etagWithLease).not.toBe(etagNoLease)
+
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
+    const rAfterRevoke = await getList(l.body.leaseId, etagWithLease ?? undefined)
+    expect(rAfterRevoke.status).toBe(200)
   })
 })

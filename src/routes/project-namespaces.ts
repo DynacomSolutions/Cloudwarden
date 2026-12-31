@@ -198,7 +198,14 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
   const slug = body.namespace.slice(4)
 
   if (existing && existing.status === 'revoked') {
-    const targetProjectUuid = projectUuid ?? existing.projectUuid
+    // F1: A revoked namespace may only be reactivated on its original projectUuid.
+    if (projectUuid !== null && projectUuid !== existing.projectUuid) {
+      throw new ApiError(
+        409,
+        'A revoked org namespace can only be reactivated on its original project.',
+      )
+    }
+    const targetProjectUuid = existing.projectUuid
     if (targetProjectUuid) {
       await assertProjectUnbound(db, ctx.orgUuid, targetProjectUuid, existing.uuid)
     }
@@ -210,6 +217,7 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
           .update(schema.smProjectNamespaces)
           .set({
             projectUuid: targetProjectUuid,
+            custodyMode: body.custodyMode,
             status: 'active',
             grantGeneration: bumpGenerationSql(),
             bootstrapApprovalId: body.bootstrapApprovalId,
@@ -265,6 +273,7 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
     grantGeneration: 1,
     bootstrapApprovalId: body.bootstrapApprovalId,
     status: 'active',
+    custodyMode: body.custodyMode,
     revokedAt: null,
     revokedByUserUuid: null,
     revocationReason: null,
@@ -347,7 +356,14 @@ projectNamespaces.post(BASE, async (c) => {
 
   // M6: Allow re-bootstrapping a previously revoked namespace with a strictly higher generation.
   if (existing && existing.status === 'revoked') {
-    const targetProjectUuid = projectUuid ?? existing.projectUuid
+    // F1: A revoked namespace may only be reactivated on its original projectUuid.
+    if (projectUuid !== null && projectUuid !== existing.projectUuid) {
+      throw new ApiError(
+        409,
+        'A revoked app namespace can only be reactivated on its original project.',
+      )
+    }
+    const targetProjectUuid = existing.projectUuid
     if (targetProjectUuid) {
       await assertProjectUnbound(db, ctx.orgUuid, targetProjectUuid, existing.uuid)
     }
@@ -364,6 +380,7 @@ projectNamespaces.post(BASE, async (c) => {
             maxDelegationDepth: body.allowedPrincipals.maxDelegationDepth,
             grantGeneration: bumpGenerationSql(),
             bootstrapApprovalId: body.bootstrapApprovalId,
+            custodyMode: body.custodyMode,
             status: 'active',
             revokedAt: null,
             revokedByUserUuid: null,
@@ -428,6 +445,7 @@ projectNamespaces.post(BASE, async (c) => {
     grantGeneration: body.grantGeneration,
     bootstrapApprovalId: body.bootstrapApprovalId,
     status: 'active',
+    custodyMode: body.custodyMode,
     revokedAt: null,
     revokedByUserUuid: null,
     revocationReason: null,

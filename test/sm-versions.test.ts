@@ -256,6 +256,7 @@ describe('import and export', () => {
       value: enc('v1'),
       note: enc('n1'),
       projectIds: [p.id],
+      proxyOnly: false,
     })
 
     // Import the same file into another organisation: fresh ids, links kept.

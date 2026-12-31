@@ -6,8 +6,11 @@ import type { Env, SmActor } from '../env'
 import { ApiError } from '../errors'
 import { Role, Status } from '../orgs/constants'
 import {
-  evaluateBoundProjectAccess,
+  buildNamespaceSecretAuditStatements,
+  evaluateBoundProjectListAccess,
+  type LeaseOperation,
   loadValidLease,
+  type NamespaceAuditAction,
   type NamespaceRow,
   type ValidatedLease,
 } from './project-namespace'
@@ -38,8 +41,9 @@ export interface SmContext {
   projects: Map<string, Rw>
   secrets: Map<string, Rw>
   serviceAccounts: Map<string, Rw>
-  /** Project-namespace rows (`app:` and `org:`) linked to projects in this org (mo-955iys). */
-  namespaces: Map<string, NamespaceRow>
+  /** Project-namespace rows (`app:` and `org:`) linked to projects in this org (mo-955iys).
+   * Stored as arrays so an `org:` binding can never be shadowed by an `app:` binding (R1). */
+  namespaces: Map<string, NamespaceRow[]>
   /** Real-time verified lease from `x-cloudwarden-namespace-lease`, if supplied and valid. */
   namespaceLease: ValidatedLease | null
 }
@@ -118,7 +122,10 @@ export async function loadContext(
     .from(schema.smProjectNamespaces)
     .where(eq(schema.smProjectNamespaces.organizationUuid, orgUuid))
   for (const ns of nsRows) {
-    if (ns.projectUuid) ctx.namespaces.set(ns.projectUuid, ns)
+    if (!ns.projectUuid) continue
+    const list = ctx.namespaces.get(ns.projectUuid)
+    if (list) list.push(ns)
+    else ctx.namespaces.set(ns.projectUuid, [ns])
   }
   if (ctx.namespaces.size > 0 && leaseId) {
     ctx.namespaceLease = await loadValidLease(db, ctx, leaseId)
@@ -159,13 +166,60 @@ export const memberGroups = (db: Db, memberUuid: string) =>
 export const projectAccess = (ctx: SmContext, projectUuid: string): Rw => {
   if (ctx.admin) return FULL
   const base = ctx.projects.get(projectUuid) ?? NONE
-  const ns = ctx.namespaces.get(projectUuid)
-  if (!ns) return base
-  const canRead = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'read').allowed
-  const canWrite = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'write').allowed
+  const nsList = ctx.namespaces.get(projectUuid)
+  if (!nsList || nsList.length === 0) return base
+  const canRead = evaluateBoundProjectListAccess(ctx, nsList, ctx.namespaceLease, 'read').allowed
+  const canWrite = evaluateBoundProjectListAccess(ctx, nsList, ctx.namespaceLease, 'write').allowed
   return {
     read: base.read && canRead,
     write: base.write && canWrite,
+  }
+}
+
+/** Collects all unique namespace rows linked to `projectUuids`. */
+export function namespacesForProjects(
+  ctx: SmContext,
+  projectUuids: readonly string[],
+): NamespaceRow[] {
+  const seen = new Set<string>()
+  const out: NamespaceRow[] = []
+  for (const p of projectUuids) {
+    const nsList = ctx.namespaces.get(p)
+    if (!nsList) continue
+    for (const ns of nsList) {
+      if (seen.has(ns.uuid)) continue
+      seen.add(ns.uuid)
+      out.push(ns)
+    }
+  }
+  return out
+}
+
+/** Returns true if any project in `projectUuids` is bound to a namespace (`app:` or `org:`). */
+export const hasBoundNamespace = (ctx: SmContext, projectUuids: readonly string[]): boolean =>
+  projectUuids.some((p) => (ctx.namespaces.get(p)?.length ?? 0) > 0)
+
+/** Records namespace audit rows for secret reads, writes, deletes, versions, sync, export, or denials (R3). */
+export async function recordNamespaceSecretAudit(
+  db: Db,
+  ctx: SmContext,
+  projectUuids: readonly string[],
+  action: NamespaceAuditAction,
+  operation: LeaseOperation | 'admin',
+  outcome: 'allowed' | 'denied',
+  reason: string,
+): Promise<void> {
+  if (ctx.admin) return
+  const nsRows = namespacesForProjects(ctx, projectUuids)
+  if (nsRows.length === 0) return
+  const stmts = buildNamespaceSecretAuditStatements(db, ctx, nsRows, {
+    action,
+    operation,
+    outcome,
+    reason,
+  })
+  if (stmts.length > 0) {
+    await db.batch(stmts as [(typeof stmts)[number], ...(typeof stmts)[number][]])
   }
 }
 
@@ -173,28 +227,61 @@ export const projectAccess = (ctx: SmContext, projectUuid: string): Rw => {
 export function assertNamespaceAccess(
   ctx: SmContext,
   projectUuids: readonly string[],
-  need: 'read' | 'write',
+  need: 'read' | 'write' | 'delete',
 ): void {
   if (ctx.admin) return
   for (const p of projectUuids) {
-    const ns = ctx.namespaces.get(p)
-    if (!ns) continue
-    const decision = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, need)
+    const nsList = ctx.namespaces.get(p)
+    if (!nsList || nsList.length === 0) continue
+    const decision = evaluateBoundProjectListAccess(ctx, nsList, ctx.namespaceLease, need)
     if (!decision.allowed) throw new ApiError(403, decision.reason)
   }
 }
 
+/** Like `assertNamespaceAccess`, but also records a structured `access_denied` audit row (R3). */
+export async function assertNamespaceAccessAudited(
+  db: Db,
+  ctx: SmContext,
+  projectUuids: readonly string[],
+  need: 'read' | 'write' | 'delete',
+  operation?: LeaseOperation,
+): Promise<void> {
+  if (ctx.admin) return
+  for (const p of projectUuids) {
+    const nsList = ctx.namespaces.get(p)
+    if (!nsList || nsList.length === 0) continue
+    const decision = evaluateBoundProjectListAccess(ctx, nsList, ctx.namespaceLease, need)
+    if (!decision.allowed) {
+      await recordNamespaceSecretAudit(
+        db,
+        ctx,
+        [p],
+        'access_denied',
+        operation ?? need,
+        'denied',
+        decision.reasonCode,
+      )
+      throw new ApiError(403, decision.reason)
+    }
+  }
+}
+
 /** A secret is reachable through a direct policy or through any project it belongs to.
- * If any linked project is bound to a project/org namespace, that namespace MUST also allow access. */
+ * If any linked project is bound to a project/org namespace, EVERY bound namespace MUST also allow access. */
 export function secretAccess(ctx: SmContext, secretUuid: string, projectUuids: string[]): Rw {
   if (ctx.admin) return FULL
   let rw = ctx.secrets.get(secretUuid) ?? NONE
   for (const p of projectUuids) rw = merge(rw, ctx.projects.get(p) ?? NONE)
   for (const p of projectUuids) {
-    const ns = ctx.namespaces.get(p)
-    if (!ns) continue
-    const canRead = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'read').allowed
-    const canWrite = evaluateBoundProjectAccess(ctx, ns, ctx.namespaceLease, 'write').allowed
+    const nsList = ctx.namespaces.get(p)
+    if (!nsList || nsList.length === 0) continue
+    const canRead = evaluateBoundProjectListAccess(ctx, nsList, ctx.namespaceLease, 'read').allowed
+    const canWrite = evaluateBoundProjectListAccess(
+      ctx,
+      nsList,
+      ctx.namespaceLease,
+      'write',
+    ).allowed
     rw = { read: rw.read && canRead, write: rw.write && canWrite }
   }
   return rw

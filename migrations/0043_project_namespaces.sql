@@ -14,6 +14,7 @@ CREATE TABLE `sm_namespace_audit_logs` (
 	`grant_generation` integer NOT NULL,
 	`bootstrap_approval_id` text,
 	`shared_ref` text,
+	`target_app_id` text,
 	`outcome` text NOT NULL,
 	`reason` text,
 	`lease_id` text,
@@ -31,6 +32,7 @@ CREATE TABLE `sm_namespace_leases` (
 	`namespace_uuid` text NOT NULL,
 	`shared_ref_namespace_uuid` text,
 	`shared_ref` text,
+	`target_app_id` text,
 	`operation` text NOT NULL,
 	`access_mode` text NOT NULL,
 	`actor_user_uuid` text,
@@ -87,4 +89,4 @@ CREATE TABLE `sm_project_namespaces` (
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sm_project_namespaces_org_ns_unique` ON `sm_project_namespaces` (`organization_uuid`,`namespace`);--> statement-breakpoint
 CREATE INDEX `sm_project_namespaces_org_idx` ON `sm_project_namespaces` (`organization_uuid`);--> statement-breakpoint
-CREATE INDEX `sm_project_namespaces_project_idx` ON `sm_project_namespaces` (`project_uuid`);
+CREATE UNIQUE INDEX `sm_project_namespaces_project_unique` ON `sm_project_namespaces` (`project_uuid`);

@@ -16,16 +16,18 @@ import { batch } from '../orgs/util'
 import {
   actorEventFields,
   actorOf,
-  assertNamespaceAccess,
+  assertNamespaceAccessAudited,
   bumpSecretsRevision,
   creatorPolicy,
   forbidden,
+  hasBoundNamespace,
   loadContext,
   memberGroups,
   notFound,
   type Policy,
   projectAccess,
   type Rw,
+  recordNamespaceSecretAudit,
   requireUser,
   type SmContext,
   secretAccess,
@@ -169,7 +171,7 @@ secretsManager.get('/api/projects/:id', async (c) => {
     .where(eq(schema.smProjects.uuid, id))
   if (!scope) throw notFound('Project')
   const ctx = await ctxFor(c, db, scope.organizationUuid)
-  assertNamespaceAccess(ctx, [id], 'read')
+  await assertNamespaceAccessAudited(db, ctx, [id], 'read', 'read')
   const rw = projectAccess(ctx, id)
   check(rw, 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project:${id}`)
@@ -184,6 +186,7 @@ secretsManager.get('/api/projects/:id', async (c) => {
       }),
     ])
   }
+  await recordNamespaceSecretAudit(db, ctx, [id], 'secret_read', 'read', 'allowed', 'project_read')
   if (notModified) return notModified
   const p = await findProject(db, id)
   if (p.organizationUuid !== ctx.orgUuid) throw notFound('Project')
@@ -195,7 +198,7 @@ secretsManager.put('/api/projects/:id', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, p.organizationUuid)
-  assertNamespaceAccess(ctx, [p.uuid], 'write')
+  await assertNamespaceAccessAudited(db, ctx, [p.uuid], 'write', 'update')
   check(projectAccess(ctx, p.uuid), 'write', 'Project')
   const now = Date.now()
   await batch(db, [
@@ -211,6 +214,15 @@ secretsManager.put('/api/projects/:id', async (c) => {
       ...actorEventFields(ctx),
     }),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    [p.uuid],
+    'secret_write',
+    'update',
+    'allowed',
+    'project_updated',
+  )
   return c.json(projectJson(await findProject(db, p.uuid), projectAccess(ctx, p.uuid)))
 })
 
@@ -264,27 +276,57 @@ async function bulkDelete<T extends Deletable>(
   return c.json(list(out))
 }
 
-secretsManager.post('/api/projects/delete', async (c) =>
-  bulkDelete(
+secretsManager.post('/api/projects/delete', async (c) => {
+  const db = db_(c)
+  const ids = await parseBody(c, idList)
+  const uuids = [...new Set(ids.filter(isUuid).map((s) => s.toLowerCase()))]
+  // R2: Forbid deleting ANY project bound to an existing namespace (`app:` or `org:`, active or revoked).
+  const boundRows =
+    uuids.length === 0
+      ? []
+      : await inChunks(uuids, (part) =>
+          db
+            .select({ projectUuid: schema.smProjectNamespaces.projectUuid })
+            .from(schema.smProjectNamespaces)
+            .where(inArray(schema.smProjectNamespaces.projectUuid, part)),
+        )
+  const boundProjects = new Set(
+    boundRows.map((r) => r.projectUuid).filter((x): x is string => x !== null),
+  )
+  return bulkDelete(
     c,
-    await parseBody(c, idList),
-    (db, ids) =>
-      inChunks(ids, (part) =>
-        db.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, part)),
+    ids,
+    (d, targetIds) =>
+      inChunks(targetIds, (part) =>
+        d.select().from(schema.smProjects).where(inArray(schema.smProjects.uuid, part)),
       ),
-    (ctx, p) => projectAccess(ctx, p.uuid).write,
-    (db, ctx, rows) =>
+    async (ctx, p) => {
+      if (boundProjects.has(p.uuid)) {
+        await recordNamespaceSecretAudit(
+          db,
+          ctx,
+          [p.uuid],
+          'access_denied',
+          'delete',
+          'denied',
+          'bound_project_delete_forbidden',
+        )
+        return false
+      }
+      return projectAccess(ctx, p.uuid).write
+    },
+    (d, ctx, rows) =>
       rows.flatMap((p) => [
-        db.delete(schema.smProjects).where(eq(schema.smProjects.uuid, p.uuid)),
-        eventStatement(db, c, {
+        d.delete(schema.smProjects).where(eq(schema.smProjects.uuid, p.uuid)),
+        eventStatement(d, c, {
           type: EventType.ProjectDeleted,
           organizationUuid: ctx.orgUuid,
           projectUuid: p.uuid,
           ...actorEventFields(ctx),
         }),
       ]),
-  ),
-)
+  )
+})
 
 // ----- secrets -----
 
@@ -315,7 +357,7 @@ async function writableProjects(db: Db, ctx: SmContext, ids: string[]) {
   if (rows.length !== uuids.length || rows.some((p) => p.organizationUuid !== ctx.orgUuid)) {
     throw notFound('Project')
   }
-  assertNamespaceAccess(ctx, uuids, 'write')
+  await assertNamespaceAccessAudited(db, ctx, uuids, 'write', 'write')
   for (const p of rows) check(projectAccess(ctx, p.uuid), 'write', 'Project')
   // Only owners and admins may keep secrets outside any project.
   if (uuids.length === 0 && !ctx.admin) throw forbidden()
@@ -490,6 +532,15 @@ secretsManager.post('/api/organizations/:orgId/secrets', async (c) => {
       ...actorEventFields(ctx),
     }),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    projects,
+    'secret_write',
+    'write',
+    'allowed',
+    'secret_created',
+  )
   return c.json(await secretResponse(db, ctx, await findSecret(db, uuid)))
 })
 
@@ -571,6 +622,15 @@ secretsManager.get('/api/organizations/:orgId/secrets/sync', async (c) => {
     ctx,
     rows.map((r) => r.s),
   )
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    rows.flatMap((r) => r.projects.map((p) => p.id)),
+    'secret_sync',
+    'read',
+    'allowed',
+    'secrets_synced',
+  )
   return c.json({
     object: 'secretsSync',
     hasChanges: true,
@@ -638,18 +698,38 @@ secretsManager.get('/api/organizations/:orgId/secrets', async (c) => {
   const db = db_(c)
   const ctx = await listContext(c, db, 'organization-secrets')
   if (ctx instanceof Response) return ctx
-  return c.json(await secretsWithProjects(db, ctx))
+  const payload = await secretsWithProjects(db, ctx)
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    payload.projects.map((p) => p.id),
+    'secret_read',
+    'read',
+    'allowed',
+    'secrets_listed',
+  )
+  return c.json(payload)
 })
 
 secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   const db = db_(c)
   const p = await findProject(db, param(c, 'projectId'))
   const ctx = await ctxFor(c, db, p.organizationUuid)
-  assertNamespaceAccess(ctx, [p.uuid], 'read')
+  await assertNamespaceAccessAudited(db, ctx, [p.uuid], 'read', 'read')
   check(projectAccess(ctx, p.uuid), 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project-secrets:${p.uuid}`)
   if (notModified) return notModified
-  return c.json(await secretsWithProjects(db, ctx, p.uuid))
+  const payload = await secretsWithProjects(db, ctx, p.uuid)
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    [p.uuid],
+    'secret_read',
+    'read',
+    'allowed',
+    'project_secrets_listed',
+  )
+  return c.json(payload)
 })
 
 secretsManager.post('/api/secrets/get-by-ids', async (c) => {
@@ -666,9 +746,11 @@ secretsManager.post('/api/secrets/get-by-ids', async (c) => {
   const ctx = await ctxFor(c, db, orgs[0] as string)
   const projectsMap = await projectsOfSecrets(db, uuids)
   for (const s of rows) {
-    assertNamespaceAccess(
+    await assertNamespaceAccessAudited(
+      db,
       ctx,
       (projectsMap.get(s.uuid) ?? []).map((p) => p.id),
+      'read',
       'read',
     )
   }
@@ -679,6 +761,15 @@ secretsManager.post('/api/secrets/get-by-ids', async (c) => {
     db,
     ctx,
     readable.map((r) => r.s),
+  )
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    readable.flatMap((r) => r.projects.map((p) => p.id)),
+    'secret_read',
+    'read',
+    'allowed',
+    'secrets_get_by_ids',
   )
   return c.json(list(readable.map((r) => baseSecretJson(r.s, r.projects))))
 })
@@ -703,7 +794,28 @@ secretsManager.post('/api/secrets/delete', async (c) =>
         projectIds: (projects.get(s.uuid) ?? []).map((p) => p.id),
       }))
     },
-    (ctx, s) => secretAccess(ctx, s.uuid, s.projectIds).write,
+    async (ctx, s) => {
+      const db = db_(c)
+      try {
+        await assertNamespaceAccessAudited(db, ctx, s.projectIds, 'delete', 'delete')
+      } catch (e) {
+        if (e instanceof ApiError) return false
+        throw e
+      }
+      const allowed = secretAccess(ctx, s.uuid, s.projectIds).write
+      if (allowed) {
+        await recordNamespaceSecretAudit(
+          db,
+          ctx,
+          s.projectIds,
+          'secret_delete',
+          'delete',
+          'allowed',
+          'secret_deleted',
+        )
+      }
+      return allowed
+    },
     (db, ctx, rows, now) =>
       // Deleting moves the secret to the trash; emptying the trash removes it for good.
       rows.flatMap((s) => [
@@ -726,14 +838,20 @@ secretsManager.get('/api/secrets/:id', async (c) => {
   const s = await findSecret(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, s.organizationUuid)
   const projects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
-  assertNamespaceAccess(
-    ctx,
-    projects.map((p) => p.id),
-    'read',
-  )
+  const existingProjectIds = projects.map((p) => p.id)
+  await assertNamespaceAccessAudited(db, ctx, existingProjectIds, 'read', 'read')
   const out = await secretResponse(db, ctx, s)
   check(out, 'read', 'Secret')
   await recordRetrieval(c, db, ctx, [s])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    existingProjectIds,
+    'secret_read',
+    'read',
+    'allowed',
+    'secret_read',
+  )
   return c.json(out)
 })
 
@@ -772,14 +890,31 @@ secretsManager.put('/api/secrets/:id', async (c) => {
   const s = await findSecret(db, param(c, 'id'))
   const ctx = await ctxFor(c, db, s.organizationUuid)
   const existingProjects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
-  assertNamespaceAccess(
-    ctx,
-    existingProjects.map((p) => p.id),
-    'write',
-  )
+  const existingProjectIds = existingProjects.map((p) => p.id)
+  await assertNamespaceAccessAudited(db, ctx, existingProjectIds, 'write', 'update')
   check(await secretResponse(db, ctx, s), 'write', 'Secret')
   const now = Date.now()
   const projects = body.projectIds == null ? null : await writableProjects(db, ctx, body.projectIds)
+  // R2: Forbid moving or unlinking a secret out of a namespace-bound project for non-admins.
+  if (projects !== null && !ctx.admin && hasBoundNamespace(ctx, existingProjectIds)) {
+    const prevKey = [...new Set(existingProjectIds.map((id) => id.toLowerCase()))].sort().join(',')
+    const nextKey = [...new Set(projects.map((id) => id.toLowerCase()))].sort().join(',')
+    if (prevKey !== nextKey) {
+      await recordNamespaceSecretAudit(
+        db,
+        ctx,
+        existingProjectIds,
+        'access_denied',
+        'update',
+        'denied',
+        'secret_project_move_forbidden',
+      )
+      throw new ApiError(
+        403,
+        'Secrets in a namespace-bound project cannot be moved or unlinked from their project.',
+      )
+    }
+  }
   const policies = await secretPolicyStatements(db, ctx, s.uuid, body.accessPoliciesRequests, now)
   await batch(db, [
     ...versionStatements(db, ctx, s, body.value, now),
@@ -804,6 +939,15 @@ secretsManager.put('/api/secrets/:id', async (c) => {
       ...actorEventFields(ctx),
     }),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    existingProjectIds,
+    'secret_write',
+    'update',
+    'allowed',
+    'secret_updated',
+  )
   return c.json(await secretResponse(db, ctx, await findSecret(db, s.uuid)))
 })
 
@@ -1723,6 +1867,16 @@ async function trashSelection(c: Ctx) {
 
 secretsManager.post('/api/secrets/:orgId/trash/empty', async (c) => {
   const { db, ctx, uuids } = await trashSelection(c)
+  const projectsMap = await projectsOfSecrets(db, uuids)
+  for (const id of uuids) {
+    await assertNamespaceAccessAudited(
+      db,
+      ctx,
+      (projectsMap.get(id) ?? []).map((p) => p.id),
+      'delete',
+      'delete',
+    )
+  }
   const now = Date.now()
   await batch(db, [
     ...uuids.flatMap((id) => [
@@ -1736,11 +1890,30 @@ secretsManager.post('/api/secrets/:orgId/trash/empty', async (c) => {
     ]),
     bumpSecretsRevision(db, ctx.orgUuid, now),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    uuids.flatMap((id) => (projectsMap.get(id) ?? []).map((p) => p.id)),
+    'secret_delete',
+    'delete',
+    'allowed',
+    'trash_emptied',
+  )
   return c.body(null, 200)
 })
 
 secretsManager.post('/api/secrets/:orgId/trash/restore', async (c) => {
   const { db, ctx, uuids } = await trashSelection(c)
+  const projectsMap = await projectsOfSecrets(db, uuids)
+  for (const id of uuids) {
+    await assertNamespaceAccessAudited(
+      db,
+      ctx,
+      (projectsMap.get(id) ?? []).map((p) => p.id),
+      'write',
+      'update',
+    )
+  }
   const now = Date.now()
   await batch(db, [
     ...uuids.flatMap((id) => [
@@ -1757,6 +1930,15 @@ secretsManager.post('/api/secrets/:orgId/trash/restore', async (c) => {
     ]),
     bumpSecretsRevision(db, ctx.orgUuid, now),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    uuids.flatMap((id) => (projectsMap.get(id) ?? []).map((p) => p.id)),
+    'secret_write',
+    'update',
+    'allowed',
+    'trash_restored',
+  )
   return c.body(null, 200)
 })
 
@@ -1800,29 +1982,35 @@ const versionJson = (r: VersionRow) => ({
 })
 
 /** The caller's context for the secret's organisation, with 404 unless they hold `need` on it. */
-async function secretFor(c: Ctx, db: Db, secretUuid: string, need: 'read' | 'write') {
+async function secretFor(c: Ctx, db: Db, secretUuid: string, need: 'read' | 'write' | 'delete') {
   const s = await findSecret(db, secretUuid)
   const ctx = await ctxFor(c, db, s.organizationUuid)
   const projects = (await projectsOfSecrets(db, [s.uuid])).get(s.uuid) ?? []
-  assertNamespaceAccess(
-    ctx,
-    projects.map((p) => p.id),
-    need,
-  )
+  const projectIds = projects.map((p) => p.id)
+  await assertNamespaceAccessAudited(db, ctx, projectIds, need, need)
   const out = await secretResponse(db, ctx, s)
-  check(out, need, 'Secret')
-  return { s, ctx }
+  check(out, need === 'delete' ? 'write' : need, 'Secret')
+  return { s, ctx, projectIds }
 }
 
 secretsManager.get('/api/secrets/:id/versions', async (c) => {
   const db = db_(c)
-  const { s } = await secretFor(c, db, param(c, 'id'), 'read')
+  const { s, ctx, projectIds } = await secretFor(c, db, param(c, 'id'), 'read')
   const rows = await versionRows(db, eq(schema.smSecretVersions.secretUuid, s.uuid))
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    projectIds,
+    'secret_version',
+    'read',
+    'allowed',
+    'secret_versions_listed',
+  )
   return c.json(list(rows.map(versionJson)))
 })
 
 /** Loads versions by id; every one must exist and be readable (or writable) by the caller. */
-async function versionsByIds(c: Ctx, db: Db, ids: string[], need: 'read' | 'write') {
+async function versionsByIds(c: Ctx, db: Db, ids: string[], need: 'read' | 'write' | 'delete') {
   const uuids = [...new Set(ids.map((i) => i.toLowerCase()))]
   if (!uuids.every(isUuid)) throw notFound('Secret version')
   const rows = await inChunks(uuids, (part) =>
@@ -1830,7 +2018,16 @@ async function versionsByIds(c: Ctx, db: Db, ids: string[], need: 'read' | 'writ
   )
   if (rows.length !== uuids.length) throw notFound('Secret version')
   for (const secretUuid of new Set(rows.map((r) => r.v.secretUuid))) {
-    await secretFor(c, db, secretUuid, need) // throws 404 or 403
+    const { ctx, projectIds } = await secretFor(c, db, secretUuid, need) // throws 404 or 403
+    await recordNamespaceSecretAudit(
+      db,
+      ctx,
+      projectIds,
+      need === 'delete' ? 'secret_delete' : 'secret_version',
+      need,
+      'allowed',
+      need === 'delete' ? 'secret_version_deleted' : 'secret_version_read',
+    )
   }
   return rows
 }
@@ -1849,7 +2046,7 @@ secretsManager.get('/api/secret-versions/:id', async (c) => {
 secretsManager.post('/api/secret-versions/delete', async (c) => {
   const ids = await parseBody(c, idList)
   const db = db_(c)
-  const rows = await versionsByIds(c, db, ids, 'write')
+  const rows = await versionsByIds(c, db, ids, 'delete')
   await batch(
     db,
     chunk(rows.map((r) => r.v.uuid)).map((part) =>
@@ -1862,7 +2059,7 @@ secretsManager.post('/api/secret-versions/delete', async (c) => {
 secretsManager.put('/api/secrets/:id/versions/restore', async (c) => {
   const { versionId } = await parseBody(c, z.object({ versionId: z.string() }))
   const db = db_(c)
-  const { s, ctx } = await secretFor(c, db, param(c, 'id'), 'write')
+  const { s, ctx, projectIds } = await secretFor(c, db, param(c, 'id'), 'write')
   if (!isUuid(versionId)) throw notFound('Secret version')
   const [row] = await versionRows(db, eq(schema.smSecretVersions.uuid, versionId.toLowerCase()))
   if (!row || row.v.secretUuid !== s.uuid) throw notFound('Secret version')
@@ -1881,6 +2078,15 @@ secretsManager.put('/api/secrets/:id/versions/restore', async (c) => {
       ...actorEventFields(ctx),
     }),
   ])
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    projectIds,
+    'secret_write',
+    'update',
+    'allowed',
+    'secret_version_restored',
+  )
   return c.json(await secretResponse(db, ctx, await findSecret(db, s.uuid)))
 })
 
@@ -1898,6 +2104,15 @@ secretsManager.get('/api/sm/:orgId/export', async (c) => {
       .from(schema.smProjects)
       .where(eq(schema.smProjects.organizationUuid, ctx.orgUuid))
   ).filter((p) => projectAccess(ctx, p.uuid).read)
+  await recordNamespaceSecretAudit(
+    db,
+    ctx,
+    [...projects.map((p) => p.uuid), ...rows.flatMap((r) => r.projects.map((p) => p.id))],
+    'secret_export',
+    'read',
+    'allowed',
+    'secrets_exported',
+  )
   return c.json({
     object: 'sm-export',
     projects: projects.map((p) => ({ id: p.uuid, name: p.name })),

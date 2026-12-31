@@ -3,7 +3,7 @@
 // creation/rotation, incremental sharedReadOnlyRefs additions, listing, generation bumps,
 // instant revocation (marking active leases revoked atomically), short-lived standing lease
 // issuance with cryptographically verified broker provenance, and non-forgeable audit logs.
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, ne } from 'drizzle-orm'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -73,6 +73,45 @@ async function findNamespace(db: Db, orgUuid: string, nsUuid: string): Promise<N
     .limit(1)
   if (!row) throw notFound('Project namespace')
   return row
+}
+
+async function assertProjectUnbound(
+  db: Db,
+  orgUuid: string,
+  projectUuid: string,
+  excludeNamespaceUuid?: string,
+): Promise<void> {
+  const conds = [
+    eq(schema.smProjectNamespaces.organizationUuid, orgUuid),
+    eq(schema.smProjectNamespaces.projectUuid, projectUuid),
+  ]
+  if (excludeNamespaceUuid) {
+    conds.push(ne(schema.smProjectNamespaces.uuid, excludeNamespaceUuid))
+  }
+  const [bound] = await db
+    .select({
+      uuid: schema.smProjectNamespaces.uuid,
+      namespace: schema.smProjectNamespaces.namespace,
+      kind: schema.smProjectNamespaces.kind,
+      status: schema.smProjectNamespaces.status,
+    })
+    .from(schema.smProjectNamespaces)
+    .where(and(...conds))
+    .limit(1)
+  if (bound) {
+    throw new ApiError(
+      409,
+      `Project is already bound to namespace ${bound.namespace} (${bound.kind}, ${bound.status}).`,
+    )
+  }
+}
+
+function isProjectUniqueError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return (
+    msg.includes('sm_project_namespaces_project_unique') ||
+    msg.includes('sm_project_namespaces.project_uuid')
+  )
 }
 
 async function verifyOrgRefsExist(
@@ -159,41 +198,56 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
   const slug = body.namespace.slice(4)
 
   if (existing && existing.status === 'revoked') {
+    const targetProjectUuid = projectUuid ?? existing.projectUuid
+    if (targetProjectUuid) {
+      await assertProjectUnbound(db, ctx.orgUuid, targetProjectUuid, existing.uuid)
+    }
     // Allow re-activating a revoked org namespace with incremented generation (M6).
     const nextGeneration = existing.grantGeneration + 1
-    await batch(db, [
-      db
-        .update(schema.smProjectNamespaces)
-        .set({
-          projectUuid: projectUuid ?? existing.projectUuid,
-          status: 'active',
-          grantGeneration: bumpGenerationSql(),
+    try {
+      await batch(db, [
+        db
+          .update(schema.smProjectNamespaces)
+          .set({
+            projectUuid: targetProjectUuid,
+            status: 'active',
+            grantGeneration: bumpGenerationSql(),
+            bootstrapApprovalId: body.bootstrapApprovalId,
+            revokedAt: null,
+            revokedByUserUuid: null,
+            revocationReason: null,
+            updatedAt: now,
+          })
+          .where(eq(schema.smProjectNamespaces.uuid, existing.uuid)),
+        namespaceAuditStatement(db, {
+          organizationUuid: ctx.orgUuid,
+          namespaceUuid: existing.uuid,
+          namespace: existing.namespace,
+          repository: existing.repository,
+          action: 'grant_created',
+          operation: 'admin',
+          actorId,
+          principal: actorId,
+          threadId: ADMIN_THREAD_ID,
+          grantGeneration: nextGeneration,
           bootstrapApprovalId: body.bootstrapApprovalId,
-          revokedAt: null,
-          revokedByUserUuid: null,
-          revocationReason: null,
-          updatedAt: now,
-        })
-        .where(eq(schema.smProjectNamespaces.uuid, existing.uuid)),
-      namespaceAuditStatement(db, {
-        organizationUuid: ctx.orgUuid,
-        namespaceUuid: existing.uuid,
-        namespace: existing.namespace,
-        repository: existing.repository,
-        action: 'grant_created',
-        operation: 'admin',
-        actorId,
-        principal: actorId,
-        threadId: ADMIN_THREAD_ID,
-        grantGeneration: nextGeneration,
-        bootstrapApprovalId: body.bootstrapApprovalId,
-        outcome: 'allowed',
-        reason: 'org_namespace_recreated',
-        timestamp: now,
-      }),
-    ])
+          outcome: 'allowed',
+          reason: 'org_namespace_recreated',
+          timestamp: now,
+        }),
+      ])
+    } catch (err) {
+      if (isProjectUniqueError(err)) {
+        throw new ApiError(409, 'Project is already bound to another namespace.')
+      }
+      throw err
+    }
     const updated = await findNamespace(db, ctx.orgUuid, existing.uuid)
     return c.json(namespaceJson(updated, []), 201)
+  }
+
+  if (projectUuid) {
+    await assertProjectUnbound(db, ctx.orgUuid, projectUuid)
   }
 
   const uuid = crypto.randomUUID()
@@ -218,25 +272,32 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
     updatedAt: now,
   }
 
-  await batch(db, [
-    db.insert(schema.smProjectNamespaces).values(row),
-    namespaceAuditStatement(db, {
-      organizationUuid: ctx.orgUuid,
-      namespaceUuid: uuid,
-      namespace: row.namespace,
-      repository: row.repository,
-      action: 'grant_created',
-      operation: 'admin',
-      actorId,
-      principal: actorId,
-      threadId: ADMIN_THREAD_ID,
-      grantGeneration: 1,
-      bootstrapApprovalId: body.bootstrapApprovalId,
-      outcome: 'allowed',
-      reason: 'org_namespace_created',
-      timestamp: now,
-    }),
-  ])
+  try {
+    await batch(db, [
+      db.insert(schema.smProjectNamespaces).values(row),
+      namespaceAuditStatement(db, {
+        organizationUuid: ctx.orgUuid,
+        namespaceUuid: uuid,
+        namespace: row.namespace,
+        repository: row.repository,
+        action: 'grant_created',
+        operation: 'admin',
+        actorId,
+        principal: actorId,
+        threadId: ADMIN_THREAD_ID,
+        grantGeneration: 1,
+        bootstrapApprovalId: body.bootstrapApprovalId,
+        outcome: 'allowed',
+        reason: 'org_namespace_created',
+        timestamp: now,
+      }),
+    ])
+  } catch (err) {
+    if (isProjectUniqueError(err)) {
+      throw new ApiError(409, 'Project is already bound to another namespace.')
+    }
+    throw err
+  }
 
   return c.json(namespaceJson(row, []), 201)
 })
@@ -286,55 +347,70 @@ projectNamespaces.post(BASE, async (c) => {
 
   // M6: Allow re-bootstrapping a previously revoked namespace with a strictly higher generation.
   if (existing && existing.status === 'revoked') {
+    const targetProjectUuid = projectUuid ?? existing.projectUuid
+    if (targetProjectUuid) {
+      await assertProjectUnbound(db, ctx.orgUuid, targetProjectUuid, existing.uuid)
+    }
     const nextGeneration = existing.grantGeneration + 1
-    await batch(db, [
-      db
-        .update(schema.smProjectNamespaces)
-        .set({
-          projectUuid: projectUuid ?? existing.projectUuid,
-          accessPolicy: body.accessPolicy,
-          orchestratorProject: body.allowedPrincipals.orchestratorProject,
-          inheritToDelegatedWorkers: body.allowedPrincipals.inheritToDelegatedWorkers,
-          maxDelegationDepth: body.allowedPrincipals.maxDelegationDepth,
-          grantGeneration: bumpGenerationSql(),
-          bootstrapApprovalId: body.bootstrapApprovalId,
-          status: 'active',
-          revokedAt: null,
-          revokedByUserUuid: null,
-          revocationReason: null,
-          updatedAt: now,
-        })
-        .where(eq(schema.smProjectNamespaces.uuid, existing.uuid)),
-      db
-        .delete(schema.smNamespaceSharedRefs)
-        .where(eq(schema.smNamespaceSharedRefs.namespaceUuid, existing.uuid)),
-      ...body.sharedReadOnlyRefs.map((sharedRef) =>
-        db.insert(schema.smNamespaceSharedRefs).values({
+    try {
+      await batch(db, [
+        db
+          .update(schema.smProjectNamespaces)
+          .set({
+            projectUuid: targetProjectUuid,
+            accessPolicy: body.accessPolicy,
+            orchestratorProject: body.allowedPrincipals.orchestratorProject,
+            inheritToDelegatedWorkers: body.allowedPrincipals.inheritToDelegatedWorkers,
+            maxDelegationDepth: body.allowedPrincipals.maxDelegationDepth,
+            grantGeneration: bumpGenerationSql(),
+            bootstrapApprovalId: body.bootstrapApprovalId,
+            status: 'active',
+            revokedAt: null,
+            revokedByUserUuid: null,
+            revocationReason: null,
+            updatedAt: now,
+          })
+          .where(eq(schema.smProjectNamespaces.uuid, existing.uuid)),
+        db
+          .delete(schema.smNamespaceSharedRefs)
+          .where(eq(schema.smNamespaceSharedRefs.namespaceUuid, existing.uuid)),
+        ...body.sharedReadOnlyRefs.map((sharedRef) =>
+          db.insert(schema.smNamespaceSharedRefs).values({
+            namespaceUuid: existing.uuid,
+            sharedRef,
+            accessMode: 'read_only',
+            createdAt: now,
+          }),
+        ),
+        namespaceAuditStatement(db, {
+          organizationUuid: ctx.orgUuid,
           namespaceUuid: existing.uuid,
-          sharedRef,
-          accessMode: 'read_only',
-          createdAt: now,
+          namespace: existing.namespace,
+          repository: existing.repository,
+          action: 'grant_created',
+          operation: 'admin',
+          actorId,
+          principal: actorId,
+          threadId: ADMIN_THREAD_ID,
+          grantGeneration: nextGeneration,
+          bootstrapApprovalId: body.bootstrapApprovalId,
+          outcome: 'allowed',
+          reason: 'bootstrap_grant_recreated',
+          timestamp: now,
         }),
-      ),
-      namespaceAuditStatement(db, {
-        organizationUuid: ctx.orgUuid,
-        namespaceUuid: existing.uuid,
-        namespace: existing.namespace,
-        repository: existing.repository,
-        action: 'grant_created',
-        operation: 'admin',
-        actorId,
-        principal: actorId,
-        threadId: ADMIN_THREAD_ID,
-        grantGeneration: nextGeneration,
-        bootstrapApprovalId: body.bootstrapApprovalId,
-        outcome: 'allowed',
-        reason: 'bootstrap_grant_recreated',
-        timestamp: now,
-      }),
-    ])
+      ])
+    } catch (err) {
+      if (isProjectUniqueError(err)) {
+        throw new ApiError(409, 'Project is already bound to another namespace.')
+      }
+      throw err
+    }
     const updated = await findNamespace(db, ctx.orgUuid, existing.uuid)
     return c.json(namespaceJson(updated, await loadSharedRefs(db, updated.uuid)), 201)
+  }
+
+  if (projectUuid) {
+    await assertProjectUnbound(db, ctx.orgUuid, projectUuid)
   }
 
   const uuid = crypto.randomUUID()
@@ -359,33 +435,40 @@ projectNamespaces.post(BASE, async (c) => {
     updatedAt: now,
   }
 
-  await batch(db, [
-    db.insert(schema.smProjectNamespaces).values(row),
-    ...body.sharedReadOnlyRefs.map((sharedRef) =>
-      db.insert(schema.smNamespaceSharedRefs).values({
+  try {
+    await batch(db, [
+      db.insert(schema.smProjectNamespaces).values(row),
+      ...body.sharedReadOnlyRefs.map((sharedRef) =>
+        db.insert(schema.smNamespaceSharedRefs).values({
+          namespaceUuid: uuid,
+          sharedRef,
+          accessMode: 'read_only',
+          createdAt: now,
+        }),
+      ),
+      namespaceAuditStatement(db, {
+        organizationUuid: ctx.orgUuid,
         namespaceUuid: uuid,
-        sharedRef,
-        accessMode: 'read_only',
-        createdAt: now,
+        namespace: row.namespace,
+        repository: row.repository,
+        action: 'grant_created',
+        operation: 'admin',
+        actorId,
+        principal: actorId,
+        threadId: ADMIN_THREAD_ID,
+        grantGeneration: row.grantGeneration,
+        bootstrapApprovalId: body.bootstrapApprovalId,
+        outcome: 'allowed',
+        reason: 'bootstrap_grant_created',
+        timestamp: now,
       }),
-    ),
-    namespaceAuditStatement(db, {
-      organizationUuid: ctx.orgUuid,
-      namespaceUuid: uuid,
-      namespace: row.namespace,
-      repository: row.repository,
-      action: 'grant_created',
-      operation: 'admin',
-      actorId,
-      principal: actorId,
-      threadId: ADMIN_THREAD_ID,
-      grantGeneration: row.grantGeneration,
-      bootstrapApprovalId: body.bootstrapApprovalId,
-      outcome: 'allowed',
-      reason: 'bootstrap_grant_created',
-      timestamp: now,
-    }),
-  ])
+    ])
+  } catch (err) {
+    if (isProjectUniqueError(err)) {
+      throw new ApiError(409, 'Project is already bound to another namespace.')
+    }
+    throw err
+  }
 
   return c.json(namespaceJson(row, body.sharedReadOnlyRefs), 201)
 })
@@ -682,6 +765,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
         delegationDepth: prov.delegationDepth,
         grantGeneration: row.grantGeneration,
         sharedRef: body.sharedRef ?? null,
+        targetAppId: prov.targetAppId,
         outcome: 'denied',
         reason: decision.reasonCode,
         timestamp: now,
@@ -721,6 +805,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
           delegationDepth: prov.delegationDepth,
           grantGeneration: row.grantGeneration,
           sharedRef: body.sharedRef,
+          targetAppId: prov.targetAppId,
           outcome: 'denied',
           reason: 'org_namespace_not_active',
           timestamp: now,
@@ -759,6 +844,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
         delegationDepth: prov.delegationDepth,
         grantGeneration: row.grantGeneration,
         sharedRef: body.sharedRef ?? null,
+        targetAppId: prov.targetAppId,
         outcome: 'denied',
         reason: 'grant_changed_concurrently',
         timestamp: now,
@@ -777,6 +863,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
       namespaceUuid: freshNs.uuid,
       sharedRefNamespaceUuid: orgNs?.uuid ?? null,
       sharedRef: body.sharedRef ?? null,
+      targetAppId: prov.targetAppId,
       operation: body.operation,
       accessMode: decision.accessMode,
       actorUserUuid: ctx.actor.kind === 'user' ? ctx.actor.user.uuid : null,
@@ -805,6 +892,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
       delegationDepth: prov.delegationDepth,
       grantGeneration: freshNs.grantGeneration,
       sharedRef: body.sharedRef ?? null,
+      targetAppId: prov.targetAppId,
       outcome: 'allowed',
       reason: 'standing_project_access',
       leaseId,
@@ -823,6 +911,7 @@ projectNamespaces.post(`${BASE}/:nsId/leases`, async (c) => {
       operation: body.operation,
       accessMode: decision.accessMode,
       sharedRef: body.sharedRef ?? null,
+      target_app_id: prov.targetAppId,
       actor_id: actorId,
       principal: prov.principal,
       thread_id: prov.threadId,

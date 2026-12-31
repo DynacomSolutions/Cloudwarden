@@ -49,6 +49,7 @@ export const bootstrapApprovalIdSchema = z
 
 /** Strict identifier regexes for non-forgeable audit logging (B5). */
 export const PRINCIPAL_RE = /^(?:orchestrator|worker|user|sa):[a-z0-9][a-z0-9._/-]{0,127}$/
+export const TARGET_APP_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i
 export const THREAD_ID_RE =
   /^(?:thread-[a-z0-9][a-z0-9._-]{0,120}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
 export const AUDIT_REASON_RE = /^[a-z][a-z0-9_]{0,63}$/
@@ -171,6 +172,8 @@ export const brokerProvenanceClaimsSchema = z
     organizationId: z.string().uuid(),
     principal: z.string().regex(PRINCIPAL_RE, 'Invalid principal identifier.'),
     orchestratorProject: canonicalRepositorySchema,
+    /** Optional target application identifier (defaults to verified `orchestratorProject`). */
+    targetAppId: z.string().regex(TARGET_APP_ID_RE, 'Invalid targetAppId identifier.').optional(),
     threadChain: z
       .array(z.string().regex(THREAD_ID_RE, 'Invalid thread identifier.'))
       .min(1)
@@ -194,6 +197,7 @@ export interface VerifiedProvenance {
   organizationUuid: string
   principal: string
   orchestratorProject: string
+  targetAppId: string
   threadChain: string[]
   threadId: string
   parentThreadId: string | null
@@ -426,6 +430,7 @@ export async function verifyBrokerProvenanceToken(
       organizationUuid: claims.organizationId.toLowerCase(),
       principal: claims.principal,
       orchestratorProject: claims.orchestratorProject,
+      targetAppId: claims.targetAppId ?? claims.orchestratorProject,
       threadChain,
       threadId,
       parentThreadId,
@@ -611,6 +616,7 @@ export const auditLogJson = (row: AuditLogRow) => ({
   grant_generation: row.grantGeneration,
   bootstrap_approval_id: row.bootstrapApprovalId,
   shared_ref: row.sharedRef,
+  target_app_id: row.targetAppId,
   outcome: row.outcome,
   reason: row.reason,
   lease_id: row.leaseId,
@@ -636,6 +642,12 @@ export function namespaceAuditStatement(
       | 'grant_revoked'
       | 'generation_bumped'
       | 'shared_refs_added'
+      | 'secret_read'
+      | 'secret_write'
+      | 'secret_delete'
+      | 'secret_version'
+      | 'secret_sync'
+      | 'secret_export'
       | 'access_denied'
     operation: LeaseOperation | 'admin'
     actorId: string
@@ -646,6 +658,7 @@ export function namespaceAuditStatement(
     grantGeneration: number
     bootstrapApprovalId?: string | null
     sharedRef?: string | null
+    targetAppId?: string | null
     outcome: 'allowed' | 'denied'
     reason?: string | null
     leaseId?: string | null
@@ -669,6 +682,7 @@ export function namespaceAuditStatement(
     grantGeneration: entry.grantGeneration,
     bootstrapApprovalId: entry.bootstrapApprovalId ?? null,
     sharedRef: entry.sharedRef ?? null,
+    targetAppId: entry.targetAppId ?? null,
     outcome: entry.outcome,
     reason: sanitizeAuditReason(entry.reason, entry.outcome === 'allowed' ? 'allowed' : 'denied'),
     leaseId: entry.leaseId ?? null,
@@ -793,6 +807,68 @@ export async function loadValidLease(
   return { lease, appNamespace: appNs, orgNamespace: orgNs }
 }
 
+export type NamespaceAuditAction =
+  | 'secret_read'
+  | 'secret_write'
+  | 'secret_delete'
+  | 'secret_version'
+  | 'secret_sync'
+  | 'secret_export'
+  | 'access_denied'
+
+/**
+ * Builds structured audit insert statements for every namespace bound to `projectUuids`.
+ * Uses verified lease provenance when present, or fixed unverified identifiers on denial.
+ * Never stores plaintext secret values or caller free-text.
+ */
+export function buildNamespaceSecretAuditStatements(
+  db: Db,
+  ctx: SmContext,
+  namespaces: readonly NamespaceRow[],
+  entry: {
+    action: NamespaceAuditAction
+    operation: LeaseOperation | 'admin'
+    outcome: 'allowed' | 'denied'
+    reason: string
+    timestamp?: number
+  },
+) {
+  if (namespaces.length === 0) return []
+  const now = entry.timestamp ?? Date.now()
+  const seen = new Set<string>()
+  const uniqueNs = namespaces.filter((ns) => {
+    if (seen.has(ns.uuid)) return false
+    seen.add(ns.uuid)
+    return true
+  })
+  const lease = ctx.namespaceLease?.lease ?? null
+  const actorId = actorIdOf(ctx)
+  const fallbackPrincipal = ctx.actor.kind === 'user' ? 'user:unverified' : 'sa:unverified'
+  return uniqueNs.map((ns) =>
+    namespaceAuditStatement(db, {
+      organizationUuid: ctx.orgUuid,
+      namespaceUuid: ns.uuid,
+      namespace: ns.namespace,
+      repository: ns.repository,
+      action: entry.action,
+      operation: entry.operation,
+      actorId,
+      principal: lease?.principal ?? fallbackPrincipal,
+      threadId: lease?.threadId ?? 'thread-unverified',
+      parentThreadId: lease?.parentThreadId ?? null,
+      delegationDepth: lease?.delegationDepth ?? 0,
+      grantGeneration: ns.grantGeneration,
+      sharedRef: lease?.sharedRef ?? null,
+      targetAppId: lease?.targetAppId ?? null,
+      outcome: entry.outcome,
+      reason: entry.reason,
+      leaseId: lease?.uuid ?? null,
+      leaseExpiresAt: lease?.expiresAt ?? null,
+      timestamp: now,
+    }),
+  )
+}
+
 /**
  * Checks whether `ctx` (with optional validated lease) may access a project bound to `ns`.
  * Unbound projects (`ns === undefined`) always return `{ allowed: true }`.
@@ -801,40 +877,105 @@ export function evaluateBoundProjectAccess(
   ctx: SmContext,
   ns: NamespaceRow | undefined,
   validatedLease: ValidatedLease | null,
-  need: 'read' | 'write',
-): { allowed: true } | { allowed: false; reason: string } {
+  need: 'read' | 'write' | 'delete',
+): { allowed: true } | { allowed: false; reason: string; reasonCode: string } {
   if (!ns) return { allowed: true }
   // Org owners/admins manage both app and org namespaces directly.
   if (ctx.admin) return { allowed: true }
 
   if (ns.kind === 'org') {
-    if (need === 'write') {
-      return { allowed: false, reason: 'Shared org signing namespaces are strictly read-only.' }
+    if (need === 'write' || need === 'delete') {
+      return {
+        allowed: false,
+        reasonCode: 'shared_ref_read_only',
+        reason: 'Shared org signing namespaces are strictly read-only.',
+      }
     }
     if (!validatedLease?.orgNamespace) {
-      return { allowed: false, reason: 'Active namespace lease required for shared org namespace.' }
+      return {
+        allowed: false,
+        reasonCode: 'lease_required',
+        reason: 'Active namespace lease required for shared org namespace.',
+      }
     }
     if (validatedLease.orgNamespace.uuid !== ns.uuid) {
-      return { allowed: false, reason: 'Namespace lease does not cover this shared org namespace.' }
+      return {
+        allowed: false,
+        reasonCode: 'lease_namespace_mismatch',
+        reason: 'Namespace lease does not cover this shared org namespace.',
+      }
     }
     return { allowed: true }
   }
 
   // `kind === 'app'`
   if (ns.status !== 'active') {
-    return { allowed: false, reason: 'Project namespace standing grant is revoked.' }
+    return {
+      allowed: false,
+      reasonCode: 'grant_revoked',
+      reason: 'Project namespace standing grant is revoked.',
+    }
   }
   if (!validatedLease) {
-    return { allowed: false, reason: 'Active namespace lease required for this project.' }
+    return {
+      allowed: false,
+      reasonCode: 'lease_required',
+      reason: 'Active namespace lease required for this project.',
+    }
   }
   if (validatedLease.lease.sharedRef !== null) {
-    return { allowed: false, reason: 'Shared org lease cannot access an app namespace.' }
+    return {
+      allowed: false,
+      reasonCode: 'shared_lease_on_app',
+      reason: 'Shared org lease cannot access an app namespace.',
+    }
   }
   if (validatedLease.appNamespace.uuid !== ns.uuid) {
-    return { allowed: false, reason: 'Namespace lease does not match this project namespace.' }
+    return {
+      allowed: false,
+      reasonCode: 'lease_namespace_mismatch',
+      reason: 'Namespace lease does not match this project namespace.',
+    }
   }
-  if (need === 'write' && validatedLease.lease.accessMode !== 'read_write') {
-    return { allowed: false, reason: 'Write operation requires a read_write namespace lease.' }
+  if ((need === 'write' || need === 'delete') && validatedLease.lease.accessMode !== 'read_write') {
+    return {
+      allowed: false,
+      reasonCode: 'lease_read_only',
+      reason: 'Write operation requires a read_write namespace lease.',
+    }
+  }
+  if (
+    need === 'delete' &&
+    validatedLease.lease.operation !== 'delete' &&
+    validatedLease.lease.operation !== 'write'
+  ) {
+    return {
+      allowed: false,
+      reasonCode: 'lease_operation_denied',
+      reason: 'Delete operation requires a delete or write namespace lease.',
+    }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Evaluates access against ALL namespaces linked to a project (fail-closed, R1).
+ * If a project is linked to both an `org:` namespace and an `app:` namespace (legacy data or
+ * misconfiguration), the `org:` namespace is evaluated first and ALL namespaces must allow access.
+ */
+export function evaluateBoundProjectListAccess(
+  ctx: SmContext,
+  nsList: readonly NamespaceRow[] | undefined,
+  validatedLease: ValidatedLease | null,
+  need: 'read' | 'write' | 'delete',
+): { allowed: true } | { allowed: false; reason: string; reasonCode: string } {
+  if (!nsList || nsList.length === 0) return { allowed: true }
+  if (ctx.admin) return { allowed: true }
+  // Always evaluate `org:` rows first so they can never be shadowed by an `app:` row (R1).
+  const ordered = [...nsList].sort((a, b) => (a.kind === 'org' ? -1 : b.kind === 'org' ? 1 : 0))
+  for (const ns of ordered) {
+    const decision = evaluateBoundProjectAccess(ctx, ns, validatedLease, need)
+    if (!decision.allowed) return decision
   }
   return { allowed: true }
 }

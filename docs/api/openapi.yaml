@@ -22826,7 +22826,7 @@ paths:
         '403':
           description: Admin access required
         '409':
-          description: Active namespace already exists
+          description: Active namespace already exists or projectId is already bound to another namespace
   /api/organizations/{orgId}/project-namespaces/org:
     post:
       tags:
@@ -22852,7 +22852,7 @@ paths:
         '403':
           description: Admin access required
         '409':
-          description: Active org namespace already exists
+          description: Active org namespace already exists or projectId is already bound to another namespace
   /api/organizations/{orgId}/project-namespaces/{nsId}:
     get:
       tags:
@@ -23015,6 +23015,7 @@ paths:
       tags:
       - secrets-manager
       summary: List structured namespace audit log entries
+      description: Includes every lease issuance, secret read/write/delete/version/sync/export operation, and access denial, with verified `target_app_id` from broker token claims (ADR §6.5).
       operationId: listProjectNamespaceAudit
       parameters:
       - name: orgId

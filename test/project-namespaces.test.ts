@@ -5,6 +5,7 @@ import {
   type BrokerProvenanceClaims,
   DEFAULT_BROKER_AUDIENCE,
   DEFAULT_BROKER_ISSUER,
+  evaluateBoundProjectListAccess,
   evaluateNamespaceAccess,
   NAMESPACE_LEASE_HEADER,
   PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION,
@@ -188,6 +189,7 @@ describe('evaluateNamespaceAccess unit rules', () => {
     organizationUuid: '00000000-0000-4000-8000-000000000002',
     principal: 'orchestrator:example-org/example-app',
     orchestratorProject: REPO,
+    targetAppId: REPO,
     threadChain: ['thread-root'],
     threadId: 'thread-root',
     parentThreadId: null,
@@ -639,5 +641,338 @@ describe('project-namespaces security & PoC regressions (B1-B6, M1-M8)', () => {
     const rebooted = (await reboot.json()) as any
     expect(rebooted.status).toBe('active')
     expect(rebooted.grantGeneration).toBe(revoked.grantGeneration + 1)
+  })
+})
+
+describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
+  const mkWorld = async (tag: string) => {
+    const wOwner = await actor(`${tag}-owner@example.com`, undefined, brokerEnv)
+    const wMember = await actor(`${tag}-member@example.com`, undefined, brokerEnv)
+    const wOrgId = (await createOrg(wOwner, `Org ${tag}`)).id
+    const mid = await addMember(wOwner, wOrgId, wMember)
+    await wOwner.json(`/api/organizations/${wOrgId}/users/enable-secrets-manager`, 'PUT', {
+      ids: [mid],
+    })
+    const base = `/api/organizations/${wOrgId}/project-namespaces`
+    const project = async (name: string) => {
+      const id = (
+        await wOwner.json(`/api/organizations/${wOrgId}/projects`, 'POST', {
+          name: enc(name),
+        })
+      ).id as string
+      await wOwner.call(`/api/projects/${id}/access-policies/people`, 'PUT', {
+        userAccessPolicyRequests: [{ granteeId: mid, read: true, write: true }],
+        groupAccessPolicyRequests: [],
+      })
+      return id
+    }
+    const secret = async (p: string, val: string, extra: Record<string, unknown> = {}) =>
+      (
+        await wOwner.json(`/api/organizations/${wOrgId}/secrets`, 'POST', {
+          key: enc('K'),
+          value: enc(val),
+          projectIds: [p],
+          ...extra,
+        })
+      ).id as string
+    const appBody = (repo: string, extra: Record<string, unknown> = {}) => ({
+      schemaVersion: PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION,
+      namespace: `app:${repo}`,
+      repository: repo,
+      accessPolicy: 'bootstrap_once_standing_project_access',
+      allowedPrincipals: { orchestratorProject: repo },
+      bootstrapApprovalId: `moq-${tag}-app01`,
+      ...extra,
+    })
+    const orgBody = (ns: string, extra: Record<string, unknown> = {}) => ({
+      schemaVersion: PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION,
+      namespace: ns,
+      bootstrapApprovalId: `moq-${tag}-org01`,
+      ...extra,
+    })
+    const lease = async (
+      nsId: string,
+      repo: string,
+      operation: string,
+      claimOverrides: Partial<BrokerProvenanceClaims> = {},
+    ) => {
+      const iat = nowSec()
+      const tok = await signBrokerProvenanceToken(
+        {
+          iss: DEFAULT_BROKER_ISSUER,
+          aud: DEFAULT_BROKER_AUDIENCE,
+          sub: wMember.uuid,
+          organizationId: wOrgId,
+          principal: `orchestrator:${repo}`,
+          orchestratorProject: repo,
+          threadChain: ['thread-orch-r123'],
+          grantGeneration: 1,
+          iat,
+          exp: iat + 300,
+          ...claimOverrides,
+        },
+        BROKER_SECRET,
+      )
+      const res = await wMember.call(`${base}/${nsId}/leases`, 'POST', {
+        operation,
+        provenanceToken: tok,
+      })
+      return { status: res.status, body: (await res.json()) as any }
+    }
+    const callAs = async (
+      who: Actor,
+      path: string,
+      method = 'GET',
+      leaseId?: string | null,
+      body?: unknown,
+    ) => {
+      const { default: app } = await import('../src/index')
+      const { env } = await import('cloudflare:workers')
+      const { BASE } = await import('./helpers')
+      return app.fetch(
+        new Request(`${BASE}${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${who.token}`,
+            ...(leaseId ? { [NAMESPACE_LEASE_HEADER]: leaseId } : {}),
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+        { ...env, ...brokerEnv },
+      )
+    }
+    return {
+      owner: wOwner,
+      member: wMember,
+      mid,
+      orgId: wOrgId,
+      base,
+      project,
+      secret,
+      appBody,
+      orgBody,
+      lease,
+      callAs,
+    }
+  }
+
+  it('R1: forbids binding the same projectId to both an org: and an app: namespace in either order', async () => {
+    const w = await mkWorld('r1bind')
+
+    // org-first -> app create must fail with 409
+    const cert1 = await w.project('cert-org-first')
+    const o1 = await w.owner.call(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/cert-1', { projectId: cert1 }),
+    )
+    expect(o1.status).toBe(201)
+    const a1 = await w.owner.call(
+      w.base,
+      'POST',
+      w.appBody('example-org/app-1', { projectId: cert1 }),
+    )
+    expect(a1.status).toBe(409)
+
+    // app-first -> org create must fail with 409
+    const cert2 = await w.project('cert-app-first')
+    const a2 = await w.owner.call(
+      w.base,
+      'POST',
+      w.appBody('example-org/app-2', { projectId: cert2 }),
+    )
+    expect(a2.status).toBe(201)
+    const o2 = await w.owner.call(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/cert-2', { projectId: cert2 }),
+    )
+    expect(o2.status).toBe(409)
+
+    // Even after revoking the org namespace, binding an app namespace to cert1 stays rejected with 409
+    const o1Id = ((await o1.json()) as any).id
+    await w.owner.json(`${w.base}/${o1Id}/revoke`, 'POST', { reason: 'revoked' })
+    const a1AfterRevoke = await w.owner.call(
+      w.base,
+      'POST',
+      w.appBody('example-org/app-1', { projectId: cert1 }),
+    )
+    expect(a1AfterRevoke.status).toBe(409)
+  })
+
+  it('R1: evaluateBoundProjectListAccess fails closed on write/delete when org: and app: coexist in any order', () => {
+    const baseNs = {
+      organizationUuid: '00000000-0000-4000-8000-000000000001',
+      projectUuid: '00000000-0000-4000-8000-000000000002',
+      repository: 'example-org/repo',
+      accessPolicy: 'bootstrap_once_standing_project_access',
+      orchestratorProject: 'example-org/repo',
+      inheritToDelegatedWorkers: true,
+      maxDelegationDepth: 2,
+      grantGeneration: 1,
+      bootstrapApprovalId: 'moq-test0001',
+      status: 'active',
+      revokedAt: null,
+      revokedByUserUuid: null,
+      revocationReason: null,
+      createdAt: 0,
+      updatedAt: 0,
+    }
+    const orgNs = { ...baseNs, uuid: 'org-ns', kind: 'org', namespace: 'org:example-org/cert' }
+    const appNs = { ...baseNs, uuid: 'app-ns', kind: 'app', namespace: 'app:example-org/repo' }
+    const fakeCtx = { admin: false } as any
+    const fakeLease = {
+      lease: { sharedRef: null, accessMode: 'read_write', operation: 'write' },
+      appNamespace: appNs,
+      orgNamespace: null,
+    } as any
+
+    expect(
+      evaluateBoundProjectListAccess(fakeCtx, [orgNs, appNs], fakeLease, 'write').allowed,
+    ).toBe(false)
+    expect(
+      evaluateBoundProjectListAccess(fakeCtx, [appNs, orgNs], fakeLease, 'write').allowed,
+    ).toBe(false)
+    expect(
+      evaluateBoundProjectListAccess(fakeCtx, [appNs, orgNs], fakeLease, 'delete').allowed,
+    ).toBe(false)
+    expect(evaluateBoundProjectListAccess(fakeCtx, [orgNs, appNs], fakeLease, 'read').allowed).toBe(
+      false,
+    )
+  })
+
+  it('R2: blocks moving a secret out of a bound project and blocks deleting a bound project', async () => {
+    const w = await mkWorld('r2unbind')
+    const p = await w.project('bound-proj')
+    const loose = await w.project('loose-proj')
+    const repo = 'example-org/r2app'
+    const direct = await w.secret(p, 'direct', {
+      accessPoliciesRequests: {
+        userAccessPolicyRequests: [{ granteeId: w.mid, read: true, write: true }],
+      },
+    })
+    const moved = await w.secret(p, 'moved')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody(repo, { projectId: p }))
+
+    expect((await w.callAs(w.member, `/api/secrets/${direct}`)).status).toBe(403)
+    expect((await w.callAs(w.member, `/api/secrets/${moved}`)).status).toBe(403)
+
+    const updateLease = await w.lease(ns.id, repo, 'update')
+    expect(updateLease.status).toBe(201)
+
+    // Attempt to move secret from bound project to unbound project -> 403
+    const moveRes = await w.callAs(
+      w.member,
+      `/api/secrets/${moved}`,
+      'PUT',
+      updateLease.body.leaseId,
+      {
+        key: enc('K'),
+        value: enc('moved'),
+        projectIds: [loose],
+      },
+    )
+    expect(moveRes.status).toBe(403)
+
+    // Attempt to delete bound project with update lease -> rejected with error
+    const delMember = await w.callAs(
+      w.member,
+      '/api/projects/delete',
+      'POST',
+      updateLease.body.leaseId,
+      [p],
+    )
+    const delMemberJson = (await delMember.json()) as any
+    expect(delMemberJson.data[0].error).toBeTruthy()
+
+    // Even admin cannot delete a project bound to a namespace
+    const delAdmin = await w.callAs(w.owner, '/api/projects/delete', 'POST', null, [p])
+    const delAdminJson = (await delAdmin.json()) as any
+    expect(delAdminJson.data[0].error).toBeTruthy()
+
+    // Namespace remains active and still bound to project p
+    const nsAfter = await w.owner.json(`${w.base}/${ns.id}`)
+    expect(nsAfter.status).toBe('active')
+    expect(nsAfter.projectId).toBe(p)
+
+    // After revoke, neither secret is readable without a lease
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
+    expect((await w.callAs(w.member, `/api/secrets/${direct}`)).status).toBe(403)
+    expect((await w.callAs(w.member, `/api/secrets/${moved}`)).status).toBe(403)
+  })
+
+  it('R3: audits every lease-backed secret read, write, version, sync, export, and denial with target_app_id', async () => {
+    const w = await mkWorld('r3audit')
+    const p = await w.project('audit-proj')
+    const s = await w.secret(p, 'v1')
+    const repo = 'example-org/r3app'
+    const ns = await w.owner.json(w.base, 'POST', w.appBody(repo, { projectId: p }))
+    const audit = async () => (await w.owner.json(`${w.base}/${ns.id}/audit`)).data as any[]
+
+    const readLease = await w.lease(ns.id, repo, 'read', { targetAppId: 'app:example-org/r3app' })
+    expect(readLease.status).toBe(201)
+    expect(readLease.body.target_app_id).toBe('app:example-org/r3app')
+    const n0 = (await audit()).length
+
+    // 3 leased reads + 1 denied unleased read
+    for (let i = 0; i < 3; i++) {
+      expect(
+        (await w.callAs(w.member, `/api/secrets/${s}`, 'GET', readLease.body.leaseId)).status,
+      ).toBe(200)
+    }
+    expect((await w.callAs(w.member, `/api/secrets/${s}`)).status).toBe(403)
+
+    const afterReads = await audit()
+    expect(afterReads.length - n0).toBe(4)
+    expect('target_app_id' in afterReads[0]).toBe(true)
+    const allowedReads = afterReads.filter(
+      (r) => r.action === 'secret_read' && r.outcome === 'allowed',
+    )
+    expect(allowedReads.length).toBe(3)
+    expect(allowedReads.every((r) => r.target_app_id === 'app:example-org/r3app')).toBe(true)
+    const deniedRows = afterReads.filter(
+      (r) => r.action === 'access_denied' && r.outcome === 'denied',
+    )
+    expect(deniedRows.length).toBeGreaterThanOrEqual(1)
+
+    // Version read, sync, export, and write are also audited with target_app_id
+    expect(
+      (await w.callAs(w.member, `/api/secrets/${s}/versions`, 'GET', readLease.body.leaseId))
+        .status,
+    ).toBe(200)
+    expect(
+      (
+        await w.callAs(
+          w.member,
+          `/api/organizations/${w.orgId}/secrets/sync`,
+          'GET',
+          readLease.body.leaseId,
+        )
+      ).status,
+    ).toBe(200)
+    expect(
+      (await w.callAs(w.member, `/api/sm/${w.orgId}/export`, 'GET', readLease.body.leaseId)).status,
+    ).toBe(200)
+
+    const writeLease = await w.lease(ns.id, repo, 'update', {
+      targetAppId: 'app:example-org/r3app',
+    })
+    expect(writeLease.status).toBe(201)
+    expect(
+      (
+        await w.callAs(w.member, `/api/secrets/${s}`, 'PUT', writeLease.body.leaseId, {
+          key: enc('K'),
+          value: enc('v2'),
+        })
+      ).status,
+    ).toBe(200)
+
+    const finalAudit = await audit()
+    for (const action of ['secret_version', 'secret_sync', 'secret_export', 'secret_write']) {
+      const hit = finalAudit.find((r) => r.action === action && r.outcome === 'allowed')
+      expect(hit, `expected audit row for ${action}`).toBeTruthy()
+      expect(hit.target_app_id).toBe('app:example-org/r3app')
+    }
   })
 })

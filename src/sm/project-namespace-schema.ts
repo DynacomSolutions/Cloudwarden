@@ -53,7 +53,7 @@ export const smProjectNamespaces = sqliteTable(
   (t) => [
     uniqueIndex('sm_project_namespaces_org_ns_unique').on(t.organizationUuid, t.namespace),
     index('sm_project_namespaces_org_idx').on(t.organizationUuid),
-    index('sm_project_namespaces_project_idx').on(t.projectUuid),
+    uniqueIndex('sm_project_namespaces_project_unique').on(t.projectUuid),
   ],
 )
 
@@ -99,6 +99,8 @@ export const smNamespaceLeases = sqliteTable(
       { onDelete: 'set null' },
     ),
     sharedRef: text('shared_ref'),
+    /** Verified target application ID from broker token claims (ADR §6.5). */
+    targetAppId: text('target_app_id'),
     /** `read` | `sign` | `write` | `update` | `delete` | `rotate`. */
     operation: text('operation').notNull(),
     /** `read` | `read_write` | `read_only`. */
@@ -159,6 +161,8 @@ export const smNamespaceAuditLogs = sqliteTable(
     bootstrapApprovalId: text('bootstrap_approval_id'),
     /** Optional target shared ref when the lease was for a bound org signing namespace. */
     sharedRef: text('shared_ref'),
+    /** Verified target application ID from broker token claims (ADR §6.5). */
+    targetAppId: text('target_app_id'),
     /** `allowed` | `denied`. */
     outcome: text('outcome').notNull(),
     /** Fixed machine-readable reason code (no caller free-text or secret values). */

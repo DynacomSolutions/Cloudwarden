@@ -303,7 +303,7 @@ export async function resolveMappedSmSecrets(
   const readableById = new Map<string, ReadableSecretEntry>()
   for (const row of rows) {
     const projectUuids = (projectMap.get(row.uuid) ?? []).map((p) => p.id)
-    if (!secretAccess(smCtx, row.uuid, projectUuids).read) continue
+    if (!secretAccess(smCtx, row.uuid, projectUuids, row.key, row.proxyOnly).read) continue
     const entry = { row, projectUuids }
     readableEntries.push(entry)
     readableById.set(row.uuid, entry)

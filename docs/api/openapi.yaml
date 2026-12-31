@@ -22782,6 +22782,278 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
       x-source-version: web-v2026.9.1
       x-source-file: src/routes/sso.ts
+  /api/organizations/{orgId}/project-namespaces:
+    get:
+      tags:
+      - secrets-manager
+      summary: List project-scoped and shared org secret namespaces
+      operationId: listProjectNamespaces
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Namespace list
+        '403':
+          description: Admin access required
+    post:
+      tags:
+      - secrets-manager
+      summary: Bootstrap or re-bootstrap an app project secret namespace grant
+      operationId: createProjectNamespace
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                custodyMode:
+                  type: string
+                  enum:
+                  - short_lived_lease
+                  - proxy_only
+                  default: short_lived_lease
+                  description: Custody mode for secrets in this namespace. `proxy_only` requires a `proxy_operation` lease with verified `target_app_id`.
+      responses:
+        '201':
+          description: Namespace created or re-bootstrapped
+        '400':
+          description: Invalid payload or unknown/cross-org shared ref
+        '403':
+          description: Admin access required
+        '409':
+          description: Active namespace already exists, projectId is already bound to another namespace, or revoked namespace reactivation specified a different projectId
+  /api/organizations/{orgId}/project-namespaces/org:
+    post:
+      tags:
+      - secrets-manager
+      summary: Create or reactivate a shared read-only org signing namespace
+      operationId: createOrgNamespace
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                custodyMode:
+                  type: string
+                  enum:
+                  - short_lived_lease
+                  - proxy_only
+                  default: short_lived_lease
+                  description: Custody mode for secrets in this org namespace. `proxy_only` requires a `proxy_operation` lease with verified `target_app_id`.
+      responses:
+        '201':
+          description: Org namespace created
+        '403':
+          description: Admin access required
+        '409':
+          description: Active org namespace already exists, projectId is already bound to another namespace, or revoked namespace reactivation specified a different projectId
+  /api/organizations/{orgId}/project-namespaces/{nsId}:
+    get:
+      tags:
+      - secrets-manager
+      summary: Get a project or org secret namespace
+      operationId: getProjectNamespace
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Namespace detail
+        '403':
+          description: Admin access required
+        '404':
+          description: Not found
+  /api/organizations/{orgId}/project-namespaces/{nsId}/shared-refs:
+    post:
+      tags:
+      - secrets-manager
+      summary: Incrementally bind additional active same-org read-only shared refs
+      operationId: addProjectNamespaceSharedRefs
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Updated namespace
+        '400':
+          description: Invalid, cross-org, or missing org ref
+        '403':
+          description: Admin access required
+  /api/organizations/{orgId}/project-namespaces/{nsId}/bump-generation:
+    post:
+      tags:
+      - secrets-manager
+      summary: Increment namespace grantGeneration and revoke active leases
+      operationId: bumpProjectNamespaceGeneration
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Updated namespace
+        '403':
+          description: Admin access required
+  /api/organizations/{orgId}/project-namespaces/{nsId}/revoke:
+    post:
+      tags:
+      - secrets-manager
+      summary: Revoke a namespace standing grant and revoke active leases
+      operationId: revokeProjectNamespace
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Revoked namespace
+        '403':
+          description: Admin access required
+  /api/organizations/{orgId}/project-namespaces/{nsId}/leases:
+    post:
+      tags:
+      - secrets-manager
+      summary: Issue a short-lived namespace lease from a signed broker provenance JWT
+      description: "Returns a `leaseId` to send in the `X-Cloudwarden-Namespace-Lease` request header on Secrets Manager API requests. For `proxy_only` secrets (`*_ASC_API_KEY_P8_BASE64` or namespaces with `custodyMode: proxy_only`), callers must request `operation: proxy_operation` with an explicit verified `targetAppId` claim."
+      operationId: issueProjectNamespaceLease
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - provenanceToken
+              properties:
+                operation:
+                  type: string
+                  enum:
+                  - read
+                  - sign
+                  - proxy_operation
+                  - write
+                  - update
+                  - delete
+                  - rotate
+                sharedRef:
+                  type:
+                  - string
+                  - 'null'
+                ttlSeconds:
+                  type: integer
+                  minimum: 30
+                  maximum: 900
+                provenanceToken:
+                  type: string
+      responses:
+        '201':
+          description: Issued lease
+        '403':
+          description: Provenance missing, malformed, unverified, expired, or policy denied
+  /api/organizations/{orgId}/project-namespaces/{nsId}/audit:
+    get:
+      tags:
+      - secrets-manager
+      summary: List structured namespace audit log entries
+      description: Includes every lease issuance, secret read/write/delete/version/sync/export operation, and access denial, with verified `target_app_id` from broker token claims (ADR §6.5).
+      operationId: listProjectNamespaceAudit
+      parameters:
+      - name: orgId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: nsId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Audit log entries
+        '403':
+          description: Admin access required
 components:
   securitySchemes:
     federationSignature:
@@ -30434,6 +30706,9 @@ components:
           type:
           - boolean
           - "null"
+        proxyOnly:
+          type: boolean
+          description: Server-visible custody flag; when true, secret cannot be read with ordinary leases.
       required:
       - key
       - value
@@ -30456,6 +30731,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SmProjectRef"
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId
@@ -30595,6 +30872,8 @@ components:
         projects: *a9
         read: *a5
         write: *a6
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId
@@ -30631,6 +30910,8 @@ components:
             $ref: "#/components/schemas/SmProjectRef"
         read: *a5
         write: *a6
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId

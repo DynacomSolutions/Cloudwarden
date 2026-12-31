@@ -35,8 +35,19 @@ export async function privateEtag(
           grants(scope.serviceAccounts),
         ]
       : null
+  const leaseKey =
+    'namespaceLease' in scope
+      ? scope.namespaceLease
+        ? [
+            scope.namespaceLease.lease.uuid,
+            scope.namespaceLease.lease.grantGeneration,
+            scope.namespaceLease.lease.orgGrantGeneration,
+            scope.namespaceLease.lease.operation,
+          ]
+        : (scope.presentedLeaseId ?? null)
+      : null
   const digest = await sha256B64u(
-    JSON.stringify([resource, scope.revision, actor.kind, identity, member]),
+    JSON.stringify([resource, scope.revision, actor.kind, identity, member, leaseKey]),
   )
   const etag = `W/"${digest}"`
   c.set('privateEtag', etag)

@@ -302,6 +302,13 @@
       "when": 1798579498048,
       "tag": "0042_sm_hot_path_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1798727966539,
+      "tag": "0043_project_namespaces",
+      "breakpoints": true
     }
   ]
 }

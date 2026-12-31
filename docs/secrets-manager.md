@@ -264,6 +264,37 @@ Confirmed Organisation Owners with Secrets Manager access can opt in to one-way 
 - Keys removed from Doppler are never deleted automatically from Cloudwarden; they are marked `removed_upstream` and reported.
 - Every secret-write batch monotonically bumps `secrets_revision_date` using commit-time clocks (`max(existing, now)`), records Secrets Manager events (`2101`, `2102`, `2105`) with `systemUser: 4`, and records config creates, updates and deletes as organisation audit events (`9201`, `9202`, `9203`) without secret data.
 
+## Project-scoped secret namespaces and standing RBAC
+
+Project-scoped secret namespaces (`src/sm/project-namespace-schema.ts`, `src/sm/project-namespace.ts`, `src/routes/project-namespaces.ts`, migration `0043`) bind Secrets Manager projects to canonical lowercase namespaces (`app:<org>/<repo>` or shared read-only `org:<org>/<name>`).
+
+### Routes
+
+- `POST /api/organizations/{orgId}/project-namespaces/org` (admin only): create or reactivate a real `org:<org>/<name>` signing namespace.
+- `POST /api/organizations/{orgId}/project-namespaces` (admin only): bootstrap an `app:<org>/<repo>` standing grant (`bootstrapApprovalId` must match `moq-...`). Re-bootstrapping a revoked namespace increments `grantGeneration` and reactivates it.
+- `GET /api/organizations/{orgId}/project-namespaces` and `GET /api/organizations/{orgId}/project-namespaces/{nsId}` (admin only): list or inspect namespaces and bound `sharedReadOnlyRefs`.
+- `POST /api/organizations/{orgId}/project-namespaces/{nsId}/shared-refs` (admin only): incrementally bind additional active same-org `org:` namespaces as strictly read-only.
+- `POST /api/organizations/{orgId}/project-namespaces/{nsId}/bump-generation` (admin only): atomically increment `grantGeneration` and mark all active leases revoked.
+- `POST /api/organizations/{orgId}/project-namespaces/{nsId}/revoke` (admin only): revoke the grant immediately, increment `grantGeneration`, and mark all active leases revoked.
+- `POST /api/organizations/{orgId}/project-namespaces/{nsId}/leases`: issue a short-lived lease (max 900 seconds) from a cryptographically signed HS256 broker provenance JWT (`provenanceToken`). Unsigned body claims (`principal`, `orchestratorProject`, `threadId`, `parentThreadId`, `delegationDepth`, `expiresAt`, `grantGeneration`) are rejected with `403` and recorded as `access_denied`.
+- `GET /api/organizations/{orgId}/project-namespaces/{nsId}/audit` (admin only): inspect structured audit entries (`actor_id`, `principal`, `thread_id`, `grant_generation`, `bootstrap_approval_id`, `outcome`, fixed `reason` code) with zero plaintext secret values.
+
+### Enforcement on secret routes
+
+When a project is linked to an `app:` or `org:` namespace, non-admin callers on secret read, write, delete, version, sync, and export routes MUST pass an active, unrevoked lease ID in the `X-Cloudwarden-Namespace-Lease` header. Every request re-verifies on the primary database that:
+
+- the lease belongs to the authenticated caller and has not expired or been revoked,
+- the backing `app:` namespace is `active` and its `grantGeneration` matches the lease,
+- for shared org signing refs, the backing `org:` namespace is `active` and its `grantGeneration` matches `orgGrantGeneration`,
+- mutating operations on `org:` namespaces fail closed with `403` for non-admin callers,
+- read/sign leases on `app:` namespaces carry `accessMode: "read"`, write leases carry `"read_write"`, and shared org ref leases carry `"read_only"`.
+
+### Required environment configuration
+
+- `NAMESPACE_BROKER_SIGNING_SECRET`: HS256 secret (at least 32 characters) used to verify signed broker provenance tokens. Without it, lease issuance fails closed with `403`.
+- `NAMESPACE_BROKER_SIGNING_SECRET_PREVIOUS` (optional): previous secret accepted during rotation.
+- `NAMESPACE_BROKER_ISSUER` (optional, default `cloudwarden-broker`) and `NAMESPACE_BROKER_AUDIENCE` (optional, default `cloudwarden-sm`).
+
 ## Not implemented (deferred)
 
 - Machine account token refresh: tokens are re-issued by logging in again, as the SDK does.

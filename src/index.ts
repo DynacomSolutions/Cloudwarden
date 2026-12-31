@@ -51,6 +51,7 @@ import { pamRotation } from './routes/pam-rotation'
 import { pamRules } from './routes/pam-rules'
 import { policies, publicPolicies } from './routes/policies'
 import { prelogin } from './routes/prelogin'
+import { projectNamespaces } from './routes/project-namespaces'
 import { providers } from './routes/providers'
 import { publicApi } from './routes/public-api'
 import { register } from './routes/register'
@@ -117,6 +118,7 @@ for (const path of [
 }
 // Secrets Manager accepts machine tokens, so it runs before the organisation routers whose
 // `authOnce` middleware would refuse them (TASKS #220).
+app.route('/', projectNamespaces)
 app.route('/', secretsManager)
 // Public and organisation routes come first: org-ciphers hands personal items on to `ciphers`.
 app.use('/api/organizations/:orgId/*', orgChangeNotifier)

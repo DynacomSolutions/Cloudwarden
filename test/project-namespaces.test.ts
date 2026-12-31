@@ -1684,4 +1684,134 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(afterDenied.length - beforeDenied).toBeGreaterThanOrEqual(1)
     expect(afterDenied[0].action).toBe('access_denied')
   })
+
+  it('B1 (Round 6): GitHub sync refuses proxy_only secrets even outside a bound namespace and export/import preserves proxyOnly', async () => {
+    const w = await mkWorld('b1ghsync')
+    const unboundProj = await w.project('unbound-proj')
+    const proxyProj = await w.project('proxy-proj')
+    await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/b1ghsync', { projectId: proxyProj, custodyMode: 'proxy_only' }),
+    )
+
+    // Helper to encrypt Type 2 EncString with a 64-byte orgKey
+    const orgKey = crypto.getRandomValues(new Uint8Array(64))
+    const enc2 = async (plain: string) => {
+      const iv = crypto.getRandomValues(new Uint8Array(16))
+      const eKey = await crypto.subtle.importKey(
+        'raw',
+        orgKey.slice(0, 32),
+        { name: 'AES-CBC' },
+        false,
+        ['encrypt'],
+      )
+      const mKey = await crypto.subtle.importKey(
+        'raw',
+        orgKey.slice(32, 64),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign'],
+      )
+      const ct = new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, eKey, new TextEncoder().encode(plain)),
+      )
+      const macIn = new Uint8Array(iv.length + ct.length)
+      macIn.set(iv, 0)
+      macIn.set(ct, iv.length)
+      const mac = new Uint8Array(await crypto.subtle.sign('HMAC', mKey, macIn))
+      const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u))
+      return `2.${b64(iv)}|${b64(ct)}|${b64(mac)}`
+    }
+
+    // Scenario 1: proxyOnly: true secret in an unbound project
+    const sFlaggedUnbound = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
+      key: await enc2('FLAGGED_IN_UNBOUND'),
+      value: await enc2('SECRET_P8_A'),
+      projectIds: [unboundProj],
+      proxyOnly: true,
+    })
+
+    // Scenario 2: secret created in a proxy_only namespace, then moved by admin to an unbound project
+    const sMovedFromProxy = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
+      key: await enc2('MOVED_FROM_PROXY_NS'),
+      value: await enc2('SECRET_P8_B'),
+      projectIds: [proxyProj],
+    })
+    expect(sMovedFromProxy.proxyOnly).toBe(true)
+    const moved = await w.owner.json(`/api/secrets/${sMovedFromProxy.id}`, 'PUT', {
+      key: await enc2('MOVED_FROM_PROXY_NS'),
+      value: await enc2('SECRET_P8_B'),
+      projectIds: [unboundProj],
+    })
+    expect(moved.proxyOnly).toBe(true)
+
+    // Control: ordinary non-proxyOnly secret in the same unbound project
+    const sNormal = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
+      key: await enc2('NORMAL_SECRET'),
+      value: await enc2('OK_VALUE'),
+      projectIds: [unboundProj],
+    })
+
+    // Grant a machine account ordinary read access on unboundProj
+    const sa = await w.owner.json(`/api/organizations/${w.orgId}/service-accounts`, 'POST', {
+      name: enc('gh-sync-sa'),
+    })
+    await w.owner.call(`/api/service-accounts/${sa.id}/granted-policies`, 'PUT', {
+      projectGrantedPolicyRequests: [{ grantedId: unboundProj, read: true, write: false }],
+    })
+    const tok = await w.owner.json(`/api/service-accounts/${sa.id}/access-tokens`, 'POST', {
+      name: enc('gh-sync-tok'),
+      encryptedPayload: enc('payload'),
+      key: enc('key'),
+      expireAt: null,
+    })
+
+    const { env } = await import('cloudflare:workers')
+    const { createDb } = await import('../src/db')
+    const { resolveMappedSmSecrets } = await import('../src/github-sync/sm-decrypt')
+    const db = createDb(env.DB)
+    const session = {
+      serviceAccountUuid: sa.id as string,
+      accessTokenUuid: tok.id as string,
+      organizationUuid: w.orgId,
+      orgKey,
+    }
+    const resolved = await resolveMappedSmSecrets(db, w.orgId, session, [
+      { secretId: sFlaggedUnbound.id, targetName: 'A', kind: 'secret' },
+      { secretId: sMovedFromProxy.id, targetName: 'B', kind: 'secret' },
+      { secretId: sNormal.id, targetName: 'C', kind: 'secret' },
+    ])
+    expect(resolved[0]?.secret).toBeUndefined()
+    expect(resolved[0]?.error).toBeTruthy()
+    expect(resolved[1]?.secret).toBeUndefined()
+    expect(resolved[1]?.error).toBeTruthy()
+    expect(resolved[2]?.error).toBeUndefined()
+    expect(resolved[2]?.secret?.value).toBe('OK_VALUE')
+
+    // Non-blocking #1: export and re-import preserves proxyOnly: true
+    const exported = await w.owner.json(`/api/sm/${w.orgId}/export`, 'GET')
+    const expFlagged = (exported.secrets as any[]).find((s) => s.id === sFlaggedUnbound.id)
+    expect(expFlagged?.proxyOnly).toBe(true)
+    const importRes = await w.owner.call(`/api/sm/${w.orgId}/import`, 'POST', {
+      projects: [{ id: unboundProj, name: enc('reimported') }],
+      secrets: [
+        {
+          id: sFlaggedUnbound.id,
+          key: expFlagged.key,
+          value: expFlagged.value,
+          note: expFlagged.note,
+          projectIds: [unboundProj],
+          proxyOnly: expFlagged.proxyOnly,
+        },
+      ],
+    })
+    expect(importRes.status).toBe(200)
+    const listedAfterImport = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'GET')
+    const matching = (listedAfterImport.secrets as any[]).filter(
+      (s) => s.key === expFlagged.key && s.id !== sFlaggedUnbound.id,
+    )
+    expect(matching.length).toBe(1)
+    expect(matching[0].proxyOnly).toBe(true)
+  })
 })

@@ -2419,6 +2419,7 @@ secretsManager.get('/api/sm/:orgId/export', async (c) => {
       value: r.s.value,
       note: r.s.note,
       projectIds: r.projects.map((p) => p.id),
+      proxyOnly: Boolean(r.s.proxyOnly),
     })),
   })
 })
@@ -2438,6 +2439,7 @@ const importSchema = z.object({
         value: enc(100_000),
         note: z.string().max(100_000).nullish(),
         projectIds: z.array(z.string()).max(1, 'A secret can belong to one project.').nullish(),
+        proxyOnly: z.boolean().optional(),
       }),
     )
     .max(MAX_IMPORT_ITEMS)
@@ -2509,6 +2511,7 @@ secretsManager.post('/api/sm/:orgId/import', async (c) => {
         key: s.key,
         value: s.value,
         note: s.note ?? '',
+        proxyOnly: Boolean(s.proxyOnly) || isProxyOnlySecret(s.key, undefined),
         createdAt: now,
         updatedAt: now,
       }),

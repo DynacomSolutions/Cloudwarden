@@ -1814,4 +1814,59 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(matching.length).toBe(1)
     expect(matching[0].proxyOnly).toBe(true)
   })
+
+  it('denies proxy_operation lease from another app reading a proxy_only secret in an unbound project', async () => {
+    const w = await mkWorld('unboundproxy')
+
+    // 1. Create a bound proxy_only namespace for app-a and mint a valid proxy_operation lease for it.
+    const appAProj = await w.project('app-a')
+    const nsA = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/unbound-app-a', { projectId: appAProj, custodyMode: 'proxy_only' }),
+    )
+    const leaseRes = await w.lease(nsA.id, 'example-org/unbound-app-a', 'proxy_operation', {
+      targetAppId: 'app:example-org/unbound-app-a',
+    })
+    expect(leaseRes.status).toBe(201)
+    const leaseId = leaseRes.body.leaseId as string
+
+    // 2. Create an UNBOUND project (no namespace) containing a proxyOnly secret and grant w.member read access.
+    const unboundProj = await w.project('unbound-flagged')
+    await w.owner.call(`/api/projects/${unboundProj}/access-policies`, 'PUT', {
+      userAccessPolicies: [{ organizationUserId: w.mid, read: true, write: false }],
+      groupAccessPolicies: [],
+      serviceAccountAccessPolicies: [],
+    })
+    const flaggedSecret = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
+      key: enc('ENCRYPTED_P8_KEY'),
+      value: enc('SECRET_P8_UNBOUND'),
+      note: enc(''),
+      projectIds: [unboundProj],
+      proxyOnly: true,
+    })
+
+    // 3. Non-admin member holding app-a's proxy_operation lease MUST NOT read the unbound flagged secret.
+    const getRes = await w.callAs(w.member, `/api/secrets/${flaggedSecret.id}`, 'GET', leaseId)
+    expect(getRes.status).toBe(403)
+
+    const byIdsRes = await w.callAs(w.member, '/api/secrets/get-by-ids', 'POST', leaseId, {
+      ids: [flaggedSecret.id],
+    })
+    expect(byIdsRes.status).toBe(403)
+
+    const listRes = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      leaseId,
+    )
+    expect(listRes.status).toBe(200)
+    const listBody = (await listRes.json()) as { secrets: Array<{ id: string }> }
+    expect(listBody.secrets.some((s) => s.id === flaggedSecret.id)).toBe(false)
+
+    // 4. Org admin without a lease can still read the unbound flagged secret.
+    const adminRes = await w.owner.call(`/api/secrets/${flaggedSecret.id}`, 'GET')
+    expect(adminRes.status).toBe(200)
+  })
 })

@@ -305,10 +305,11 @@ export async function assertProxyOnlyAccessAudited(
   ctx: SmContext,
   secretKey: string | null | undefined,
   projectUuids: readonly string[],
+  proxyOnlyFlag?: boolean | null,
 ): Promise<void> {
   const nsRows = namespacesForProjects(ctx, projectUuids)
-  if (!isProxyOnlySecret(secretKey, nsRows)) return
-  const decision = evaluateProxyOnlyAccess(ctx, secretKey, nsRows)
+  if (!isProxyOnlySecret(secretKey, nsRows, proxyOnlyFlag)) return
+  const decision = evaluateProxyOnlyAccess(ctx, secretKey, nsRows, proxyOnlyFlag)
   if (!decision.allowed) {
     await recordNamespaceSecretAudit(
       db,
@@ -373,11 +374,12 @@ export function secretAccess(
   secretUuid: string,
   projectUuids: string[],
   secretKey?: string | null,
+  proxyOnlyFlag?: boolean | null,
 ): Rw {
   if (ctx.admin && !ctx.namespaceLease) return FULL
   if (ctx.admin) {
     const nsRows = namespacesForProjects(ctx, projectUuids)
-    const proxyOk = evaluateProxyOnlyAccess(ctx, secretKey, nsRows).allowed
+    const proxyOk = evaluateProxyOnlyAccess(ctx, secretKey, nsRows, proxyOnlyFlag).allowed
     return { read: proxyOk, write: true }
   }
   let rw = ctx.secrets.get(secretUuid) ?? NONE
@@ -394,9 +396,9 @@ export function secretAccess(
     ).allowed
     rw = { read: rw.read && canRead, write: rw.write && canWrite }
   }
-  if (rw.read && secretKey !== undefined) {
+  if (rw.read && (secretKey !== undefined || proxyOnlyFlag !== undefined)) {
     const nsRows = namespacesForProjects(ctx, projectUuids)
-    if (!evaluateProxyOnlyAccess(ctx, secretKey, nsRows).allowed) {
+    if (!evaluateProxyOnlyAccess(ctx, secretKey, nsRows, proxyOnlyFlag).allowed) {
       rw = { read: false, write: rw.write }
     }
   }

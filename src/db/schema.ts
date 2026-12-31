@@ -735,6 +735,8 @@ export const smSecrets = sqliteTable(
     updatedAt: updatedAt(),
     /** Set when the secret is in the trash (soft deleted); trashed secrets are hidden from reads. */
     deletedAt: integer('deleted_at'),
+    /** Server-visible custody flag: true when secret is strictly proxy-only (never readable with ordinary leases). */
+    proxyOnly: integer('proxy_only', { mode: 'boolean' }).notNull().default(false),
   },
   (t) => [index('sm_secrets_org_deleted_idx').on(t.organizationUuid, t.deletedAt)],
 )

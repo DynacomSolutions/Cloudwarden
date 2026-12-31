@@ -82,7 +82,9 @@ export function isProxyOnlyKey(key: string | null | undefined): boolean {
 export function isProxyOnlySecret(
   key: string | null | undefined,
   nsList: readonly Pick<NamespaceRow, 'custodyMode'>[] | undefined,
+  proxyOnlyFlag?: boolean | null,
 ): boolean {
+  if (proxyOnlyFlag) return true
   if (isProxyOnlyKey(key)) return true
   if (!nsList) return false
   return nsList.some((ns) => ns.custodyMode === 'proxy_only')
@@ -121,7 +123,7 @@ export const projectSecretNamespaceSchema = z
     allowedPrincipals: allowedPrincipalsSchema,
     sharedReadOnlyRefs: z.array(canonicalOrgRefSchema).max(64).default([]),
     grantGeneration: z.number().int().min(1).default(1),
-    custodyMode: z.enum(CUSTODY_MODES).default('short_lived_lease'),
+    custodyMode: z.enum(CUSTODY_MODES).optional(),
     bootstrapApprovalId: bootstrapApprovalIdSchema,
   })
   .strict()
@@ -171,7 +173,7 @@ export const orgNamespaceCreateSchema = z
     schemaVersion: z.literal(PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION),
     namespace: canonicalOrgRefSchema,
     projectId: z.string().uuid().nullish(),
-    custodyMode: z.enum(CUSTODY_MODES).default('short_lived_lease'),
+    custodyMode: z.enum(CUSTODY_MODES).optional(),
     bootstrapApprovalId: bootstrapApprovalIdSchema,
   })
   .strict()
@@ -999,8 +1001,9 @@ export function evaluateProxyOnlyAccess(
   ctx: SmContext,
   key: string | null | undefined,
   nsList: readonly NamespaceRow[] | undefined,
+  proxyOnlyFlag?: boolean | null,
 ): { allowed: true } | { allowed: false; reason: string; reasonCode: string } {
-  if (!isProxyOnlySecret(key, nsList)) return { allowed: true }
+  if (!isProxyOnlySecret(key, nsList, proxyOnlyFlag)) return { allowed: true }
   if (ctx.admin && !ctx.namespaceLease) return { allowed: true }
   const lease = ctx.namespaceLease?.lease ?? null
   if (lease?.operation !== 'proxy_operation') {

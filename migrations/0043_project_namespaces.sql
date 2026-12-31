@@ -90,4 +90,5 @@ CREATE TABLE `sm_project_namespaces` (
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sm_project_namespaces_org_ns_unique` ON `sm_project_namespaces` (`organization_uuid`,`namespace`);--> statement-breakpoint
 CREATE INDEX `sm_project_namespaces_org_idx` ON `sm_project_namespaces` (`organization_uuid`);--> statement-breakpoint
-CREATE UNIQUE INDEX `sm_project_namespaces_project_unique` ON `sm_project_namespaces` (`project_uuid`);
+CREATE UNIQUE INDEX `sm_project_namespaces_project_unique` ON `sm_project_namespaces` (`project_uuid`);--> statement-breakpoint
+ALTER TABLE `sm_secrets` ADD `proxy_only` integer DEFAULT false NOT NULL;

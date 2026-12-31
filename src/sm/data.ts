@@ -92,6 +92,7 @@ export const baseSecretJson = (s: Secret, projects: ProjectRef[]) => ({
   creationDate: iso(s.createdAt),
   revisionDate: iso(s.updatedAt),
   projects,
+  proxyOnly: Boolean(s.proxyOnly),
 })
 
 /** `SecretResponseModel`. */
@@ -116,6 +117,7 @@ export const secretListJson = (
   projects,
   read: rw.read,
   write: rw.write,
+  proxyOnly: Boolean(s.proxyOnly),
 })
 
 export const serviceAccountJson = (sa: ServiceAccount) => ({

@@ -30706,6 +30706,9 @@ components:
           type:
           - boolean
           - "null"
+        proxyOnly:
+          type: boolean
+          description: Server-visible custody flag; when true, secret cannot be read with ordinary leases.
       required:
       - key
       - value
@@ -30728,6 +30731,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SmProjectRef"
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId
@@ -30867,6 +30872,8 @@ components:
         projects: *a9
         read: *a5
         write: *a6
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId
@@ -30903,6 +30910,8 @@ components:
             $ref: "#/components/schemas/SmProjectRef"
         read: *a5
         write: *a6
+        proxyOnly:
+          type: boolean
       required:
       - id
       - organizationId

@@ -3982,6 +3982,14 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
+        },
+        "proxy_only": {
+          "name": "proxy_only",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
         }
       },
       "indexes": {

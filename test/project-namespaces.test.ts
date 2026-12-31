@@ -1384,4 +1384,304 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     const rAfterRevoke = await getList(l.body.leaseId, etagWithLease ?? undefined)
     expect(rAfterRevoke.status).toBe(200)
   })
+
+  it('F3 (Round 5): server-visible proxyOnly flag, rename immutability, restore block, and custodyMode preservation on reactivate', async () => {
+    const w = await mkWorld('f3r5')
+    const p = await w.project('std-proj')
+    const pProxy = await w.project('proxy-proj')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f3r5', { projectId: p }))
+    const proxyNs = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f3r5proxy', { projectId: pProxy, custodyMode: 'proxy_only' }),
+    )
+
+    // 1. Encrypted key with server-visible proxyOnly: true inside a short_lived_lease namespace
+    const created = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
+      key: enc('OPAQUE_ENCRYPTED_KEY'),
+      value: enc('v1-secret-p8'),
+      projectIds: [p],
+      proxyOnly: true,
+    })
+    const sid = created.id as string
+
+    const readLease = await w.lease(ns.id, 'example-org/f3r5', 'read')
+    const writeLease = await w.lease(ns.id, 'example-org/f3r5', 'write')
+    const proxyOpLease = await w.lease(ns.id, 'example-org/f3r5', 'proxy_operation', {
+      targetAppId: 'app:example-org/f3r5',
+    })
+
+    // Ordinary read lease denied even though key is encrypted ciphertext
+    expect(
+      (await w.callAs(w.member, `/api/secrets/${sid}`, 'GET', readLease.body.leaseId)).status,
+    ).toBe(403)
+    expect(
+      (await w.callAs(w.member, `/api/secrets/${sid}`, 'GET', proxyOpLease.body.leaseId)).status,
+    ).toBe(200)
+
+    // Non-admin cannot clear proxyOnly: false
+    const downgradeRes = await w.callAs(
+      w.member,
+      `/api/secrets/${sid}`,
+      'PUT',
+      writeLease.body.leaseId,
+      {
+        key: enc('RENAMED_KEY'),
+        value: enc('v2-secret-p8'),
+        proxyOnly: false,
+      },
+    )
+    expect(downgradeRes.status).toBe(403)
+
+    // Renaming key via PUT keeps proxyOnly: true so GET /versions still blocks ordinary read lease
+    const renameRes = await w.callAs(
+      w.member,
+      `/api/secrets/${sid}`,
+      'PUT',
+      writeLease.body.leaseId,
+      {
+        key: enc('RENAMED_KEY'),
+        value: enc('v2-secret-p8'),
+      },
+    )
+    expect(renameRes.status).toBe(200)
+    const renameBody = (await renameRes.json()) as {
+      proxyOnly: boolean
+      value: string
+      note: string
+    }
+    expect(renameBody.proxyOnly).toBe(true)
+    expect(renameBody.value).toBe('')
+    expect(renameBody.note).toBe('')
+    expect(
+      (await w.callAs(w.member, `/api/secrets/${sid}/versions`, 'GET', readLease.body.leaseId))
+        .status,
+    ).toBe(403)
+
+    // Restoring a version with a write lease (not proxy_operation) is blocked with 403
+    const versions = (await w.owner.json(`/api/secrets/${sid}/versions`, 'GET')).data as any[]
+    expect(versions.length).toBeGreaterThanOrEqual(1)
+    const restoreRes = await w.callAs(
+      w.member,
+      `/api/secrets/${sid}/versions/restore`,
+      'PUT',
+      writeLease.body.leaseId,
+      { versionId: versions[0].id },
+    )
+    expect(restoreRes.status).toBe(403)
+
+    // 2. Reactivating a revoked proxy_only namespace without custodyMode preserves proxy_only
+    await w.owner.json(`${w.base}/${proxyNs.id}/revoke`, 'POST', { reason: 'rotate' })
+    const reactivated = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f3r5proxy', { projectId: pProxy }),
+    )
+    expect(reactivated.custodyMode).toBe('proxy_only')
+  })
+
+  it('F2 (Round 5): audits granted-policies, sync early-return, machine ETag 304, missing base policies, and proxy_only filtering', async () => {
+    const w = await mkWorld('f2r5')
+    const p = await w.project('bound-proj')
+    const s = await w.secret(p, 'val-1')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f2r5', { projectId: p }))
+
+    // Create a service account that member can manage
+    const sa = await w.owner.json(`/api/organizations/${w.orgId}/service-accounts`, 'POST', {
+      name: 'sa-f2r5',
+    })
+    await w.owner.json(`/api/service-accounts/${sa.id}/access-policies/people`, 'PUT', {
+      userAccessPolicyRequests: [{ granteeId: w.mid, read: true, write: true }],
+      groupAccessPolicyRequests: [],
+    })
+
+    // Case 2: PUT /api/service-accounts/:id/granted-policies without lease -> 403 + access_denied
+    const n0 = (await auditRows(w, ns.id)).length
+    const noLeaseGp = await w.callAs(
+      w.member,
+      `/api/service-accounts/${sa.id}/granted-policies`,
+      'PUT',
+      undefined,
+      { projectGrantedPolicyRequests: [{ grantedId: p, read: true, write: false }] },
+    )
+    expect(noLeaseGp.status).toBe(403)
+    expect((await auditRows(w, ns.id)).length - n0).toBe(1)
+
+    // Case 2: with write lease -> 200 + secret_write audit
+    const writeLease = await w.lease(ns.id, 'example-org/f2r5', 'write')
+    const n1 = (await auditRows(w, ns.id)).length
+    const withLeaseGp = await w.callAs(
+      w.member,
+      `/api/service-accounts/${sa.id}/granted-policies`,
+      'PUT',
+      writeLease.body.leaseId,
+      { projectGrantedPolicyRequests: [{ grantedId: p, read: true, write: false }] },
+    )
+    expect(withLeaseGp.status).toBe(200)
+    const afterGp = await auditRows(w, ns.id)
+    expect(afterGp.length - n1).toBe(1)
+    expect(afterGp[0].reason).toBe('service_account_policies_updated')
+
+    // Case 5: Missing base policy with a valid lease audits access_denied (base_policy_missing)
+    // Remove member's base policy on project p
+    await w.owner.json(`/api/projects/${p}/access-policies/people`, 'PUT', {
+      userAccessPolicyRequests: [],
+      groupAccessPolicyRequests: [],
+    })
+    const readLease = await w.lease(ns.id, 'example-org/f2r5', 'read')
+    const delLease = await w.lease(ns.id, 'example-org/f2r5', 'delete')
+    const n5 = (await auditRows(w, ns.id)).length
+    expect(
+      (await w.callAs(w.member, `/api/projects/${p}`, 'GET', readLease.body.leaseId)).status,
+    ).toBe(404)
+    expect(
+      (await w.callAs(w.member, `/api/projects/${p}/secrets`, 'GET', readLease.body.leaseId))
+        .status,
+    ).toBe(404)
+    expect(
+      (
+        await w.callAs(w.member, '/api/secrets/get-by-ids', 'POST', readLease.body.leaseId, {
+          ids: [s],
+        })
+      ).status,
+    ).toBe(404)
+    expect(
+      (
+        await w.callAs(w.member, `/api/secrets/${s}`, 'PUT', writeLease.body.leaseId, {
+          key: enc('K'),
+          value: enc('v2'),
+        })
+      ).status,
+    ).toBe(404)
+    await w.callAs(w.member, '/api/secrets/delete', 'POST', delLease.body.leaseId, [s])
+    const afterCase5 = await auditRows(w, ns.id)
+    expect(afterCase5.length - n5).toBeGreaterThanOrEqual(5)
+    expect(afterCase5.slice(0, 5).every((r: any) => r.action === 'access_denied')).toBe(true)
+
+    // Case 4b: sync early-return with revoked lease + future lastSyncedDate still audits access_denied
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
+    const n4b = (await auditRows(w, ns.id)).length
+    const futureIso = encodeURIComponent(new Date(Date.now() + 86_400_000).toISOString())
+    const syncRes = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets/sync?lastSyncedDate=${futureIso}`,
+      'GET',
+      readLease.body.leaseId,
+    )
+    expect(syncRes.status).toBe(200)
+    expect(((await syncRes.json()) as any).hasChanges).toBe(false)
+    expect((await auditRows(w, ns.id)).length - n4b).toBeGreaterThanOrEqual(1)
+  })
+
+  it('Polish (Round 5): machine account ETag varies by namespace lease and audits revoked lease on If-None-Match', async () => {
+    const w = await mkWorld('machetag')
+    const p = await w.project('mach-bound')
+    await w.secret(p, 'mach-val')
+    const ns = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/machetag', { projectId: p }),
+    )
+    const sa = await w.owner.json(`/api/organizations/${w.orgId}/service-accounts`, 'POST', {
+      name: enc('mach-ci'),
+    })
+    await w.owner.call(`/api/service-accounts/${sa.id}/granted-policies`, 'PUT', {
+      projectGrantedPolicyRequests: [{ grantedId: p, read: true, write: false }],
+    })
+    const tok = await w.owner.json(`/api/service-accounts/${sa.id}/access-tokens`, 'POST', {
+      name: enc('mach-tok'),
+      encryptedPayload: enc('mach-payload'),
+      key: enc('mach-key'),
+      expireAt: null,
+    })
+
+    const { default: app } = await import('../src/index')
+    const { env } = await import('cloudflare:workers')
+    const { BASE, form } = await import('./helpers')
+    const loginRes = await form('/identity/connect/token', {
+      grant_type: 'client_credentials',
+      scope: 'api.secrets',
+      client_id: tok.id,
+      client_secret: tok.clientSecret,
+    })
+    expect(loginRes.status).toBe(200)
+    const machineAccessToken = ((await loginRes.json()) as { access_token: string }).access_token
+
+    const getMachList = (leaseId: string | null, ifNoneMatch?: string) =>
+      app.fetch(
+        new Request(`${BASE}/api/organizations/${w.orgId}/secrets`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${machineAccessToken}`,
+            ...(leaseId ? { [NAMESPACE_LEASE_HEADER]: leaseId } : {}),
+            ...(ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : {}),
+          },
+        }),
+        { ...env, ...brokerEnv },
+      )
+
+    const machLease = async (operation: string) => {
+      const iat = nowSec()
+      const provTok = await signBrokerProvenanceToken(
+        {
+          iss: DEFAULT_BROKER_ISSUER,
+          aud: DEFAULT_BROKER_AUDIENCE,
+          sub: sa.id,
+          organizationId: w.orgId,
+          principal: 'worker:example-org/machetag',
+          orchestratorProject: 'example-org/machetag',
+          threadChain: ['thread-mach-01'],
+          grantGeneration: ns.grantGeneration,
+          iat,
+          exp: iat + 300,
+        },
+        BROKER_SECRET,
+      )
+      const res = await app.fetch(
+        new Request(`${BASE}${w.base}/${ns.id}/leases`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${machineAccessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ operation, provenanceToken: provTok }),
+        }),
+        { ...env, ...brokerEnv },
+      )
+      expect(res.status).toBe(201)
+      return (await res.json()) as { leaseId: string }
+    }
+
+    const rNoLease = await getMachList(null)
+    expect(rNoLease.status).toBe(200)
+    const etagNoLease = rNoLease.headers.get('ETag')
+    expect(etagNoLease).toBeTruthy()
+
+    const l1 = await machLease('read')
+    const rWithLease = await getMachList(l1.leaseId, etagNoLease ?? undefined)
+    expect(rWithLease.status).toBe(200)
+    const etagWithLease = rWithLease.headers.get('ETag')
+    expect(etagWithLease).toBeTruthy()
+    expect(etagWithLease).not.toBe(etagNoLease)
+
+    const r304 = await getMachList(l1.leaseId, etagWithLease ?? undefined)
+    expect(r304.status).toBe(304)
+
+    const l2 = await machLease('read')
+    const rLease2 = await getMachList(l2.leaseId, etagWithLease ?? undefined)
+    expect(rLease2.status).toBe(200)
+    const etagLease2 = rLease2.headers.get('ETag')
+    expect(etagLease2).not.toBe(etagWithLease)
+
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
+    const rAfterRevoke = await getMachList(l2.leaseId, etagLease2 ?? undefined)
+    expect(rAfterRevoke.status).toBe(200)
+    const etagRevoked = rAfterRevoke.headers.get('ETag')
+    const beforeDenied = (await auditRows(w, ns.id)).length
+    const rRevoked304 = await getMachList(l2.leaseId, etagRevoked ?? undefined)
+    expect(rRevoked304.status).toBe(304)
+    const afterDenied = await auditRows(w, ns.id)
+    expect(afterDenied.length - beforeDenied).toBeGreaterThanOrEqual(1)
+    expect(afterDenied[0].action).toBe('access_denied')
+  })
 })

@@ -22980,7 +22980,7 @@ paths:
       tags:
       - secrets-manager
       summary: Issue a short-lived namespace lease from a signed broker provenance JWT
-      description: Returns a `leaseId` to send in the `X-Cloudwarden-Namespace-Lease` request header on Secrets Manager API requests. For `proxy_only` secrets (`*_ASC_API_KEY_P8_BASE64` or namespaces with `custodyMode: proxy_only`), callers must request `operation: proxy_operation` with an explicit verified `targetAppId` claim.
+      description: "Returns a `leaseId` to send in the `X-Cloudwarden-Namespace-Lease` request header on Secrets Manager API requests. For `proxy_only` secrets (`*_ASC_API_KEY_P8_BASE64` or namespaces with `custodyMode: proxy_only`), callers must request `operation: proxy_operation` with an explicit verified `targetAppId` claim."
       operationId: issueProjectNamespaceLease
       parameters:
       - name: orgId

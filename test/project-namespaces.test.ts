@@ -695,6 +695,7 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       repo: string,
       operation: string,
       claimOverrides: Partial<BrokerProvenanceClaims> = {},
+      bodyExtra: Record<string, unknown> = {},
     ) => {
       const iat = nowSec()
       const tok = await signBrokerProvenanceToken(
@@ -716,6 +717,7 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       const res = await wMember.call(`${base}/${nsId}/leases`, 'POST', {
         operation,
         provenanceToken: tok,
+        ...bodyExtra,
       })
       return { status: res.status, body: (await res.json()) as any }
     }
@@ -1815,15 +1817,33 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(matching[0].proxyOnly).toBe(true)
   })
 
-  it('denies proxy_operation lease from another app reading a proxy_only secret in an unbound project', async () => {
+  it('denies proxy_operation lease from another app reading or moving a proxy_only secret in an unbound project, while allowing valid shared org: proxy leases', async () => {
     const w = await mkWorld('unboundproxy')
 
-    // 1. Create a bound proxy_only namespace for app-a and mint a valid proxy_operation lease for it.
+    // 1. Create a shared org: proxy_only namespace and an app-a proxy_only namespace referencing it.
+    const orgCertProj = await w.project('org-shared-p8')
+    const orgNs = await w.owner.json(
+      `${w.base}/org`,
+      'POST',
+      w.orgBody('org:example-org/apple-distribution-cert', {
+        projectId: orgCertProj,
+        custodyMode: 'proxy_only',
+      }),
+    )
+    const orgSecretId = await w.secret(orgCertProj, 'ORG_SHARED_P8_VALUE', {
+      key: enc('ORG_P8_KEY'),
+      proxyOnly: true,
+    })
+
     const appAProj = await w.project('app-a')
     const nsA = await w.owner.json(
       w.base,
       'POST',
-      w.appBody('example-org/unbound-app-a', { projectId: appAProj, custodyMode: 'proxy_only' }),
+      w.appBody('example-org/unbound-app-a', {
+        projectId: appAProj,
+        custodyMode: 'proxy_only',
+        sharedReadOnlyRefs: ['org:example-org/apple-distribution-cert'],
+      }),
     )
     const leaseRes = await w.lease(nsA.id, 'example-org/unbound-app-a', 'proxy_operation', {
       targetAppId: 'app:example-org/unbound-app-a',
@@ -1831,13 +1851,8 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(leaseRes.status).toBe(201)
     const leaseId = leaseRes.body.leaseId as string
 
-    // 2. Create an UNBOUND project (no namespace) containing a proxyOnly secret and grant w.member read access.
+    // 2. Create an UNBOUND project (no namespace; w.project grants w.member read+write) with a proxyOnly secret.
     const unboundProj = await w.project('unbound-flagged')
-    await w.owner.call(`/api/projects/${unboundProj}/access-policies`, 'PUT', {
-      userAccessPolicies: [{ organizationUserId: w.mid, read: true, write: false }],
-      groupAccessPolicies: [],
-      serviceAccountAccessPolicies: [],
-    })
     const flaggedSecret = await w.owner.json(`/api/organizations/${w.orgId}/secrets`, 'POST', {
       key: enc('ENCRYPTED_P8_KEY'),
       value: enc('SECRET_P8_UNBOUND'),
@@ -1865,7 +1880,35 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     const listBody = (await listRes.json()) as { secrets: Array<{ id: string }> }
     expect(listBody.secrets.some((s) => s.id === flaggedSecret.id)).toBe(false)
 
-    // 4. Org admin without a lease can still read the unbound flagged secret.
+    // 4. Finding #1: non-admin with write access on unboundProj and appAProj MUST NOT move the
+    //    proxy_only secret into appAProj to bypass isolation via /versions.
+    const moveRes = await w.callAs(w.member, `/api/secrets/${flaggedSecret.id}`, 'PUT', leaseId, {
+      key: enc('ENCRYPTED_P8_KEY'),
+      value: enc('OVERWRITE_ATTEMPT'),
+      note: enc(''),
+      projectIds: [appAProj],
+    })
+    expect(moveRes.status).toBe(403)
+
+    // 5. Finding #2: valid shared org: proxy_operation lease MUST still return 200.
+    const sharedLeaseRes = await w.lease(
+      nsA.id,
+      'example-org/unbound-app-a',
+      'proxy_operation',
+      { targetAppId: 'app:example-org/unbound-app-a' },
+      { sharedRef: 'org:example-org/apple-distribution-cert' },
+    )
+    expect(sharedLeaseRes.status).toBe(201)
+    expect(orgNs.id).toBeTruthy()
+    const sharedReadRes = await w.callAs(
+      w.member,
+      `/api/secrets/${orgSecretId}`,
+      'GET',
+      sharedLeaseRes.body.leaseId as string,
+    )
+    expect(sharedReadRes.status).toBe(200)
+
+    // 6. Org admin without a lease can still read the unbound flagged secret.
     const adminRes = await w.owner.call(`/api/secrets/${flaggedSecret.id}`, 'GET')
     expect(adminRes.status).toBe(200)
   })

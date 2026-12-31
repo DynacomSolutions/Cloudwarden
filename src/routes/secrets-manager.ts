@@ -1058,15 +1058,21 @@ secretsManager.put('/api/secrets/:id', async (c) => {
     )
     throw new ApiError(403, 'Cannot clear proxy_only custody flag on a protected secret.')
   }
-  // R2 & F2 Case 6: Check and audit move/unlink attempts BEFORE writableProjects throws 403 on [].
-  if (body.projectIds != null && !ctx.admin && hasBoundNamespace(ctx, existingProjectIds)) {
+  // R2, F2 Case 6 & PR #166: Check and audit move/unlink attempts BEFORE writableProjects throws
+  // 403 on []. Also block moving any proxy_only secret across projects so a non-admin cannot move
+  // an unbound proxy_only secret into a project where they hold a proxy_operation lease.
+  if (
+    body.projectIds != null &&
+    !ctx.admin &&
+    (hasBoundNamespace(ctx, existingProjectIds) || wasProxyOnly)
+  ) {
     const prevKey = [...new Set(existingProjectIds.map((id) => id.toLowerCase()))].sort().join(',')
     const nextKey = [...new Set(body.projectIds.map((id) => id.toLowerCase()))].sort().join(',')
     if (prevKey !== nextKey) {
       await recordNamespaceSecretAudit(
         db,
         ctx,
-        existingProjectIds,
+        [...new Set([...existingProjectIds, ...body.projectIds])],
         'access_denied',
         'update',
         'denied',
@@ -1074,7 +1080,7 @@ secretsManager.put('/api/secrets/:id', async (c) => {
       )
       throw new ApiError(
         403,
-        'Secrets in a namespace-bound project cannot be moved or unlinked from their project.',
+        'Secrets in a namespace-bound project or with proxy_only custody cannot be moved or unlinked from their project.',
       )
     }
   }

@@ -1027,7 +1027,8 @@ export function evaluateProxyOnlyAccess(
       reason: 'Proxy operation lease requires a non-empty verified target_app_id.',
     }
   }
-  if (!nsList.some((ns) => ns.uuid === lease.namespaceUuid)) {
+  const targetNamespaceUuid = lease.sharedRef ? lease.sharedRefNamespaceUuid : lease.namespaceUuid
+  if (!targetNamespaceUuid || !nsList.some((ns) => ns.uuid === targetNamespaceUuid)) {
     return {
       allowed: false,
       reasonCode: 'lease_namespace_mismatch',

@@ -1005,6 +1005,13 @@ export function evaluateProxyOnlyAccess(
 ): { allowed: true } | { allowed: false; reason: string; reasonCode: string } {
   if (!isProxyOnlySecret(key, nsList, proxyOnlyFlag)) return { allowed: true }
   if (ctx.admin && !ctx.namespaceLease) return { allowed: true }
+  if (!nsList || nsList.length === 0) {
+    return {
+      allowed: false,
+      reasonCode: 'proxy_only_namespace_required',
+      reason: 'Proxy-only secret in an unbound project cannot be read by non-admins.',
+    }
+  }
   const lease = ctx.namespaceLease?.lease ?? null
   if (lease?.operation !== 'proxy_operation') {
     return {
@@ -1018,6 +1025,14 @@ export function evaluateProxyOnlyAccess(
       allowed: false,
       reasonCode: 'target_app_id_required',
       reason: 'Proxy operation lease requires a non-empty verified target_app_id.',
+    }
+  }
+  const targetNamespaceUuid = lease.sharedRef ? lease.sharedRefNamespaceUuid : lease.namespaceUuid
+  if (!targetNamespaceUuid || !nsList.some((ns) => ns.uuid === targetNamespaceUuid)) {
+    return {
+      allowed: false,
+      reasonCode: 'lease_namespace_mismatch',
+      reason: 'Proxy operation lease does not match the secret project namespace.',
     }
   }
   return { allowed: true }

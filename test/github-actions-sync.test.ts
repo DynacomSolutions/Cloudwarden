@@ -2624,4 +2624,208 @@ describe('GitHub Actions sync API and engine', () => {
       .delete(schema.smProjectNamespaces)
       .where(eq(schema.smProjectNamespaces.organizationUuid, orgId))
   })
+
+  it('mo-1a30be: emits access_denied audit rows for sourceKey mappings denied by namespace, org, proxy_only, or opt-in-off policy', async () => {
+    const db = createDb(env.DB)
+
+    const projA = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey App A', orgKey),
+    })
+    const projB = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey App B', orgKey),
+    })
+    const projOrg = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey Org Shared', orgKey),
+    })
+
+    await createSmSecret(owner, orgId, orgKey, 'SK_APP_A_TOKEN', 'val-sk-a', [projA.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_APP_B_TOKEN', 'val-sk-b', [projB.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_ORG_SHARED_CERT', 'val-sk-org', [projOrg.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_ASC_API_KEY_P8_BASE64', 'val-sk-asc', [projA.id])
+    const secProxyFlag = await owner.json(`/api/organizations/${orgId}/secrets`, 'POST', {
+      key: await encryptType2('SK_PROXY_FLAG_TOKEN', orgKey),
+      value: await encryptType2('val-sk-proxy', orgKey),
+      note: await encryptType2('proxy flag', orgKey),
+      projectIds: [projA.id],
+      proxyOnly: true,
+    })
+    expect(secProxyFlag.id).toBeTruthy()
+
+    const now = Date.now()
+    const nsAId = crypto.randomUUID()
+    const nsBId = crypto.randomUUID()
+    const nsOrgId = crypto.randomUUID()
+    await db.insert(schema.smProjectNamespaces).values([
+      {
+        uuid: nsAId,
+        organizationUuid: orgId,
+        projectUuid: projA.id,
+        namespace: 'app:example-org/sk-app-a',
+        kind: 'app',
+        repository: 'example-org/sk-app-a',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-app-a',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-ska00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsBId,
+        organizationUuid: orgId,
+        projectUuid: projB.id,
+        namespace: 'app:example-org/sk-app-b',
+        kind: 'app',
+        repository: 'example-org/sk-app-b',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-app-b',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-skb00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsOrgId,
+        organizationUuid: orgId,
+        projectUuid: projOrg.id,
+        namespace: 'org:example-org/sk-shared',
+        kind: 'org',
+        repository: 'example-org/sk-shared',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-shared',
+        inheritToDelegatedWorkers: false,
+        maxDelegationDepth: 0,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-sko00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ])
+
+    const bot = await createSmMachineToken(owner, orgId, orgKey, 'gh-sync-sk-bot', [
+      projA.id,
+      projB.id,
+      projOrg.id,
+    ])
+
+    const runSourceKey = async (opts: {
+      repo: string
+      allowAppNamespaceSync: boolean
+      sourceKey: string
+      targetName: string
+    }) => {
+      const created = await owner.json(syncBase(), 'POST', {
+        name: `SK ${opts.targetName}`,
+        scope: 'repository',
+        owner: 'example-org',
+        repo: opts.repo,
+        allowAppNamespaceSync: opts.allowAppNamespaceSync,
+        mappings: [{ sourceKey: opts.sourceKey, targetName: opts.targetName, kind: 'secret' }],
+        credentials: { githubToken: 'ghp_sk_test_tok', smAccessToken: bot.rawToken },
+      })
+      const [row] = await db
+        .select()
+        .from(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+      const mock = makeGithubMock()
+      const run = await executeTargetSync(
+        { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: mock.transport },
+        row as NonNullable<typeof row>,
+        'manual',
+        owner.uuid,
+        { now: Date.now() },
+      )
+      await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+      return run
+    }
+
+    const deniedAuditsFor = async (nsUuid: string) => {
+      const rows = await db
+        .select()
+        .from(schema.smNamespaceAuditLogs)
+        .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsUuid))
+      return rows.filter((a) => a.action === 'access_denied' && a.outcome === 'denied')
+    }
+
+    // 1. Cross-app sourceKey denial emits access_denied on app-b namespace.
+    const crossAppRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_APP_B_TOKEN',
+      targetName: 'SK_APP_B_TOKEN',
+    })
+    expect(crossAppRun?.status).toBe('failed')
+    expect(crossAppRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsBId)).length).toBeGreaterThanOrEqual(1)
+
+    // 2. org:* shared namespace sourceKey denial emits access_denied on org namespace.
+    const orgRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_ORG_SHARED_CERT',
+      targetName: 'SK_ORG_SHARED_CERT',
+    })
+    expect(orgRun?.status).toBe('failed')
+    expect(orgRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsOrgId)).length).toBeGreaterThanOrEqual(1)
+
+    // 3. proxy_only sourceKey denials (flag and *_ASC_API_KEY_P8_BASE64 suffix) emit access_denied.
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const proxyFlagRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_PROXY_FLAG_TOKEN',
+      targetName: 'SK_PROXY_FLAG_TOKEN',
+    })
+    expect(proxyFlagRun?.status).toBe('failed')
+    expect(proxyFlagRun?.secretsSynced).toBe(0)
+    expect(
+      (await deniedAuditsFor(nsAId)).some((a) => a.reason === 'proxy_only_operation_required'),
+    ).toBe(true)
+
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const ascSuffixRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_ASC_API_KEY_P8_BASE64',
+      targetName: 'SK_ASC_API_KEY_P8_BASE64',
+    })
+    expect(ascSuffixRun?.status).toBe('failed')
+    expect(ascSuffixRun?.secretsSynced).toBe(0)
+    expect(
+      (await deniedAuditsFor(nsAId)).some((a) => a.reason === 'proxy_only_operation_required'),
+    ).toBe(true)
+
+    // 4. Opt-in-off (allowAppNamespaceSync: false) sourceKey denial emits access_denied.
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const optInOffRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: false,
+      sourceKey: 'SK_APP_A_TOKEN',
+      targetName: 'SK_APP_A_TOKEN',
+    })
+    expect(optInOffRun?.status).toBe('failed')
+    expect(optInOffRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsAId)).length).toBeGreaterThanOrEqual(1)
+
+    await db
+      .delete(schema.smProjectNamespaces)
+      .where(eq(schema.smProjectNamespaces.organizationUuid, orgId))
+  })
 })

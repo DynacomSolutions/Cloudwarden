@@ -316,11 +316,38 @@ export async function resolveMappedSmSecrets(
   const readableEntries: ReadableSecretEntry[] = []
   const readableById = new Map<string, ReadableSecretEntry>()
   const unreadableById = new Map<string, ReadableSecretEntry>()
+  const deniedEntries: Array<{
+    entry: ReadableSecretEntry
+    namespaces: NamespaceRow[]
+    reasonCode: string
+  }> = []
+
+  const hasBaseReadGrant = (row: typeof schema.smSecrets.$inferSelect, projectUuids: string[]) => {
+    if (smCtx.admin) return true
+    if (smCtx.secrets.get(row.uuid)?.read) return true
+    return projectUuids.some((p) => smCtx.projects.get(p)?.read)
+  }
+
   for (const row of rows) {
     const projectUuids = (projectMap.get(row.uuid) ?? []).map((p) => p.id)
     const entry = { row, projectUuids }
     if (!secretAccess(smCtx, row.uuid, projectUuids, row.key, row.proxyOnly).read) {
       unreadableById.set(row.uuid, entry)
+      const nsRows = namespacesForProjects(smCtx, projectUuids)
+      if (nsRows.length > 0 && hasBaseReadGrant(row, projectUuids)) {
+        const nsDecision = evaluateBoundProjectListAccess(
+          smCtx,
+          nsRows,
+          smCtx.namespaceLease,
+          'read',
+        )
+        const reasonCode = !nsDecision.allowed
+          ? nsDecision.reasonCode
+          : !evaluateProxyOnlyAccess(smCtx, undefined, nsRows, row.proxyOnly).allowed
+            ? 'proxy_only_operation_required'
+            : 'access_denied'
+        deniedEntries.push({ entry, namespaces: nsRows, reasonCode })
+      }
       continue
     }
     readableEntries.push(entry)
@@ -440,6 +467,39 @@ export async function resolveMappedSmSecrets(
     }
 
     if (matches.length === 0) {
+      let matchedDenied: (typeof deniedEntries)[number] | null = null
+      let undecryptableDenied: (typeof deniedEntries)[number] | null = null
+      for (const denied of deniedEntries) {
+        if (mapping.projectId && !denied.entry.projectUuids.includes(mapping.projectId)) continue
+        const key = await decryptKey(denied.entry)
+        if (key === null) {
+          if (!undecryptableDenied) undecryptableDenied = denied
+          continue
+        }
+        if (key === mapping.sourceKey) {
+          matchedDenied = denied
+          break
+        }
+      }
+      if (matchedDenied) {
+        out.push({
+          mapping,
+          error: 'Secrets Manager key not found or not readable.',
+          denied: { namespaces: matchedDenied.namespaces, reasonCode: matchedDenied.reasonCode },
+        })
+        continue
+      }
+      if (undecryptableDenied) {
+        out.push({
+          mapping,
+          error: 'Secrets Manager key not found or not readable.',
+          denied: {
+            namespaces: undecryptableDenied.namespaces,
+            reasonCode: 'key_decrypt_failed',
+          },
+        })
+        continue
+      }
       out.push({ mapping, error: 'Secrets Manager key not found or not readable.' })
       continue
     }

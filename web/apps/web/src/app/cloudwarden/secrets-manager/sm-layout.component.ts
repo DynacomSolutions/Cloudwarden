@@ -5,14 +5,16 @@ import { ActivatedRoute, RouterModule } from "@angular/router";
 import { map } from "rxjs";
 
 import { SecretsManagerLogo } from "@bitwarden/assets/svg";
+import type { Organization } from "@bitwarden/common/admin-console/models/domain/organization";
 import { I18nPipe } from "@bitwarden/ui-common";
 
+import { OrgSwitcherComponent } from "../../layouts/org-switcher/org-switcher.component";
 import { WebLayoutModule } from "../../layouts/web-layout.module";
 
 @Component({
   selector: "cw-sm-layout",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterModule, I18nPipe, WebLayoutModule],
+  imports: [RouterModule, I18nPipe, WebLayoutModule, OrgSwitcherComponent],
   template: `
     <app-layout>
       <app-side-nav>
@@ -21,6 +23,7 @@ import { WebLayoutModule } from "../../layouts/web-layout.module";
           [route]="['/sm', organizationId()]"
           [label]="'secretsManager' | i18n"
         ></bit-nav-logo>
+        <org-switcher [filter]="orgFilter" [hideNewButton]="true"></org-switcher>
         <bit-nav-item
           icon="bwi-collection"
           [text]="'projects' | i18n"
@@ -48,6 +51,7 @@ import { WebLayoutModule } from "../../layouts/web-layout.module";
 })
 export class SmLayoutComponent {
   protected readonly logo = SecretsManagerLogo;
+  protected readonly orgFilter = (org: Organization) => org.canAccessSecretsManager && org.enabled;
   protected readonly organizationId = toSignal(
     inject(ActivatedRoute).paramMap.pipe(map((p) => p.get("organizationId") ?? "")),
     { initialValue: "" },

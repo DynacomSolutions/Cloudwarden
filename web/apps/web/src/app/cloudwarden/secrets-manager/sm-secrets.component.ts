@@ -3,13 +3,16 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
-  OnInit,
+  effect,
   inject,
   input,
   signal,
+  untracked,
   viewChild,
 } from "@angular/core";
+import { toSignal } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { FileDownloadService } from "@bitwarden/common/platform/abstractions/file-download/file-download.service";
@@ -137,7 +140,7 @@ import { SmSelection } from "./sm-selection";
     }
   `,
 })
-export class SmSecretsListComponent implements OnInit {
+export class SmSecretsListComponent {
   readonly organizationId = input.required<string>();
   readonly projectId = input<string | null>(null);
 
@@ -152,27 +155,47 @@ export class SmSecretsListComponent implements OnInit {
   protected readonly selection = new SmSelection();
   private projects: SmProject[] = [];
   private admin = false;
+  private loadSeq = 0;
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    effect(() => {
+      const orgId = this.organizationId();
+      const projectId = this.projectId();
+      untracked(() => {
+        this.secrets.set([]);
+        this.projects = [];
+        this.admin = false;
+        this.selection.clear();
+        void this.load(orgId, projectId);
+      });
+    });
   }
 
-  async load() {
+  async load(orgId = this.organizationId(), projectId = this.projectId()) {
+    const seq = ++this.loadSeq;
+    this.loading.set(true);
     try {
-      const orgId = this.organizationId();
       const [secrets, projects, admin] = await Promise.all([
-        this.api.listSecrets(orgId, this.projectId() ?? undefined),
+        this.api.listSecrets(orgId, projectId ?? undefined),
         this.api.listProjects(orgId),
         this.api.isOrgAdmin(orgId),
       ]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.secrets.set(secrets);
       this.projects = projects;
       this.admin = admin;
       this.selection.retain(secrets.map((s) => s.id));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
@@ -258,13 +281,23 @@ export class SmSecretsListComponent implements OnInit {
       </button>
     </app-header>
     <bit-container>
-      <cw-sm-secrets-list #secretsList [organizationId]="organizationId"></cw-sm-secrets-list>
+      <cw-sm-secrets-list #secretsList [organizationId]="organizationId()"></cw-sm-secrets-list>
     </bit-container>
   `,
 })
 export class SmSecretsPageComponent {
-  protected readonly organizationId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  protected readonly organizationId = this.route.parent?.paramMap
+    ? toSignal(
+        this.route.parent.paramMap.pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+        ),
+        {
+          initialValue: this.route.parent.snapshot?.paramMap?.get("organizationId") ?? "",
+        },
+      )
+    : signal(this.route.parent?.snapshot?.paramMap?.get("organizationId") ?? "").asReadonly();
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
@@ -273,8 +306,9 @@ export class SmSecretsPageComponent {
   private readonly list = viewChild(SmSecretsListComponent);
 
   protected async importFile() {
-    const admin = await this.api.isOrgAdmin(this.organizationId);
-    if (await SmImportDialogComponent.open(this.dialogs, { organizationId: this.organizationId, admin })) {
+    const orgId = this.organizationId();
+    const admin = await this.api.isOrgAdmin(orgId);
+    if (await SmImportDialogComponent.open(this.dialogs, { organizationId: orgId, admin })) {
       await this.list()?.load();
     }
   }
@@ -282,7 +316,7 @@ export class SmSecretsPageComponent {
   /** Writes the decrypted projects and secrets the caller can read as a JSON file. */
   protected async exportFile() {
     try {
-      const file = await this.api.exportAll(this.organizationId);
+      const file = await this.api.exportAll(this.organizationId());
       const stamp = new Date().toISOString().slice(0, 10);
       this.download.download({
         fileName: `secrets-manager-export-${stamp}.json`,

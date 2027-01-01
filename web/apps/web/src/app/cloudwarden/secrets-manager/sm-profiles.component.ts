@@ -1,6 +1,8 @@
 // Cloudwarden: Entity & Owner Profiles page backed by zero-knowledge Secrets Manager projects.
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
@@ -344,14 +346,15 @@ import {
     </bit-container>
   `,
 })
-export class SmProfilesComponent implements OnInit {
+export class SmProfilesComponent {
   private readonly profileService = inject(SmProfileService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
   private readonly platform = inject(PlatformUtilsService);
-  private readonly orgId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  private orgId = "";
+  private loadSeq = 0;
 
   protected readonly tier1Project = TIER1_PROJECT_NAME;
   protected readonly tier2Project = TIER2_PROJECT_NAME;
@@ -391,26 +394,67 @@ export class SmProfilesComponent implements OnInit {
     return templateFieldsForEntity(slug).filter((t) => !existingKeys.has(t.fieldKey));
   });
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    const parent = this.route.parent;
+    if (parent?.paramMap) {
+      parent.paramMap
+        .pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+          takeUntilDestroyed(),
+        )
+        .subscribe((orgId) => {
+          this.orgId = orgId;
+          this.resetForOrgSwitch();
+          void this.load();
+        });
+    } else {
+      this.orgId = parent?.snapshot.paramMap.get("organizationId") ?? "";
+      void this.load();
+    }
+  }
+
+  private resetForOrgSwitch() {
+    this.projects.set([]);
+    this.records.set([]);
+    this.customEntities.set([]);
+    this.selectedEntity.set("company");
+    this.tierFilter.set("all");
+    this.revealedValues.set({});
+    this.revealedIds.set(new Set());
+    this.busyIds.set(new Set());
   }
 
   protected async load() {
+    const seq = ++this.loadSeq;
+    const orgId = this.orgId;
     this.loading.set(true);
     try {
-      const snapshot = await this.profileService.loadProfiles(this.orgId);
+      const snapshot = await this.profileService.loadProfiles(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.projects.set(snapshot.projects);
       this.records.set(snapshot.records);
-      await this.loadTier1Previews(snapshot.records);
+      await this.loadTier1Previews(snapshot.records, seq, orgId);
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
   /** Tier 1 values are public and unmasked by default, so decrypt them on load. */
-  private async loadTier1Previews(records: readonly ProfileFieldRecord[]) {
+  private async loadTier1Previews(
+    records: readonly ProfileFieldRecord[],
+    seq: number,
+    orgId: string,
+  ) {
     const tier1Records = records.filter((r) => !shouldMaskTierByDefault(r.tier));
     if (tier1Records.length === 0) {
       return;
@@ -418,13 +462,16 @@ export class SmProfilesComponent implements OnInit {
     const entries = await Promise.all(
       tier1Records.map(async (rec) => {
         try {
-          const full = await this.profileService.getFieldSecret(this.orgId, rec.secretId);
+          const full = await this.profileService.getFieldSecret(orgId, rec.secretId);
           return [rec.secretId, full.value] as const;
         } catch {
           return null;
         }
       }),
     );
+    if (seq !== this.loadSeq) {
+      return;
+    }
     const values = { ...this.revealedValues() };
     const nextRevealed = new Set(this.revealedIds());
     for (const entry of entries) {

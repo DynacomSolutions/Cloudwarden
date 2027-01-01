@@ -4,13 +4,14 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
-  OnInit,
   computed,
   inject,
   signal,
 } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { FormsModule } from "@angular/forms";
 import { ActivatedRoute, Router, RouterModule } from "@angular/router";
+import { combineLatest, distinctUntilChanged, map, of } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { DialogService, ToastService } from "@bitwarden/components";
@@ -58,7 +59,7 @@ import { SmTokenDialogComponent } from "./sm-token-dialog.component";
       </button>
     </app-header>
     <bit-container>
-      <a bitLink [routerLink]="['/sm', orgId, 'machine-accounts']" class="tw-mb-3 tw-inline-block">
+      <a bitLink [routerLink]="['/sm', orgId(), 'machine-accounts']" class="tw-mb-3 tw-inline-block">
         <i class="bwi bwi-angle-left" aria-hidden="true"></i>
         {{ "machineAccounts" | i18n }}
       </a>
@@ -114,7 +115,7 @@ import { SmTokenDialogComponent } from "./sm-token-dialog.component";
                   @for (g of grants(); track g.projectId) {
                     <tr bitRow>
                       <td bitCell>
-                        <a bitLink [routerLink]="['/sm', orgId, 'projects', g.projectId]">
+                        <a bitLink [routerLink]="['/sm', orgId(), 'projects', g.projectId]">
                           {{ g.projectName }}
                         </a>
                       </td>
@@ -162,7 +163,7 @@ import { SmTokenDialogComponent } from "./sm-token-dialog.component";
           </bit-tab>
           <bit-tab [label]="'people' | i18n">
             <cw-sm-people-access
-              [organizationId]="orgId"
+              [organizationId]="orgId()"
               target="service-accounts"
               [targetId]="a.id"
             ></cw-sm-people-access>
@@ -223,15 +224,16 @@ import { SmTokenDialogComponent } from "./sm-token-dialog.component";
     </bit-container>
   `,
 })
-export class SmMachineAccountComponent implements OnInit {
+export class SmMachineAccountComponent {
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
-  protected readonly orgId = this.route.parent?.snapshot.paramMap.get("organizationId") ?? "";
-  private readonly id = this.route.snapshot.paramMap.get("machineAccountId") ?? "";
+  protected readonly orgId = signal("");
+  private id = "";
+  private loadSeq = 0;
 
   protected readonly account = signal<SmMachineAccount | null>(null);
   protected readonly tokens = signal<SmAccessToken[]>([]);
@@ -245,20 +247,57 @@ export class SmMachineAccountComponent implements OnInit {
   protected pick: string | null = null;
   protected pickPermission: "read" | "write" = "read";
 
-  async ngOnInit() {
+  constructor() {
+    const parentOrgId$ = this.route.parent?.paramMap
+      ? this.route.parent.paramMap.pipe(map((p) => p.get("organizationId") ?? ""))
+      : of(this.route.parent?.snapshot.paramMap.get("organizationId") ?? "");
+    const machineAccountId$ = this.route.paramMap
+      ? this.route.paramMap.pipe(map((p) => p.get("machineAccountId") ?? ""))
+      : of(this.route.snapshot.paramMap.get("machineAccountId") ?? "");
+    combineLatest([parentOrgId$, machineAccountId$])
+      .pipe(
+        distinctUntilChanged(([aOrg, aId], [bOrg, bId]) => aOrg === bOrg && aId === bId),
+        takeUntilDestroyed(),
+      )
+      .subscribe(([orgId, id]) => {
+        this.orgId.set(orgId);
+        this.id = id;
+        this.account.set(null);
+        this.tokens.set([]);
+        this.grants.set([]);
+        this.projects.set([]);
+        this.grantsDirty.set(false);
+        this.pick = null;
+        this.pickPermission = "read";
+        void this.load(orgId, id);
+      });
+  }
+
+  private async load(orgId: string, id: string) {
+    const seq = ++this.loadSeq;
     try {
-      this.account.set(await this.api.getMachineAccount(this.orgId, this.id));
+      const account = await this.api.getMachineAccount(orgId, id);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.account.set(account);
       const [tokens, grants, projects] = await Promise.all([
-        this.api.listAccessTokens(this.orgId, this.id),
-        this.api.getProjectGrants(this.orgId, this.id),
-        this.api.listProjects(this.orgId),
+        this.api.listAccessTokens(orgId, id),
+        this.api.getProjectGrants(orgId, id),
+        this.api.listProjects(orgId),
       ]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.tokens.set(tokens);
       this.grants.set(grants);
       this.projects.set(projects);
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
-      await this.router.navigate(["/sm", this.orgId, "machine-accounts"]);
+      await this.router.navigate(["/sm", orgId, "machine-accounts"]);
     }
   }
 
@@ -295,7 +334,7 @@ export class SmMachineAccountComponent implements OnInit {
 
   protected async saveGrants() {
     try {
-      this.grants.set(await this.api.putProjectGrants(this.orgId, this.id, this.grants()));
+      this.grants.set(await this.api.putProjectGrants(this.orgId(), this.id, this.grants()));
       this.grantsDirty.set(false);
       toastSuccess(this.toast, this.i18n.t("cwSmAccessSaved"));
     } catch (e) {
@@ -305,7 +344,7 @@ export class SmMachineAccountComponent implements OnInit {
 
   protected async createToken() {
     const created = await SmTokenDialogComponent.open(this.dialogs, {
-      organizationId: this.orgId,
+      organizationId: this.orgId(),
       machineAccountId: this.id,
     });
     if (created) {
@@ -314,9 +353,19 @@ export class SmMachineAccountComponent implements OnInit {
   }
 
   private async loadTokens() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
+    const id = this.id;
     try {
-      this.tokens.set(await this.api.listAccessTokens(this.orgId, this.id));
+      const tokens = await this.api.listAccessTokens(orgId, id);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.tokens.set(tokens);
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
@@ -354,7 +403,7 @@ export class SmMachineAccountComponent implements OnInit {
       return;
     }
     try {
-      this.account.set(await this.api.renameMachineAccount(this.orgId, a.id, name));
+      this.account.set(await this.api.renameMachineAccount(this.orgId(), a.id, name));
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
       toastError(this.toast, e);
@@ -370,7 +419,7 @@ export class SmMachineAccountComponent implements OnInit {
       if (
         reportBulk(this.toast, this.i18n, await this.api.deleteMachineAccounts([this.id])) === 0
       ) {
-        await this.router.navigate(["/sm", this.orgId, "machine-accounts"]);
+        await this.router.navigate(["/sm", this.orgId(), "machine-accounts"]);
       }
     } catch (e) {
       toastError(this.toast, e);

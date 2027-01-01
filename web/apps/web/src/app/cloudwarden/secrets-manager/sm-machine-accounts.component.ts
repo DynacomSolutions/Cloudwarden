@@ -1,7 +1,9 @@
 // Cloudwarden: Secrets Manager machine accounts list (web/NOTICE.md).
 import { DatePipe } from "@angular/common";
-import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { DialogService, ToastService } from "@bitwarden/components";
@@ -120,30 +122,60 @@ import { SmSelection } from "./sm-selection";
     </bit-container>
   `,
 })
-export class SmMachineAccountsComponent implements OnInit {
+export class SmMachineAccountsComponent {
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
-  private readonly orgId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  private orgId = "";
+  private loadSeq = 0;
 
   protected readonly accounts = signal<SmMachineAccount[]>([]);
   protected readonly loading = signal(true);
   protected readonly selection = new SmSelection();
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    const parent = this.route.parent;
+    if (parent?.paramMap) {
+      parent.paramMap
+        .pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+          takeUntilDestroyed(),
+        )
+        .subscribe((orgId) => {
+          this.orgId = orgId;
+          this.accounts.set([]);
+          this.selection.clear();
+          void this.load();
+        });
+    } else {
+      this.orgId = parent?.snapshot.paramMap.get("organizationId") ?? "";
+      void this.load();
+    }
   }
 
   protected async load() {
+    const seq = ++this.loadSeq;
+    const orgId = this.orgId;
+    this.loading.set(true);
     try {
-      this.accounts.set(await this.api.listMachineAccounts(this.orgId));
-      this.selection.retain(this.accounts().map((a) => a.id));
+      const accounts = await this.api.listMachineAccounts(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.accounts.set(accounts);
+      this.selection.retain(accounts.map((a) => a.id));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 

@@ -1,7 +1,9 @@
 // Cloudwarden: one Secrets Manager project with its secrets, people and machine accounts
 // (web/NOTICE.md).
-import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, Router, RouterModule } from "@angular/router";
+import { combineLatest, distinctUntilChanged, map, of } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { DialogService, ToastService } from "@bitwarden/components";
@@ -42,18 +44,18 @@ import { SmSecretsListComponent } from "./sm-secrets.component";
       }
     </app-header>
     <bit-container>
-      <a bitLink [routerLink]="['/sm', orgId, 'projects']" class="tw-mb-3 tw-inline-block">
+      <a bitLink [routerLink]="['/sm', orgId(), 'projects']" class="tw-mb-3 tw-inline-block">
         <i class="bwi bwi-angle-left" aria-hidden="true"></i>
         {{ "projects" | i18n }}
       </a>
       @if (project(); as p) {
         <bit-tab-group>
           <bit-tab [label]="'secrets' | i18n">
-            <cw-sm-secrets-list [organizationId]="orgId" [projectId]="p.id"></cw-sm-secrets-list>
+            <cw-sm-secrets-list [organizationId]="orgId()" [projectId]="p.id"></cw-sm-secrets-list>
           </bit-tab>
           <bit-tab [label]="'people' | i18n">
             <cw-sm-people-access
-              [organizationId]="orgId"
+              [organizationId]="orgId()"
               target="projects"
               [targetId]="p.id"
               [canEdit]="p.write"
@@ -74,7 +76,7 @@ import { SmSecretsListComponent } from "./sm-secrets.component";
                   @for (m of machineAccounts(); track m.id) {
                     <tr bitRow>
                       <td bitCell>
-                        <a bitLink [routerLink]="['/sm', orgId, 'machine-accounts', m.id]">
+                        <a bitLink [routerLink]="['/sm', orgId(), 'machine-accounts', m.id]">
                           {{ m.name }}
                         </a>
                       </td>
@@ -95,30 +97,61 @@ import { SmSecretsListComponent } from "./sm-secrets.component";
     </bit-container>
   `,
 })
-export class SmProjectComponent implements OnInit {
+export class SmProjectComponent {
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
-  protected readonly orgId = this.route.parent?.snapshot.paramMap.get("organizationId") ?? "";
-  private readonly projectId = this.route.snapshot.paramMap.get("projectId") ?? "";
+  protected readonly orgId = signal("");
+  private projectId = "";
+  private loadSeq = 0;
 
   protected readonly project = signal<SmProject | null>(null);
   protected readonly machineAccounts = signal<
     { id: string; name: string; read: boolean; write: boolean }[]
   >([]);
 
-  async ngOnInit() {
+  constructor() {
+    const parentOrgId$ = this.route.parent?.paramMap
+      ? this.route.parent.paramMap.pipe(map((p) => p.get("organizationId") ?? ""))
+      : of(this.route.parent?.snapshot.paramMap.get("organizationId") ?? "");
+    const projectId$ = this.route.paramMap
+      ? this.route.paramMap.pipe(map((p) => p.get("projectId") ?? ""))
+      : of(this.route.snapshot.paramMap.get("projectId") ?? "");
+    combineLatest([parentOrgId$, projectId$])
+      .pipe(
+        distinctUntilChanged(([aOrg, aProj], [bOrg, bProj]) => aOrg === bOrg && aProj === bProj),
+        takeUntilDestroyed(),
+      )
+      .subscribe(([orgId, projectId]) => {
+        this.orgId.set(orgId);
+        this.projectId = projectId;
+        this.project.set(null);
+        this.machineAccounts.set([]);
+        void this.load(orgId, projectId);
+      });
+  }
+
+  private async load(orgId: string, projectId: string) {
+    const seq = ++this.loadSeq;
     try {
-      this.project.set(await this.api.getProject(this.orgId, this.projectId));
-      this.machineAccounts.set(
-        await this.api.getProjectMachineAccounts(this.orgId, this.projectId),
-      );
+      const [project, machineAccounts] = await Promise.all([
+        this.api.getProject(orgId, projectId),
+        this.api.getProjectMachineAccounts(orgId, projectId),
+      ]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.project.set(project);
+      this.machineAccounts.set(machineAccounts);
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
-      await this.router.navigate(["/sm", this.orgId, "projects"]);
+      await this.router.navigate(["/sm", orgId, "projects"]);
     }
   }
 
@@ -136,7 +169,7 @@ export class SmProjectComponent implements OnInit {
       return;
     }
     try {
-      this.project.set(await this.api.renameProject(this.orgId, p.id, name));
+      this.project.set(await this.api.renameProject(this.orgId(), p.id, name));
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
       toastError(this.toast, e);
@@ -151,7 +184,7 @@ export class SmProjectComponent implements OnInit {
       if (
         reportBulk(this.toast, this.i18n, await this.api.deleteProjects([this.projectId])) === 0
       ) {
-        await this.router.navigate(["/sm", this.orgId, "projects"]);
+        await this.router.navigate(["/sm", this.orgId(), "projects"]);
       }
     } catch (e) {
       toastError(this.toast, e);

@@ -160,33 +160,53 @@ export class SmProjectComponent {
     if (!p) {
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("projectName"),
       value: p.name,
     });
-    if (!name || name === p.name) {
+    if (!name || name === p.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      this.project.set(await this.api.renameProject(this.orgId(), p.id, name));
+      const updated = await this.api.renameProject(orgId, p.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.project.set(updated);
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
 
   protected async remove() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
+    const projectId = this.projectId;
     if (!(await confirmDelete(this.dialogs, this.i18n, this.i18n.t("project"), 1))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      if (
-        reportBulk(this.toast, this.i18n, await this.api.deleteProjects([this.projectId])) === 0
-      ) {
-        await this.router.navigate(["/sm", this.orgId(), "projects"]);
+      const results = await this.api.deleteProjects([projectId]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      if (reportBulk(this.toast, this.i18n, results) === 0) {
+        await this.router.navigate(["/sm", orgId, "projects"]);
       }
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }

@@ -204,35 +204,51 @@ export class SmSecretsListComponent {
       toastError(this.toast, new Error(this.i18n.t("cwSmNeedProject")));
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     const saved = await SmSecretDialogComponent.open(this.dialogs, {
-      organizationId: this.organizationId(),
-      projectId: this.projectId(),
+      organizationId: orgId,
+      projectId,
       projects: this.projects,
       allowNoProject: this.admin,
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load(orgId, projectId);
   }
 
   protected async open(s: SmSecretListItem) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     const saved = await SmSecretDialogComponent.open(this.dialogs, {
-      organizationId: this.organizationId(),
+      organizationId: orgId,
       secretId: s.id,
       projects: this.projects,
       allowNoProject: this.admin,
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load(orgId, projectId);
   }
 
   protected async copyValue(s: SmSecretListItem) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
     try {
-      const full = await this.api.getSecret(this.organizationId(), s.id);
+      const full = await this.api.getSecret(orgId, s.id);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.platform.copyToClipboard(full.value);
       toastSuccess(this.toast, this.i18n.t("valueCopied", this.i18n.t("value")));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
@@ -242,16 +258,29 @@ export class SmSecretsListComponent {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     if (!(await confirmDelete(this.dialogs, this.i18n, this.i18n.t("secrets"), ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteSecrets(ids));
+      const results = await this.api.deleteSecrets(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
-    await this.load();
+    await this.load(orgId, projectId);
   }
 }
 
@@ -304,19 +333,41 @@ export class SmSecretsPageComponent {
   private readonly i18n = inject(I18nService);
   private readonly download = inject(FileDownloadService);
   private readonly list = viewChild(SmSecretsListComponent);
+  private loadSeq = 0;
+
+  constructor() {
+    effect(() => {
+      this.organizationId();
+      this.loadSeq++;
+    });
+  }
 
   protected async importFile() {
+    const seq = this.loadSeq;
     const orgId = this.organizationId();
     const admin = await this.api.isOrgAdmin(orgId);
-    if (await SmImportDialogComponent.open(this.dialogs, { organizationId: orgId, admin })) {
-      await this.list()?.load();
+    if (seq !== this.loadSeq) {
+      return;
     }
+    const imported = await SmImportDialogComponent.open(this.dialogs, {
+      organizationId: orgId,
+      admin,
+    });
+    if (!imported || seq !== this.loadSeq) {
+      return;
+    }
+    await this.list()?.load(orgId);
   }
 
   /** Writes the decrypted projects and secrets the caller can read as a JSON file. */
   protected async exportFile() {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
     try {
-      const file = await this.api.exportAll(this.organizationId());
+      const file = await this.api.exportAll(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       const stamp = new Date().toISOString().slice(0, 10);
       this.download.download({
         fileName: `secrets-manager-export-${stamp}.json`,
@@ -325,6 +376,9 @@ export class SmSecretsPageComponent {
       });
       toastSuccess(this.toast, this.i18n.t("cwSmExportDone", String(file.secrets.length)));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }

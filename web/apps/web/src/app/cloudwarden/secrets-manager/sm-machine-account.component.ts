@@ -333,23 +333,37 @@ export class SmMachineAccountComponent {
   }
 
   protected async saveGrants() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
+    const id = this.id;
     try {
-      this.grants.set(await this.api.putProjectGrants(this.orgId(), this.id, this.grants()));
+      const saved = await this.api.putProjectGrants(orgId, id, this.grants());
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.grants.set(saved);
       this.grantsDirty.set(false);
       toastSuccess(this.toast, this.i18n.t("cwSmAccessSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
 
   protected async createToken() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
+    const id = this.id;
     const created = await SmTokenDialogComponent.open(this.dialogs, {
-      organizationId: this.orgId(),
-      machineAccountId: this.id,
+      organizationId: orgId,
+      machineAccountId: id,
     });
-    if (created) {
-      await this.loadTokens();
+    if (!created || seq !== this.loadSeq) {
+      return;
     }
+    await this.loadTokens();
   }
 
   private async loadTokens() {
@@ -371,19 +385,27 @@ export class SmMachineAccountComponent {
   }
 
   protected async revoke(t: SmAccessToken) {
+    const seq = this.loadSeq;
+    const id = this.id;
     const ok = await this.dialogs.openSimpleDialog({
       title: this.i18n.t("cwSmRevokeTitle"),
       content: this.i18n.t("cwSmRevokeDesc", t.name),
       type: "danger",
       acceptButtonText: { key: "revoke" },
     });
-    if (!ok) {
+    if (!ok || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.revokeAccessTokens(this.id, [t.id]);
+      await this.api.revokeAccessTokens(id, [t.id]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmTokenRevoked"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.loadTokens();
@@ -394,34 +416,54 @@ export class SmMachineAccountComponent {
     if (!a) {
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("name"),
       value: a.name,
     });
-    if (!name || name === a.name) {
+    if (!name || name === a.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      this.account.set(await this.api.renameMachineAccount(this.orgId(), a.id, name));
+      const updated = await this.api.renameMachineAccount(orgId, a.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.account.set(updated);
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
 
   protected async remove() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId();
+    const id = this.id;
     const what = this.i18n.t("machineAccount");
     if (!(await confirmDelete(this.dialogs, this.i18n, what, 1))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      if (
-        reportBulk(this.toast, this.i18n, await this.api.deleteMachineAccounts([this.id])) === 0
-      ) {
-        await this.router.navigate(["/sm", this.orgId(), "machine-accounts"]);
+      const results = await this.api.deleteMachineAccounts([id]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      if (reportBulk(this.toast, this.i18n, results) === 0) {
+        await this.router.navigate(["/sm", orgId, "machine-accounts"]);
       }
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }

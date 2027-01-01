@@ -12,6 +12,7 @@ import { DialogService, ToastService } from "@bitwarden/components";
 import { HeaderModule } from "../../layouts/header/header.module";
 
 import { SmApiService, SmMachineAccount, SmProject, SmSecretListItem } from "./sm-api.service";
+import { SmNameDialogComponent } from "./sm-dialogs";
 import { SmMachineAccountsComponent } from "./sm-machine-accounts.component";
 import { SmProjectsComponent } from "./sm-projects.component";
 import { SmSecretsListComponent } from "./sm-secrets.component";
@@ -172,6 +173,36 @@ describe("Secrets Manager lists", () => {
       expect(text(fixture)).not.toContain("stale-org-a-project");
       expect(text(fixture)).toContain("org-b-project");
     });
+
+    it("aborts rename and delete when organizationId changes while dialog is open", async () => {
+      api.listProjects.mockResolvedValue([project("p1", "deploy")]);
+      let resolveName!: (value: string | undefined) => void;
+      jest
+        .spyOn(SmNameDialogComponent, "open")
+        .mockImplementationOnce(() => new Promise((r) => (resolveName = r)));
+
+      const fixture = await render(SmProjectsComponent);
+      await settle(fixture);
+      const c = fixture.componentInstance as any;
+
+      const renamePromise = c.rename(project("p1", "deploy"));
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG_B }));
+      await settle(fixture);
+      resolveName("renamed");
+      await renamePromise;
+      expect(api.renameProject).not.toHaveBeenCalled();
+
+      let resolveConfirm!: (value: boolean) => void;
+      dialogs.openSimpleDialog.mockImplementationOnce(
+        () => new Promise((r) => (resolveConfirm = r)),
+      );
+      const deletePromise = c.remove(["p1"]);
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG }));
+      await settle(fixture);
+      resolveConfirm(true);
+      await deletePromise;
+      expect(api.deleteProjects).not.toHaveBeenCalled();
+    });
   });
 
   describe("secrets", () => {
@@ -278,6 +309,43 @@ describe("Secrets Manager lists", () => {
       expect(text(fixture)).not.toContain("STALE_ORG_A_SECRET");
       expect(text(fixture)).toContain("ORG_B_SECRET");
     });
+
+    it("discards in-flight copyValue plaintext when organizationId changes", async () => {
+      api.listSecrets.mockResolvedValue([secret("s1", "API_KEY", null)]);
+      api.listProjects.mockResolvedValue([]);
+      api.isOrgAdmin.mockResolvedValue(true);
+      let resolveSecret!: (value: any) => void;
+      api.getSecret.mockImplementationOnce(() => new Promise((r) => (resolveSecret = r)));
+
+      const fixture = await render(SmSecretsListComponent);
+      const platform = TestBed.inject(PlatformUtilsService) as ReturnType<
+        typeof mock<PlatformUtilsService>
+      >;
+      fixture.componentRef.setInput("organizationId", ORG);
+      await settle(fixture);
+
+      const copyPromise = (fixture.componentInstance as any).copyValue(
+        secret("s1", "API_KEY", null),
+      );
+      fixture.componentRef.setInput("organizationId", ORG_B);
+      await settle(fixture);
+
+      resolveSecret({
+        id: "s1",
+        key: "API_KEY",
+        value: "org-a-plaintext",
+        note: "",
+        projectId: null,
+        projectName: null,
+        revisionDate: "2026-01-02",
+        read: true,
+        write: true,
+      });
+      await copyPromise;
+
+      expect(platform.copyToClipboard).not.toHaveBeenCalled();
+      expect(toast.showToast).not.toHaveBeenCalled();
+    });
   });
 
   describe("machine accounts", () => {
@@ -305,6 +373,25 @@ describe("Secrets Manager lists", () => {
       expect(text(fixture)).toContain("ci machine");
       await (fixture.componentInstance as any).remove(["m1"]);
       expect(api.deleteMachineAccounts).toHaveBeenCalledWith(["m1"]);
+    });
+
+    it("aborts create when organizationId changes while dialog is open", async () => {
+      api.listMachineAccounts.mockResolvedValue([]);
+      let resolveName!: (value: string | undefined) => void;
+      jest
+        .spyOn(SmNameDialogComponent, "open")
+        .mockImplementationOnce(() => new Promise((r) => (resolveName = r)));
+
+      const fixture = await render(SmMachineAccountsComponent);
+      await settle(fixture);
+
+      const createPromise = (fixture.componentInstance as any).create();
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG_B }));
+      await settle(fixture);
+      resolveName("new-bot");
+      await createPromise;
+
+      expect(api.createMachineAccount).not.toHaveBeenCalled();
     });
   });
 });

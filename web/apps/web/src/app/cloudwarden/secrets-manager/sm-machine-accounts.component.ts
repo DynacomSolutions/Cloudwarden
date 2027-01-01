@@ -180,35 +180,51 @@ export class SmMachineAccountsComponent {
   }
 
   protected async create() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("newMachineAccount"),
       label: this.i18n.t("name"),
     });
-    if (!name) {
+    if (!name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.createMachineAccount(this.orgId, name);
+      await this.api.createMachineAccount(orgId, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
   }
 
   protected async rename(a: SmMachineAccount) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("name"),
       value: a.name,
     });
-    if (!name || name === a.name) {
+    if (!name || name === a.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.renameMachineAccount(this.orgId, a.id, name);
+      await this.api.renameMachineAccount(orgId, a.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
@@ -219,14 +235,25 @@ export class SmMachineAccountsComponent {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
     const what = this.i18n.t("machineAccounts");
     if (!(await confirmDelete(this.dialogs, this.i18n, what, ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteMachineAccounts(ids));
+      const results = await this.api.deleteMachineAccounts(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();

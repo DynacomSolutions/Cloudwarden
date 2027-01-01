@@ -180,35 +180,51 @@ export class SmProjectsComponent {
   }
 
   protected async create() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("newProject"),
       label: this.i18n.t("projectName"),
     });
-    if (!name) {
+    if (!name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.createProject(this.orgId, name);
+      await this.api.createProject(orgId, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
   }
 
   protected async rename(p: SmProject) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("projectName"),
       value: p.name,
     });
-    if (!name || name === p.name) {
+    if (!name || name === p.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.renameProject(this.orgId, p.id, name);
+      await this.api.renameProject(orgId, p.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
@@ -219,13 +235,24 @@ export class SmProjectsComponent {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
     if (!(await confirmDelete(this.dialogs, this.i18n, this.i18n.t("projects"), ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteProjects(ids));
+      const results = await this.api.deleteProjects(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();

@@ -1881,14 +1881,31 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(listBody.secrets.some((s) => s.id === flaggedSecret.id)).toBe(false)
 
     // 4. Finding #1: non-admin with write access on unboundProj and appAProj MUST NOT move the
-    //    proxy_only secret into appAProj to bypass isolation via /versions.
-    const moveRes = await w.callAs(w.member, `/api/secrets/${flaggedSecret.id}`, 'PUT', leaseId, {
-      key: enc('ENCRYPTED_P8_KEY'),
-      value: enc('OVERWRITE_ATTEMPT'),
-      note: enc(''),
-      projectIds: [appAProj],
-    })
-    expect(moveRes.status).toBe(403)
+    //    proxy_only secret into appAProj using a write lease and then read /versions with a
+    //    proxy_operation lease.
+    const writeLease = await w.lease(nsA.id, 'example-org/unbound-app-a', 'write')
+    expect(writeLease.status).toBe(201)
+    const writeMoveRes = await w.callAs(
+      w.member,
+      `/api/secrets/${flaggedSecret.id}`,
+      'PUT',
+      writeLease.body.leaseId as string,
+      {
+        key: enc('ENCRYPTED_P8_KEY'),
+        value: enc('OVERWRITE_ATTEMPT'),
+        note: enc(''),
+        projectIds: [appAProj],
+      },
+    )
+    expect(writeMoveRes.status).toBe(403)
+    expect(await writeMoveRes.text()).toContain('proxy_only custody')
+    const versionsRes = await w.callAs(
+      w.member,
+      `/api/secrets/${flaggedSecret.id}/versions`,
+      'GET',
+      leaseId,
+    )
+    expect(versionsRes.status).toBe(403)
 
     // 5. Finding #2: valid shared org: proxy_operation lease MUST still return 200.
     const sharedLeaseRes = await w.lease(

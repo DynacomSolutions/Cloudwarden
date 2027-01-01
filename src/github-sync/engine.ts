@@ -2,7 +2,7 @@
 // Uses atomic `db.batch()` writes, token-owned concurrency leases with optimistic config
 // revisions, per-run deadlines, exponential backoff, Secrets Manager access-policy enforcement,
 // pre-push `started` run and `Secret_Retrieved` (2100) audit records, and run-history pruning.
-import { and, asc, desc, eq, gt, lt, lte, notInArray, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, isNull, lt, lte, notInArray, sql } from 'drizzle-orm'
 import { createDb, type Db, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
@@ -17,6 +17,11 @@ import { errorKind, log } from '../log'
 import { seal, unseal } from '../orgs/sealed'
 import { nextRun } from '../pam/cron'
 import {
+  canonicalRepositorySchema,
+  type NamespaceRow,
+  namespaceAuditStatement,
+} from '../sm/project-namespace'
+import {
   type ActionsPublicKey,
   fetchActionsPublicKey,
   GithubSyncError,
@@ -24,7 +29,13 @@ import {
   upsertActionsVariable,
 } from './client'
 import { resolveMappedSmSecrets, SmDecryptError, verifySmAccessToken } from './sm-decrypt'
-import type { OrgVisibility, SyncMapping, SyncScope, TargetCredentials } from './validation'
+import {
+  isDefaultGithubApiBaseUrl,
+  type OrgVisibility,
+  type SyncMapping,
+  type SyncScope,
+  type TargetCredentials,
+} from './validation'
 
 export type SyncTargetRow = typeof schema.ghActionsSyncTargets.$inferSelect
 export type SyncRunRow = typeof schema.ghActionsSyncRuns.$inferSelect
@@ -60,6 +71,10 @@ const MAX_TARGETS_PER_RUN = 25
 /** Bounded to 2 so the three concurrent minute-cron outbound sweeps stay within Workers' 6-connection cap (2 + 2 + 2). */
 const CONCURRENCY = 2
 const RUN_BUDGET_MS = 25_000
+/** Short TTL for internal read-only namespace leases minted during a single sync run (mo-1a30be). */
+const INTERNAL_NAMESPACE_LEASE_TTL_MS = 60_000
+const INTERNAL_NAMESPACE_THREAD_ID = 'thread-github-actions-sync'
+const INTERNAL_NAMESPACE_REASON = 'github_actions_sync'
 /** Minimum remaining cron budget required to start a new outbound GitHub Actions sync. */
 export const MIN_SYNC_BUDGET_MS = 2_000
 const EVENT_SM_SECRET_RETRIEVED = 2100
@@ -69,6 +84,8 @@ export const RUN_RETENTION_MS = 90 * 24 * 3600_000
 const MISSING_DEK_MESSAGE =
   'GitHub Actions sync requires DATA_ENCRYPTION_KEY (at least 32 characters) to be configured.'
 const LEASE_LOST_MESSAGE = 'Sync aborted because the lease expired or target configuration changed.'
+const NAMESPACE_REVOKED_MESSAGE =
+  'Sync aborted because the project namespace grant or lease was revoked during the run.'
 const RUN_TIMEOUT_MESSAGE = 'GitHub Actions sync timed out.'
 const STALE_RUN_MESSAGE = 'GitHub Actions sync did not finish before its lease expired.'
 
@@ -220,6 +237,212 @@ export async function pruneExpiredGithubActionsSyncRuns(
   return res.meta.changes ?? 0
 }
 
+interface InternalNamespaceLease {
+  leaseUuid: string
+  expiresAt: number
+  namespace: NamespaceRow
+}
+
+/**
+ * Mints a short-lived, read-only internal namespace lease when a repository-scoped target opts in
+ * via `allowAppNamespaceSync` on the default GitHub API host and an active, standing-access,
+ * non-proxy-only `app:<owner>/<repo>` namespace exists.
+ * Fails closed and writes an `access_denied` audit row for any matching namespace that is revoked,
+ * requires `per_request_approval`, uses `proxy_only` custody, or targets a custom GitHub host.
+ */
+async function maybeMintInternalAppNamespaceLease(
+  db: Db,
+  target: SyncTargetRow,
+  serviceAccountUuid: string,
+  now: number,
+): Promise<InternalNamespaceLease | null> {
+  if (!target.allowAppNamespaceSync || target.scope !== 'repository' || !target.repo) {
+    return null
+  }
+  const slug = `${target.owner.toLowerCase()}/${target.repo.toLowerCase()}`
+  if (!canonicalRepositorySchema.safeParse(slug).success) {
+    return null
+  }
+  const namespace = `app:${slug}`
+  const [ns] = await db
+    .select()
+    .from(schema.smProjectNamespaces)
+    .where(
+      and(
+        eq(schema.smProjectNamespaces.organizationUuid, target.organizationUuid),
+        eq(schema.smProjectNamespaces.namespace, namespace),
+        eq(schema.smProjectNamespaces.kind, 'app'),
+      ),
+    )
+    .limit(1)
+  if (!ns) {
+    return null
+  }
+
+  const principal = `sa:${serviceAccountUuid}`
+  const deny = async (reason: string): Promise<null> => {
+    await db.insert(schema.smNamespaceAuditLogs).values({
+      uuid: crypto.randomUUID(),
+      organizationUuid: target.organizationUuid,
+      namespaceUuid: ns.uuid,
+      namespace: ns.namespace,
+      repository: ns.repository,
+      action: 'access_denied',
+      operation: 'read',
+      actorId: principal,
+      principal,
+      threadId: INTERNAL_NAMESPACE_THREAD_ID,
+      parentThreadId: null,
+      delegationDepth: 0,
+      grantGeneration: ns.grantGeneration,
+      bootstrapApprovalId: ns.bootstrapApprovalId,
+      sharedRef: null,
+      targetAppId: target.uuid,
+      outcome: 'denied',
+      reason,
+      leaseId: null,
+      leaseExpiresAt: null,
+      timestamp: now,
+    })
+    return null
+  }
+
+  if (!isDefaultGithubApiBaseUrl(target.apiBaseUrl)) {
+    return deny('custom_github_host_denied')
+  }
+  if (ns.status !== 'active') {
+    return deny('grant_revoked')
+  }
+  if (ns.accessPolicy !== 'bootstrap_once_standing_project_access') {
+    return deny('per_request_approval_required')
+  }
+  if (ns.custodyMode === 'proxy_only') {
+    return deny('proxy_only_namespace_denied')
+  }
+
+  const leaseUuid = crypto.randomUUID()
+  const expiresAt = now + INTERNAL_NAMESPACE_LEASE_TTL_MS
+
+  await runBatch(db, [
+    db.insert(schema.smNamespaceLeases).values({
+      uuid: leaseUuid,
+      organizationUuid: target.organizationUuid,
+      namespaceUuid: ns.uuid,
+      sharedRefNamespaceUuid: null,
+      sharedRef: null,
+      targetAppId: null,
+      operation: 'read',
+      accessMode: 'read',
+      actorUserUuid: null,
+      actorServiceAccountUuid: serviceAccountUuid,
+      principal,
+      threadId: INTERNAL_NAMESPACE_THREAD_ID,
+      parentThreadId: null,
+      delegationDepth: 0,
+      grantGeneration: ns.grantGeneration,
+      orgGrantGeneration: null,
+      issuedAt: now,
+      expiresAt,
+      revokedAt: null,
+    }),
+    namespaceAuditStatement(db, {
+      organizationUuid: target.organizationUuid,
+      namespaceUuid: ns.uuid,
+      namespace: ns.namespace,
+      repository: ns.repository,
+      action: 'lease_issued',
+      operation: 'read',
+      actorId: principal,
+      principal,
+      threadId: INTERNAL_NAMESPACE_THREAD_ID,
+      parentThreadId: null,
+      delegationDepth: 0,
+      grantGeneration: ns.grantGeneration,
+      bootstrapApprovalId: ns.bootstrapApprovalId,
+      sharedRef: null,
+      targetAppId: target.uuid,
+      outcome: 'allowed',
+      reason: INTERNAL_NAMESPACE_REASON,
+      leaseId: leaseUuid,
+      leaseExpiresAt: expiresAt,
+      timestamp: now,
+    }),
+  ] as never)
+
+  return { leaseUuid, expiresAt, namespace: ns }
+}
+
+/**
+ * Re-verifies before pushing a namespace-bound secret that both the bound `app:` namespace and the
+ * minted internal lease are still active, standing-access, non-proxy-only, and at the same grant
+ * generation. Records `access_denied` if revoked mid-run.
+ */
+async function verifyActiveInternalNamespaceLease(
+  db: Db,
+  target: SyncTargetRow,
+  serviceAccountUuid: string,
+  internalLease: InternalNamespaceLease,
+  now: number,
+): Promise<boolean> {
+  const [lease] = await db
+    .select({
+      uuid: schema.smNamespaceLeases.uuid,
+      revokedAt: schema.smNamespaceLeases.revokedAt,
+      expiresAt: schema.smNamespaceLeases.expiresAt,
+    })
+    .from(schema.smNamespaceLeases)
+    .where(eq(schema.smNamespaceLeases.uuid, internalLease.leaseUuid))
+    .limit(1)
+
+  const [ns] = await db
+    .select()
+    .from(schema.smProjectNamespaces)
+    .where(eq(schema.smProjectNamespaces.uuid, internalLease.namespace.uuid))
+    .limit(1)
+
+  let reason: string | null = null
+  if (!lease || lease.revokedAt !== null || lease.expiresAt <= now) {
+    reason = 'lease_revoked_mid_run'
+  } else if (ns?.status !== 'active') {
+    reason = 'grant_revoked_mid_run'
+  } else if (ns.accessPolicy !== 'bootstrap_once_standing_project_access') {
+    reason = 'per_request_approval_required'
+  } else if (ns.custodyMode === 'proxy_only') {
+    reason = 'proxy_only_namespace_denied'
+  } else if (ns.grantGeneration !== internalLease.namespace.grantGeneration) {
+    reason = 'generation_mismatch'
+  }
+
+  if (!reason) return true
+
+  const auditNs = ns ?? internalLease.namespace
+  const principal = `sa:${serviceAccountUuid}`
+  await db.insert(schema.smNamespaceAuditLogs).values({
+    uuid: crypto.randomUUID(),
+    organizationUuid: target.organizationUuid,
+    namespaceUuid: auditNs.uuid,
+    namespace: auditNs.namespace,
+    repository: auditNs.repository,
+    action: 'access_denied',
+    operation: 'read',
+    actorId: principal,
+    principal,
+    threadId: INTERNAL_NAMESPACE_THREAD_ID,
+    parentThreadId: null,
+    delegationDepth: 0,
+    grantGeneration: auditNs.grantGeneration,
+    bootstrapApprovalId: auditNs.bootstrapApprovalId,
+    sharedRef: null,
+    targetAppId: target.uuid,
+    outcome: 'denied',
+    reason,
+    leaseId: internalLease.leaseUuid,
+    leaseExpiresAt: internalLease.expiresAt,
+    timestamp: now,
+  })
+  return false
+}
+
 export interface SyncExecutionOptions {
   fetcher?: Fetcher
   resolve?: Resolver
@@ -345,6 +568,7 @@ export async function executeTargetSync(
     maxResponseBytes: options.maxResponseBytes,
   }
 
+  let internalLease: InternalNamespaceLease | null = null
   try {
     const creds = await openTargetCredentials(env, claimedTarget)
     const smSession = await verifySmAccessToken(
@@ -353,23 +577,47 @@ export async function executeTargetSync(
       creds.smAccessToken,
       startedAt,
     )
+    internalLease = await maybeMintInternalAppNamespaceLease(
+      db,
+      claimedTarget,
+      smSession.serviceAccountUuid,
+      clock(),
+    )
     const resolved = await resolveMappedSmSecrets(
       db,
       claimedTarget.organizationUuid,
       smSession,
       mappings,
+      { namespaceLeaseId: internalLease?.leaseUuid },
     )
 
-    // Record SM Secret_Retrieved (2100) audit events BEFORE any outbound call to GitHub.
+    // Record SM Secret_Retrieved (2100) audit events and namespace audit logs
+    // (`secret_sync` / `access_denied`) atomically BEFORE any outbound call to GitHub.
+    const principal = `sa:${smSession.serviceAccountUuid}`
     const retrievedSecretUuids = new Set<string>()
+    const syncedNamespaces = new Map<string, NamespaceRow>()
+    const deniedAudits: { ns: NamespaceRow; reasonCode: string }[] = []
+    const seenDenied = new Set<string>()
     for (const r of resolved) {
-      if (r.secret) retrievedSecretUuids.add(r.secret.uuid)
+      if (r.secret) {
+        retrievedSecretUuids.add(r.secret.uuid)
+        for (const ns of r.namespaces ?? []) {
+          syncedNamespaces.set(ns.uuid, ns)
+        }
+      } else if (r.denied) {
+        for (const ns of r.denied.namespaces) {
+          const dedupeKey = `${ns.uuid}:${r.denied.reasonCode}`
+          if (seenDenied.has(dedupeKey)) continue
+          seenDenied.add(dedupeKey)
+          deniedAudits.push({ ns, reasonCode: r.denied.reasonCode })
+        }
+      }
     }
-    if (retrievedSecretUuids.size > 0) {
+    if (retrievedSecretUuids.size > 0 || deniedAudits.length > 0) {
       const eventDate = clock()
-      await runBatch(
-        db,
-        [...retrievedSecretUuids].map((secretUuid) =>
+      const auditStatements: unknown[] = []
+      for (const secretUuid of retrievedSecretUuids) {
+        auditStatements.push(
           db.insert(schema.events).values({
             uuid: crypto.randomUUID(),
             eventType: EVENT_SM_SECRET_RETRIEVED,
@@ -379,8 +627,61 @@ export async function executeTargetSync(
             actingUserUuid: null,
             eventDate,
           }),
-        ) as never,
-      )
+        )
+      }
+      for (const ns of syncedNamespaces.values()) {
+        auditStatements.push(
+          namespaceAuditStatement(db, {
+            organizationUuid: claimedTarget.organizationUuid,
+            namespaceUuid: ns.uuid,
+            namespace: ns.namespace,
+            repository: ns.repository,
+            action: 'secret_sync',
+            operation: 'read',
+            actorId: principal,
+            principal,
+            threadId: INTERNAL_NAMESPACE_THREAD_ID,
+            parentThreadId: null,
+            delegationDepth: 0,
+            grantGeneration: ns.grantGeneration,
+            bootstrapApprovalId: ns.bootstrapApprovalId,
+            sharedRef: null,
+            targetAppId: claimedTarget.uuid,
+            outcome: 'allowed',
+            reason: INTERNAL_NAMESPACE_REASON,
+            leaseId: internalLease?.leaseUuid ?? null,
+            leaseExpiresAt: internalLease?.expiresAt ?? null,
+            timestamp: eventDate,
+          }),
+        )
+      }
+      for (const { ns, reasonCode } of deniedAudits) {
+        auditStatements.push(
+          namespaceAuditStatement(db, {
+            organizationUuid: claimedTarget.organizationUuid,
+            namespaceUuid: ns.uuid,
+            namespace: ns.namespace,
+            repository: ns.repository,
+            action: 'access_denied',
+            operation: 'read',
+            actorId: principal,
+            principal,
+            threadId: INTERNAL_NAMESPACE_THREAD_ID,
+            parentThreadId: null,
+            delegationDepth: 0,
+            grantGeneration: ns.grantGeneration,
+            bootstrapApprovalId: ns.bootstrapApprovalId,
+            sharedRef: null,
+            targetAppId: claimedTarget.uuid,
+            outcome: 'denied',
+            reason: reasonCode,
+            leaseId: internalLease?.leaseUuid ?? null,
+            leaseExpiresAt: internalLease?.expiresAt ?? null,
+            timestamp: eventDate,
+          }),
+        )
+      }
+      await runBatch(db, auditStatements as never)
     }
 
     const needsPublicKey = resolved.some((r) => r.mapping.kind === 'secret' && r.secret)
@@ -438,6 +739,33 @@ export async function executeTargetSync(
             action: 'failed',
             error: rem.secret
               ? LEASE_LOST_MESSAGE
+              : (rem.error ?? 'Secrets Manager secret could not be resolved.'),
+          })
+        }
+        break
+      }
+
+      if (
+        internalLease &&
+        (entry.namespaces?.length ?? 0) > 0 &&
+        !(await verifyActiveInternalNamespaceLease(
+          db,
+          claimedTarget,
+          smSession.serviceAccountUuid,
+          internalLease,
+          clock(),
+        ))
+      ) {
+        for (let rest = idx; rest < resolved.length; rest++) {
+          const rem = resolved[rest]
+          if (!rem) continue
+          failedCount++
+          items.push({
+            targetName: rem.mapping.targetName,
+            kind: rem.mapping.kind,
+            action: 'failed',
+            error: rem.secret
+              ? NAMESPACE_REVOKED_MESSAGE
               : (rem.error ?? 'Secrets Manager secret could not be resolved.'),
           })
         }
@@ -503,6 +831,27 @@ export async function executeTargetSync(
   } catch (err) {
     topError = safeErrorMessage(err)
     failedCount = mappings.length
+  } finally {
+    if (internalLease) {
+      try {
+        await db
+          .update(schema.smNamespaceLeases)
+          .set({ revokedAt: clock() })
+          .where(
+            and(
+              eq(schema.smNamespaceLeases.uuid, internalLease.leaseUuid),
+              isNull(schema.smNamespaceLeases.revokedAt),
+            ),
+          )
+      } catch (err) {
+        log(
+          'error',
+          'gh_actions_sync.lease_revoke_failed',
+          { target: claimedTarget.uuid, errorKind: errorKind(err) },
+          env,
+        )
+      }
+    }
   }
 
   const finishedAt = clock()

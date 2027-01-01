@@ -56,6 +56,7 @@ const SYNC_AFFECTING_FIELDS = new Set([
   'defaultSelectedRepositoryIds',
   'mappings',
   'syncOnChange',
+  'allowAppNamespaceSync',
   'credentials.githubToken',
   'credentials.smAccessToken',
 ])
@@ -68,7 +69,9 @@ function createdFieldNames(cfg: ValidatedTargetConfig): string[] {
   if (cfg.defaultSelectedRepositoryIds) fields.push('defaultSelectedRepositoryIds')
   fields.push('mappings')
   if (cfg.scheduleCron) fields.push('scheduleCron')
-  fields.push('syncOnChange', 'credentials.githubToken', 'credentials.smAccessToken')
+  fields.push('syncOnChange')
+  if (cfg.allowAppNamespaceSync) fields.push('allowAppNamespaceSync')
+  fields.push('credentials.githubToken', 'credentials.smAccessToken')
   return fields
 }
 
@@ -96,6 +99,9 @@ function diffTargetFields(
   if (prev.mappings !== nextMappingsJson) changed.push('mappings')
   if ((prev.scheduleCron ?? null) !== (next.scheduleCron ?? null)) changed.push('scheduleCron')
   if (prev.syncOnChange !== next.syncOnChange) changed.push('syncOnChange')
+  if (prev.allowAppNamespaceSync !== next.allowAppNamespaceSync) {
+    changed.push('allowAppNamespaceSync')
+  }
   if (rotatedGithub) changed.push('credentials.githubToken')
   if (rotatedSm) changed.push('credentials.smAccessToken')
   return changed
@@ -148,6 +154,7 @@ function targetJson(row: SyncTargetRow) {
     mappings: parseMappings(row.mappings),
     scheduleCron: row.scheduleCron,
     syncOnChange: row.syncOnChange,
+    allowAppNamespaceSync: row.allowAppNamespaceSync,
     hasGithubToken: true,
     hasSmAccessToken: true,
     status: {
@@ -252,6 +259,7 @@ githubActionsSync.post('/api/organizations/:orgId/github-actions-sync', async (c
       sealedCredentials: sealed,
       scheduleCron: cfg.scheduleCron,
       syncOnChange: cfg.syncOnChange,
+      allowAppNamespaceSync: cfg.allowAppNamespaceSync,
       nextRunAt: scheduledNext,
       leaseUntil: 0,
       leaseToken: null,
@@ -382,6 +390,7 @@ githubActionsSync.put('/api/organizations/:orgId/github-actions-sync/:id', async
         sealedCredentials: sealed,
         scheduleCron: cfg.scheduleCron,
         syncOnChange: cfg.syncOnChange,
+        allowAppNamespaceSync: cfg.allowAppNamespaceSync,
         nextRunAt: scheduledNext,
         ...(resetLastSynced ? { lastSyncedRevision: null } : {}),
         configRevision: sql`${schema.ghActionsSyncTargets.configRevision} + 1`,

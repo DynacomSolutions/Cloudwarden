@@ -33183,6 +33183,10 @@ components:
           type:
           - boolean
           - 'null'
+        allowAppNamespaceSync:
+          type:
+          - boolean
+          - 'null'
       required:
       - name
       - scope
@@ -33243,6 +33247,10 @@ components:
           - string
           - 'null'
         syncOnChange:
+          type:
+          - boolean
+          - 'null'
+        allowAppNamespaceSync:
           type:
           - boolean
           - 'null'
@@ -33348,6 +33356,8 @@ components:
           - 'null'
         syncOnChange:
           type: boolean
+        allowAppNamespaceSync:
+          type: boolean
         hasGithubToken:
           type: boolean
         hasSmAccessToken:
@@ -33375,6 +33385,7 @@ components:
       - mappings
       - scheduleCron
       - syncOnChange
+      - allowAppNamespaceSync
       - hasGithubToken
       - hasSmAccessToken
       - status

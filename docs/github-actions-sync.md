@@ -32,6 +32,26 @@ All endpoints require an authenticated organisation owner or admin with `accessS
 - `scheduleCron`: optional 5-field UTC cron schedule (for example `0 */6 * * *`).
 - `syncOnChange`: when `true`, the minute cron sweep runs the target automatically whenever the organisation `secretsRevisionDate` advances or sync-relevant target settings change.
 - `apiBaseUrl`: optional HTTPS base URL for GitHub Enterprise Server (defaults to `https://api.github.com`).
+- `allowAppNamespaceSync`: optional boolean (default `false`), allowed only for `repository` scope on the default GitHub API host (`https://api.github.com`) when `owner` and `repo` form a canonical lowercase `<owner>/<repo>` slug. Custom GitHub Enterprise hosts are rejected with `400`. Enabling it requires an organisation owner or admin with `accessSecretsManager`.
+
+## Project-scoped app namespaces
+
+By default (`allowAppNamespaceSync: false`), GitHub Actions sync does not mint namespace leases, so secrets inside projects bound to `app:<org>/<repo>` or `org:<org>/<name>` namespaces fail closed.
+
+When a `repository`-scoped target sets `allowAppNamespaceSync: true`:
+
+1. Cloudwarden enforces that `apiBaseUrl` is the default `https://api.github.com` host (both in API validation on `POST`/`PUT` and at runtime as defense-in-depth).
+2. Cloudwarden checks for an `app:<owner>/<repo>` namespace (case-insensitive canonical lowercase match) in the same organisation with `kind: 'app'`, `status: 'active'`, `accessPolicy: 'bootstrap_once_standing_project_access'`, and `custodyMode !== 'proxy_only'`. If missing, revoked, set to `per_request_approval`, `proxy_only`, or targeting a custom GitHub host, no lease is minted, an `access_denied` row is written to `sm_namespace_audit_logs` (when the namespace exists), and bound reads fail closed.
+3. During the sync run, Cloudwarden atomically mints a short-lived (60 second), read-only internal `sm_namespace_leases` row (`operation: 'read'`, `accessMode: 'read'`, `sharedRef: null`, `principal: 'sa:<serviceAccountUuid>'`, `threadId: 'thread-github-actions-sync'`) and writes a `lease_issued` row in `sm_namespace_audit_logs` (`reason: 'github_actions_sync'`, `targetAppId: <targetUuid>`).
+4. Standard Secrets Manager access checks still apply:
+   - The target's machine account must hold an explicit `sm_access_policies` read grant on the project or secret.
+   - Secrets in any other `app:<other>/<other>` namespace are denied (`lease_namespace_mismatch`).
+   - Secrets in any `org:*` shared namespace are denied (`lease_required`).
+   - Any `proxy_only` secret (`proxyOnly: true`, `*_ASC_API_KEY_P8_BASE64`, or `custodyMode: 'proxy_only'`) is denied because the lease operation is `read`, not `proxy_operation`.
+   - If a `secretId` mapping's key cannot be decrypted to check the `_ASC_API_KEY_P8_BASE64` suffix, it fails closed and is refused.
+5. Before the first outbound GitHub push, Cloudwarden writes `secret_sync` rows in `sm_namespace_audit_logs` atomically alongside `Secret_Retrieved` (`2100`) events for synced namespace-bound secrets, and `access_denied` rows for denied namespace-bound secrets.
+6. Before pushing each namespace-bound secret, Cloudwarden re-verifies that the bound namespace is still `active`, `bootstrap_once_standing_project_access`, non-`proxy_only`, and at the same `grantGeneration`, and that the internal lease is still unrevoked and unexpired. If revoked mid-run, remaining pushes abort immediately, remaining items are marked failed, and an `access_denied` audit row is recorded.
+7. A `finally` block performs best-effort revocation of the internal lease when the sync finishes or fails. If the revocation write fails, exposure is strictly bounded by the 60-second lease expiry.
 
 ## Scheduling, leases, and retention
 

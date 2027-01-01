@@ -1834,4 +1834,998 @@ describe('GitHub Actions sync API and engine', () => {
 
     await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
   })
+
+  it('mo-1a30be: enforces project-namespace isolation, opt-in lease scoping, proxy_only, and cleanup', async () => {
+    const db = createDb(env.DB)
+
+    // Non-admin cannot enable allowAppNamespaceSync (403).
+    const nonAdminRes = await regularMember.call(syncBase(), 'POST', {
+      name: 'Non Admin NS Sync',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'APP_A_TOKEN', targetName: 'APP_A_TOKEN', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_nonadmin', smAccessToken },
+    })
+    expect(nonAdminRes.status).toBe(403)
+
+    // Organization scope cannot enable allowAppNamespaceSync (400).
+    const orgScopeRes = await owner.call(syncBase(), 'POST', {
+      name: 'Org Scope NS Sync',
+      scope: 'organization',
+      owner: 'example-org',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'APP_A_TOKEN', targetName: 'APP_A_TOKEN', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_orgscope', smAccessToken },
+    })
+    expect(orgScopeRes.status).toBe(400)
+
+    // Create isolated projects: app-a (granted), app-b (granted), app-nogrant (not granted),
+    // app-revoked (granted, namespace revoked), org-shared (granted), app-proxy (granted, proxy_only ns).
+    const projAppA = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App A', orgKey),
+    })
+    const projAppB = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App B', orgKey),
+    })
+    const projNoGrant = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App No Grant', orgKey),
+    })
+    const projRevoked = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App Revoked', orgKey),
+    })
+    const projOrgShared = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('Org Shared Cert', orgKey),
+    })
+    const projProxy = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App Proxy Only', orgKey),
+    })
+
+    const secAppA = await createSmSecret(owner, orgId, orgKey, 'APP_A_TOKEN', 'val-app-a', [
+      projAppA.id,
+    ])
+    const secAppB = await createSmSecret(owner, orgId, orgKey, 'APP_B_TOKEN', 'val-app-b', [
+      projAppB.id,
+    ])
+    const secNoGrant = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'APP_NOGRANT_TOKEN',
+      'val-nogrant',
+      [projNoGrant.id],
+    )
+    const secRevoked = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'APP_REVOKED_TOKEN',
+      'val-revoked',
+      [projRevoked.id],
+    )
+    const secOrgShared = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'ORG_CERT_DATA',
+      'val-org-cert',
+      [projOrgShared.id],
+    )
+    const secProxyFlag = await owner.json(`/api/organizations/${orgId}/secrets`, 'POST', {
+      key: await encryptType2('APP_A_PROXY_FLAG', orgKey),
+      value: await encryptType2('val-proxy-flag', orgKey),
+      note: await encryptType2('', orgKey),
+      projectIds: [projAppA.id],
+      proxyOnly: true,
+    })
+    const secAscKey = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'EXAMPLE_ASC_API_KEY_P8_BASE64',
+      'val-asc-p8',
+      [projAppA.id],
+    )
+    const secProxyNs = await createSmSecret(
+      owner,
+      orgId,
+      orgKey,
+      'APP_PROXY_NS_SECRET',
+      'val-proxy-ns',
+      [projProxy.id],
+    )
+
+    // Bind namespaces directly in DB (same schema as project-namespaces route).
+    const now = Date.now()
+    const nsAppAId = crypto.randomUUID()
+    const nsAppBId = crypto.randomUUID()
+    const nsNoGrantId = crypto.randomUUID()
+    const nsRevokedId = crypto.randomUUID()
+    const nsOrgSharedId = crypto.randomUUID()
+    const nsProxyId = crypto.randomUUID()
+    await db.insert(schema.smProjectNamespaces).values([
+      {
+        uuid: nsAppAId,
+        organizationUuid: orgId,
+        projectUuid: projAppA.id,
+        namespace: 'app:example-org/app-a',
+        kind: 'app',
+        repository: 'example-org/app-a',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-a',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-appa0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsAppBId,
+        organizationUuid: orgId,
+        projectUuid: projAppB.id,
+        namespace: 'app:example-org/app-b',
+        kind: 'app',
+        repository: 'example-org/app-b',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-b',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-appb0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsNoGrantId,
+        organizationUuid: orgId,
+        projectUuid: projNoGrant.id,
+        namespace: 'app:example-org/app-nogrant',
+        kind: 'app',
+        repository: 'example-org/app-nogrant',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-nogrant',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-nogr0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsRevokedId,
+        organizationUuid: orgId,
+        projectUuid: projRevoked.id,
+        namespace: 'app:example-org/app-revoked',
+        kind: 'app',
+        repository: 'example-org/app-revoked',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-revoked',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 2,
+        bootstrapApprovalId: 'moq-revo0001',
+        status: 'revoked',
+        custodyMode: 'short_lived_lease',
+        revokedAt: now,
+        revocationReason: 'revoked for test',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsOrgSharedId,
+        organizationUuid: orgId,
+        projectUuid: projOrgShared.id,
+        namespace: 'org:example-org/shared-cert',
+        kind: 'org',
+        repository: 'example-org/shared-cert',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/shared-cert',
+        inheritToDelegatedWorkers: false,
+        maxDelegationDepth: 0,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-orgs0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsProxyId,
+        organizationUuid: orgId,
+        projectUuid: projProxy.id,
+        namespace: 'app:example-org/app-proxy',
+        kind: 'app',
+        repository: 'example-org/app-proxy',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-proxy',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-prxy0001',
+        status: 'active',
+        custodyMode: 'proxy_only',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ])
+
+    // Dedicated SM machine account granted read on app-a, app-b, app-revoked, org-shared, app-proxy
+    // (deliberately NOT app-nogrant).
+    const nsMachine = await createSmMachineToken(owner, orgId, orgKey, 'gh-sync-ns-bot', [
+      projAppA.id,
+      projAppB.id,
+      projRevoked.id,
+      projOrgShared.id,
+      projProxy.id,
+    ])
+
+    const runFor = async (opts: {
+      repo: string
+      allowAppNamespaceSync?: boolean
+      mappings: Array<{
+        secretId?: string
+        sourceKey?: string
+        targetName: string
+        kind: 'secret' | 'variable'
+      }>
+      mock?: ReturnType<typeof makeGithubMock>
+    }) => {
+      const created = await owner.json(syncBase(), 'POST', {
+        name: `NS Sync ${opts.repo} ${String(opts.allowAppNamespaceSync ?? false)}`,
+        scope: 'repository',
+        owner: 'example-org',
+        repo: opts.repo,
+        allowAppNamespaceSync: opts.allowAppNamespaceSync,
+        mappings: opts.mappings,
+        credentials: { githubToken: 'ghp_ns_test_token', smAccessToken: nsMachine.rawToken },
+      })
+      expect(created.allowAppNamespaceSync).toBe(opts.allowAppNamespaceSync === true)
+      const [row] = await db
+        .select()
+        .from(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+      const mock = opts.mock ?? makeGithubMock()
+      const run = await executeTargetSync(
+        { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: mock.transport },
+        row as NonNullable<typeof row>,
+        'manual',
+        owner.uuid,
+        { now: Date.now() },
+      )
+      await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+      return { run, mock }
+    }
+
+    // 1. Default (allowAppNamespaceSync: false): bound app:example-org/app-a secret fails closed.
+    const defaultRes = await runFor({
+      repo: 'app-a',
+      mappings: [{ secretId: secAppA, targetName: 'APP_A_TOKEN', kind: 'secret' }],
+    })
+    expect(defaultRes.run?.status).toBe('failed')
+    expect(defaultRes.run?.secretsSynced).toBe(0)
+    expect(defaultRes.run?.failedCount).toBe(1)
+
+    // 2. Enabled (allowAppNamespaceSync: true) matching app:example-org/app-a WITH read grant:
+    //    succeeds, mints & immediately revokes lease, writes audit log + event 2100.
+    const okRes = await runFor({
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secAppA, targetName: 'APP_A_TOKEN', kind: 'secret' }],
+    })
+    expect(okRes.run?.status).toBe('succeeded')
+    expect(okRes.run?.secretsSynced).toBe(1)
+
+    const leasesA = await db
+      .select()
+      .from(schema.smNamespaceLeases)
+      .where(eq(schema.smNamespaceLeases.namespaceUuid, nsAppAId))
+    expect(leasesA.length).toBeGreaterThanOrEqual(1)
+    for (const lease of leasesA) {
+      expect(lease.operation).toBe('read')
+      expect(lease.accessMode).toBe('read')
+      expect(lease.sharedRef).toBeNull()
+      expect(lease.principal).toBe(`sa:${nsMachine.saId}`)
+      expect(lease.expiresAt - lease.issuedAt).toBe(60_000)
+      expect(lease.revokedAt).not.toBeNull()
+    }
+
+    const auditsA = await db
+      .select()
+      .from(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAppAId))
+    expect(
+      auditsA.some(
+        (a) =>
+          a.action === 'lease_issued' &&
+          a.operation === 'read' &&
+          a.outcome === 'allowed' &&
+          a.reason === 'github_actions_sync' &&
+          a.principal === `sa:${nsMachine.saId}`,
+      ),
+    ).toBe(true)
+
+    const ev2100 = await env.DB.prepare(
+      'select event_type, secret_uuid from events where secret_uuid = ? and event_type = 2100',
+    )
+      .bind(secAppA)
+      .all()
+    expect(ev2100.results.length).toBeGreaterThanOrEqual(1)
+
+    // 3. Enabled WITHOUT SM machine account project read grant: refused.
+    const noGrantRes = await runFor({
+      repo: 'app-nogrant',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secNoGrant, targetName: 'APP_NOGRANT_TOKEN', kind: 'secret' }],
+    })
+    expect(noGrantRes.run?.status).toBe('failed')
+    expect(noGrantRes.run?.secretsSynced).toBe(0)
+
+    // 4. Cross-repo isolation: target for app-a CANNOT read secrets from app-b.
+    const crossRepoRes = await runFor({
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secAppB, targetName: 'APP_B_TOKEN', kind: 'secret' }],
+    })
+    expect(crossRepoRes.run?.status).toBe('failed')
+    expect(crossRepoRes.run?.secretsSynced).toBe(0)
+
+    // 5. org:* shared namespace CANNOT be read by github-actions-sync.
+    const orgNsRes = await runFor({
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secOrgShared, targetName: 'ORG_CERT_DATA', kind: 'secret' }],
+    })
+    expect(orgNsRes.run?.status).toBe('failed')
+    expect(orgNsRes.run?.secretsSynced).toBe(0)
+
+    // 6. proxy_only secrets (flag, *_ASC_API_KEY_P8_BASE64 suffix, custodyMode: 'proxy_only')
+    //    CANNOT be read by github-actions-sync.
+    const proxyFlagRes = await runFor({
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [
+        { secretId: secProxyFlag.id, targetName: 'APP_A_PROXY_FLAG', kind: 'secret' },
+        { secretId: secAscKey, targetName: 'EXAMPLE_ASC_API_KEY_P8_BASE64', kind: 'secret' },
+      ],
+    })
+    expect(proxyFlagRes.run?.status).toBe('failed')
+    expect(proxyFlagRes.run?.secretsSynced).toBe(0)
+    expect(proxyFlagRes.run?.failedCount).toBe(2)
+
+    const proxyNsRes = await runFor({
+      repo: 'app-proxy',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secProxyNs, targetName: 'APP_PROXY_NS_SECRET', kind: 'secret' }],
+    })
+    expect(proxyNsRes.run?.status).toBe('failed')
+    expect(proxyNsRes.run?.secretsSynced).toBe(0)
+
+    // 7. Revoked namespace (status !== 'active'): refused and no lease minted.
+    const revokedRes = await runFor({
+      repo: 'app-revoked',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secRevoked, targetName: 'APP_REVOKED_TOKEN', kind: 'secret' }],
+    })
+    expect(revokedRes.run?.status).toBe('failed')
+    expect(revokedRes.run?.secretsSynced).toBe(0)
+    const revokedLeases = await db
+      .select()
+      .from(schema.smNamespaceLeases)
+      .where(eq(schema.smNamespaceLeases.namespaceUuid, nsRevokedId))
+    expect(revokedLeases.length).toBe(0)
+
+    // 8. Lease cleanup on error: verify lease is revoked even when GitHub push fails.
+    const failMock = makeGithubMock({ failSecretNames: { APP_A_TOKEN: 500 } })
+    const failPushRes = await runFor({
+      repo: 'app-a',
+      allowAppNamespaceSync: true,
+      mappings: [{ secretId: secAppA, targetName: 'APP_A_TOKEN', kind: 'secret' }],
+      mock: failMock,
+    })
+    expect(failPushRes.run?.status).toBe('failed')
+    const allLeasesAfterFail = await db
+      .select()
+      .from(schema.smNamespaceLeases)
+      .where(eq(schema.smNamespaceLeases.namespaceUuid, nsAppAId))
+    expect(allLeasesAfterFail.every((l) => l.revokedAt !== null)).toBe(true)
+
+    // Cleanup inserted namespace rows so other suites see a clean state.
+    await db
+      .delete(schema.smProjectNamespaces)
+      .where(eq(schema.smProjectNamespaces.organizationUuid, orgId))
+  })
+
+  it('mo-1a30be: enforces standing policy, audit logs, mid-run revocation, fail-closed key decrypt, host pin, PUT retargeting, custom role, and dual namespaces', async () => {
+    const db = createDb(env.DB)
+
+    // 1. Non-admin custom role with accessSecretsManager is rejected with 403.
+    const customMember = await actor('ghsync-custom-ns@example.com', mail, {
+      DATA_ENCRYPTION_KEY: TEST_DEK,
+    })
+    const customOrgUserId = await addMember(owner, orgId, customMember, { type: 4 })
+    const enableCustomSm = await owner.call(
+      `/api/organizations/${orgId}/users/enable-secrets-manager`,
+      'PUT',
+      { ids: [customOrgUserId] },
+    )
+    expect(enableCustomSm.status).toBe(200)
+    const customRoleRes = await customMember.call(syncBase(), 'POST', {
+      name: 'Custom Role NS Sync',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'app-policy',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'APP_POLICY_TOKEN', targetName: 'APP_POLICY_TOKEN', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_custom', smAccessToken },
+    })
+    expect(customRoleRes.status).toBe(403)
+
+    // 2. Custom GitHub Enterprise host rejected with 400 when allowAppNamespaceSync is true (POST).
+    const customHostPostRes = await owner.call(syncBase(), 'POST', {
+      name: 'GHE Host NS Sync',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'app-policy',
+      apiBaseUrl: 'https://ghe.example.com/api/v3',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'APP_POLICY_TOKEN', targetName: 'APP_POLICY_TOKEN', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_ghe', smAccessToken },
+    })
+    expect(customHostPostRes.status).toBe(400)
+
+    // 3. PUT changing host to custom GHE host on allowAppNamespaceSync: true target is rejected (400),
+    //    and PUT changing owner/repo/scope drops stored githubToken or rejects invalid scope.
+    const editableTarget = await owner.json(syncBase(), 'POST', {
+      name: 'Editable NS Sync',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'app-midrun',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'MID_A', targetName: 'MID_A', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_initial', smAccessToken },
+    })
+    const customHostPutRes = await owner.call(`${syncBase()}/${editableTarget.id}`, 'PUT', {
+      name: 'Editable NS Sync',
+      scope: 'repository',
+      owner: 'example-org',
+      repo: 'app-midrun',
+      apiBaseUrl: 'https://ghe.example.com/api/v3',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'MID_A', targetName: 'MID_A', kind: 'secret' }],
+    })
+    expect(customHostPutRes.status).toBe(400)
+
+    const putScopeRes = await owner.call(`${syncBase()}/${editableTarget.id}`, 'PUT', {
+      name: 'Editable NS Sync',
+      scope: 'organization',
+      owner: 'example-org',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'MID_A', targetName: 'MID_A', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_scope_change' },
+    })
+    expect(putScopeRes.status).toBe(400)
+
+    // Changing owner/repo without supplying a fresh githubToken must be rejected (400).
+    const putRetargetNoTok = await owner.call(`${syncBase()}/${editableTarget.id}`, 'PUT', {
+      name: 'Editable NS Sync',
+      scope: 'repository',
+      owner: 'other-org',
+      repo: 'other-repo',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'MID_A', targetName: 'MID_A', kind: 'secret' }],
+    })
+    expect(putRetargetNoTok.status).toBe(400)
+
+    // Changing owner/repo WITH a fresh githubToken succeeds and updates target.
+    const putRetargetOk = await owner.json(`${syncBase()}/${editableTarget.id}`, 'PUT', {
+      name: 'Editable NS Sync',
+      scope: 'repository',
+      owner: 'other-org',
+      repo: 'other-repo',
+      allowAppNamespaceSync: true,
+      mappings: [{ sourceKey: 'MID_A', targetName: 'MID_A', kind: 'secret' }],
+      credentials: { githubToken: 'ghp_retargeted' },
+    })
+    expect(putRetargetOk.owner).toBe('other-org')
+    expect(putRetargetOk.repo).toBe('other-repo')
+    await owner.call(`${syncBase()}/${editableTarget.id}`, 'DELETE')
+
+    // Create projects and secrets for remaining tests.
+    const projPerReq = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App Per Request', orgKey),
+    })
+    const projMid = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App Midrun', orgKey),
+    })
+    const projOther = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('App Other Dual', orgKey),
+    })
+    const projOrgDual = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('Org Shared Dual', orgKey),
+    })
+
+    const secPerReq = await createSmSecret(owner, orgId, orgKey, 'PER_REQ_TOKEN', 'val-per-req', [
+      projPerReq.id,
+    ])
+    const secMidA = await createSmSecret(owner, orgId, orgKey, 'MID_A', 'val-mid-a', [projMid.id])
+    const secMidB = await createSmSecret(owner, orgId, orgKey, 'MID_B', 'val-mid-b', [projMid.id])
+    const secBadKey = await createSmSecret(owner, orgId, orgKey, 'BAD_KEY_SEC', 'val-bad-key', [
+      projMid.id,
+    ])
+    // Corrupt key ciphertext on secBadKey so decryptKey returns null.
+    await db
+      .update(schema.smSecrets)
+      .set({ key: '2.invalid|ciphertext|mac' })
+      .where(eq(schema.smSecrets.uuid, secBadKey))
+
+    const secDualApp = await createSmSecret(owner, orgId, orgKey, 'DUAL_APP', 'val-dual-app', [
+      projMid.id,
+    ])
+    const secDualOrg = await createSmSecret(owner, orgId, orgKey, 'DUAL_ORG', 'val-dual-org', [
+      projMid.id,
+    ])
+    await db.insert(schema.smSecretsProjects).values([
+      { secretUuid: secDualApp, projectUuid: projOther.id },
+      { secretUuid: secDualOrg, projectUuid: projOrgDual.id },
+    ])
+
+    const now = Date.now()
+    const nsPerReqId = crypto.randomUUID()
+    const nsMidId = crypto.randomUUID()
+    const nsOtherId = crypto.randomUUID()
+    const nsOrgDualId = crypto.randomUUID()
+    await db.insert(schema.smProjectNamespaces).values([
+      {
+        uuid: nsPerReqId,
+        organizationUuid: orgId,
+        projectUuid: projPerReq.id,
+        namespace: 'app:example-org/app-per-req',
+        kind: 'app',
+        repository: 'example-org/app-per-req',
+        accessPolicy: 'per_request_approval',
+        orchestratorProject: 'example-org/app-per-req',
+        inheritToDelegatedWorkers: false,
+        maxDelegationDepth: 0,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-preq0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsMidId,
+        organizationUuid: orgId,
+        projectUuid: projMid.id,
+        namespace: 'app:example-org/app-midrun',
+        kind: 'app',
+        repository: 'example-org/app-midrun',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-midrun',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-midr0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsOtherId,
+        organizationUuid: orgId,
+        projectUuid: projOther.id,
+        namespace: 'app:example-org/app-other-dual',
+        kind: 'app',
+        repository: 'example-org/app-other-dual',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/app-other-dual',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-othd0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsOrgDualId,
+        organizationUuid: orgId,
+        projectUuid: projOrgDual.id,
+        namespace: 'org:example-org/shared-dual',
+        kind: 'org',
+        repository: 'example-org/shared-dual',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/shared-dual',
+        inheritToDelegatedWorkers: false,
+        maxDelegationDepth: 0,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-orgd0001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ])
+
+    const bot = await createSmMachineToken(owner, orgId, orgKey, 'gh-sync-ns-bot-2', [
+      projPerReq.id,
+      projMid.id,
+      projOther.id,
+      projOrgDual.id,
+    ])
+
+    const runTarget = async (opts: {
+      repo: string
+      mappings: Array<{ secretId: string; targetName: string; kind: 'secret' | 'variable' }>
+      transport?: { fetch(request: Request): Promise<Response> }
+    }) => {
+      const created = await owner.json(syncBase(), 'POST', {
+        name: `NS v2 ${opts.repo}`,
+        scope: 'repository',
+        owner: 'example-org',
+        repo: opts.repo,
+        allowAppNamespaceSync: true,
+        mappings: opts.mappings,
+        credentials: { githubToken: 'ghp_ns_v2_tok', smAccessToken: bot.rawToken },
+      })
+      const [row] = await db
+        .select()
+        .from(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+      const mock = makeGithubMock()
+      const run = await executeTargetSync(
+        {
+          ...env,
+          DATA_ENCRYPTION_KEY: TEST_DEK,
+          GITHUB_SYNC_TRANSPORT: opts.transport ?? mock.transport,
+        },
+        row as NonNullable<typeof row>,
+        'manual',
+        owner.uuid,
+        { now: Date.now() },
+      )
+      await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+      return { run, mock }
+    }
+
+    // 4. per_request_approval namespace is denied with NO lease and an access_denied audit row.
+    const perReqRes = await runTarget({
+      repo: 'app-per-req',
+      mappings: [{ secretId: secPerReq, targetName: 'PER_REQ_TOKEN', kind: 'secret' }],
+    })
+    expect(perReqRes.run?.status).toBe('failed')
+    expect(perReqRes.run?.secretsSynced).toBe(0)
+    const perReqLeases = await db
+      .select()
+      .from(schema.smNamespaceLeases)
+      .where(eq(schema.smNamespaceLeases.namespaceUuid, nsPerReqId))
+    expect(perReqLeases.length).toBe(0)
+    const perReqAudits = await db
+      .select()
+      .from(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsPerReqId))
+    expect(
+      perReqAudits.some(
+        (a) =>
+          a.action === 'access_denied' &&
+          a.outcome === 'denied' &&
+          a.reason === 'per_request_approval_required',
+      ),
+    ).toBe(true)
+
+    // 5. Undecryptable key on secretId mapping fails closed and logs access_denied.
+    const badKeyRes = await runTarget({
+      repo: 'app-midrun',
+      mappings: [{ secretId: secBadKey, targetName: 'BAD_KEY_SEC', kind: 'secret' }],
+    })
+    expect(badKeyRes.run?.status).toBe('failed')
+    expect(badKeyRes.run?.secretsSynced).toBe(0)
+    expect(badKeyRes.run?.error).toContain('key could not be decrypted')
+    const midAuditsAfterBadKey = await db
+      .select()
+      .from(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsMidId))
+    expect(
+      midAuditsAfterBadKey.some(
+        (a) =>
+          a.action === 'access_denied' &&
+          a.outcome === 'denied' &&
+          a.reason === 'key_decrypt_failed',
+      ),
+    ).toBe(true)
+
+    // 6. Secret linked to two namespaces (app-midrun + app-other-dual OR app-midrun + org-shared-dual) is denied.
+    const dualRes = await runTarget({
+      repo: 'app-midrun',
+      mappings: [
+        { secretId: secDualApp, targetName: 'DUAL_APP', kind: 'secret' },
+        { secretId: secDualOrg, targetName: 'DUAL_ORG', kind: 'secret' },
+      ],
+    })
+    expect(dualRes.run?.status).toBe('failed')
+    expect(dualRes.run?.secretsSynced).toBe(0)
+    expect(dualRes.run?.failedCount).toBe(2)
+
+    // 7. secret_sync audit row written for synced namespace-bound secret.
+    const okMidRes = await runTarget({
+      repo: 'app-midrun',
+      mappings: [{ secretId: secMidA, targetName: 'MID_A', kind: 'secret' }],
+    })
+    expect(okMidRes.run?.status).toBe('succeeded')
+    expect(okMidRes.run?.secretsSynced).toBe(1)
+    const midAuditsAfterOk = await db
+      .select()
+      .from(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsMidId))
+    expect(
+      midAuditsAfterOk.some(
+        (a) =>
+          a.action === 'secret_sync' &&
+          a.outcome === 'allowed' &&
+          a.reason === 'github_actions_sync',
+      ),
+    ).toBe(true)
+
+    // 8. Mid-run namespace revocation stops remaining pushes and records access_denied.
+    const baseMock = makeGithubMock()
+    let secretPushes = 0
+    const revokingTransport = {
+      async fetch(request: Request): Promise<Response> {
+        const res = await baseMock.transport.fetch(request)
+        if (request.method === 'PUT' && request.url.includes('/actions/secrets/')) {
+          secretPushes++
+          if (secretPushes === 1) {
+            await db
+              .update(schema.smProjectNamespaces)
+              .set({ status: 'revoked', revokedAt: Date.now() })
+              .where(eq(schema.smProjectNamespaces.uuid, nsMidId))
+          }
+        }
+        return res
+      },
+    }
+    const midRunRes = await runTarget({
+      repo: 'app-midrun',
+      mappings: [
+        { secretId: secMidA, targetName: 'MID_A', kind: 'secret' },
+        { secretId: secMidB, targetName: 'MID_B', kind: 'secret' },
+      ],
+      transport: revokingTransport,
+    })
+    expect(secretPushes).toBe(1)
+    expect(midRunRes.run?.status).toBe('partial')
+    expect(midRunRes.run?.secretsSynced).toBe(1)
+    expect(midRunRes.run?.failedCount).toBe(1)
+    const midAuditsAfterRevoke = await db
+      .select()
+      .from(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsMidId))
+    expect(
+      midAuditsAfterRevoke.some(
+        (a) =>
+          a.action === 'access_denied' &&
+          a.outcome === 'denied' &&
+          a.reason === 'grant_revoked_mid_run',
+      ),
+    ).toBe(true)
+
+    // Cleanup inserted namespace rows so other suites see a clean state.
+    await db
+      .delete(schema.smProjectNamespaces)
+      .where(eq(schema.smProjectNamespaces.organizationUuid, orgId))
+  })
+
+  it('mo-1a30be: emits access_denied audit rows for sourceKey mappings denied by namespace, org, proxy_only, or opt-in-off policy', async () => {
+    const db = createDb(env.DB)
+
+    const projA = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey App A', orgKey),
+    })
+    const projB = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey App B', orgKey),
+    })
+    const projOrg = await owner.json(`/api/organizations/${orgId}/projects`, 'POST', {
+      name: await encryptType2('SourceKey Org Shared', orgKey),
+    })
+
+    await createSmSecret(owner, orgId, orgKey, 'SK_APP_A_TOKEN', 'val-sk-a', [projA.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_APP_B_TOKEN', 'val-sk-b', [projB.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_ORG_SHARED_CERT', 'val-sk-org', [projOrg.id])
+    await createSmSecret(owner, orgId, orgKey, 'SK_ASC_API_KEY_P8_BASE64', 'val-sk-asc', [projA.id])
+    const secProxyFlag = await owner.json(`/api/organizations/${orgId}/secrets`, 'POST', {
+      key: await encryptType2('SK_PROXY_FLAG_TOKEN', orgKey),
+      value: await encryptType2('val-sk-proxy', orgKey),
+      note: await encryptType2('proxy flag', orgKey),
+      projectIds: [projA.id],
+      proxyOnly: true,
+    })
+    expect(secProxyFlag.id).toBeTruthy()
+
+    const now = Date.now()
+    const nsAId = crypto.randomUUID()
+    const nsBId = crypto.randomUUID()
+    const nsOrgId = crypto.randomUUID()
+    await db.insert(schema.smProjectNamespaces).values([
+      {
+        uuid: nsAId,
+        organizationUuid: orgId,
+        projectUuid: projA.id,
+        namespace: 'app:example-org/sk-app-a',
+        kind: 'app',
+        repository: 'example-org/sk-app-a',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-app-a',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-ska00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsBId,
+        organizationUuid: orgId,
+        projectUuid: projB.id,
+        namespace: 'app:example-org/sk-app-b',
+        kind: 'app',
+        repository: 'example-org/sk-app-b',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-app-b',
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-skb00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        uuid: nsOrgId,
+        organizationUuid: orgId,
+        projectUuid: projOrg.id,
+        namespace: 'org:example-org/sk-shared',
+        kind: 'org',
+        repository: 'example-org/sk-shared',
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: 'example-org/sk-shared',
+        inheritToDelegatedWorkers: false,
+        maxDelegationDepth: 0,
+        grantGeneration: 1,
+        bootstrapApprovalId: 'moq-sko00001',
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ])
+
+    const bot = await createSmMachineToken(owner, orgId, orgKey, 'gh-sync-sk-bot', [
+      projA.id,
+      projB.id,
+      projOrg.id,
+    ])
+
+    const runSourceKey = async (opts: {
+      repo: string
+      allowAppNamespaceSync: boolean
+      sourceKey: string
+      targetName: string
+    }) => {
+      const created = await owner.json(syncBase(), 'POST', {
+        name: `SK ${opts.targetName}`,
+        scope: 'repository',
+        owner: 'example-org',
+        repo: opts.repo,
+        allowAppNamespaceSync: opts.allowAppNamespaceSync,
+        mappings: [{ sourceKey: opts.sourceKey, targetName: opts.targetName, kind: 'secret' }],
+        credentials: { githubToken: 'ghp_sk_test_tok', smAccessToken: bot.rawToken },
+      })
+      const [row] = await db
+        .select()
+        .from(schema.ghActionsSyncTargets)
+        .where(eq(schema.ghActionsSyncTargets.uuid, created.id))
+      const mock = makeGithubMock()
+      const run = await executeTargetSync(
+        { ...env, DATA_ENCRYPTION_KEY: TEST_DEK, GITHUB_SYNC_TRANSPORT: mock.transport },
+        row as NonNullable<typeof row>,
+        'manual',
+        owner.uuid,
+        { now: Date.now() },
+      )
+      await owner.call(`${syncBase()}/${created.id}`, 'DELETE')
+      return run
+    }
+
+    const deniedAuditsFor = async (nsUuid: string) => {
+      const rows = await db
+        .select()
+        .from(schema.smNamespaceAuditLogs)
+        .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsUuid))
+      return rows.filter((a) => a.action === 'access_denied' && a.outcome === 'denied')
+    }
+
+    // 1. Cross-app sourceKey denial emits access_denied on app-b namespace.
+    const crossAppRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_APP_B_TOKEN',
+      targetName: 'SK_APP_B_TOKEN',
+    })
+    expect(crossAppRun?.status).toBe('failed')
+    expect(crossAppRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsBId)).length).toBeGreaterThanOrEqual(1)
+
+    // 2. org:* shared namespace sourceKey denial emits access_denied on org namespace.
+    const orgRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_ORG_SHARED_CERT',
+      targetName: 'SK_ORG_SHARED_CERT',
+    })
+    expect(orgRun?.status).toBe('failed')
+    expect(orgRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsOrgId)).length).toBeGreaterThanOrEqual(1)
+
+    // 3. proxy_only sourceKey denials (flag and *_ASC_API_KEY_P8_BASE64 suffix) emit access_denied.
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const proxyFlagRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_PROXY_FLAG_TOKEN',
+      targetName: 'SK_PROXY_FLAG_TOKEN',
+    })
+    expect(proxyFlagRun?.status).toBe('failed')
+    expect(proxyFlagRun?.secretsSynced).toBe(0)
+    expect(
+      (await deniedAuditsFor(nsAId)).some((a) => a.reason === 'proxy_only_operation_required'),
+    ).toBe(true)
+
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const ascSuffixRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: true,
+      sourceKey: 'SK_ASC_API_KEY_P8_BASE64',
+      targetName: 'SK_ASC_API_KEY_P8_BASE64',
+    })
+    expect(ascSuffixRun?.status).toBe('failed')
+    expect(ascSuffixRun?.secretsSynced).toBe(0)
+    expect(
+      (await deniedAuditsFor(nsAId)).some((a) => a.reason === 'proxy_only_operation_required'),
+    ).toBe(true)
+
+    // 4. Opt-in-off (allowAppNamespaceSync: false) sourceKey denial emits access_denied.
+    await db
+      .delete(schema.smNamespaceAuditLogs)
+      .where(eq(schema.smNamespaceAuditLogs.namespaceUuid, nsAId))
+    const optInOffRun = await runSourceKey({
+      repo: 'sk-app-a',
+      allowAppNamespaceSync: false,
+      sourceKey: 'SK_APP_A_TOKEN',
+      targetName: 'SK_APP_A_TOKEN',
+    })
+    expect(optInOffRun?.status).toBe('failed')
+    expect(optInOffRun?.secretsSynced).toBe(0)
+    expect((await deniedAuditsFor(nsAId)).length).toBeGreaterThanOrEqual(1)
+
+    await db
+      .delete(schema.smProjectNamespaces)
+      .where(eq(schema.smProjectNamespaces.organizationUuid, orgId))
+  })
 })

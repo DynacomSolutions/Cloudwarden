@@ -1,0 +1,1 @@
+ALTER TABLE `gh_actions_sync_targets` ADD `allow_app_namespace_sync` integer DEFAULT false NOT NULL;

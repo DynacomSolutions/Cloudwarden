@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { ApiError } from '../errors'
 import { headerSafe, httpsUrl } from '../integrations/destinations'
 import { parseCron } from '../pam/cron'
+import { canonicalRepositorySchema } from '../sm/project-namespace'
 
 export const DEFAULT_GITHUB_API_BASE_URL = 'https://api.github.com'
 
@@ -119,6 +120,7 @@ const configBaseSchema = z.object({
   mappings: z.array(mappingSchema).min(1, 'Add at least one secret or variable mapping.').max(100),
   scheduleCron: z.string().trim().max(100).nullish(),
   syncOnChange: z.boolean().nullish(),
+  allowAppNamespaceSync: z.boolean().nullish(),
 })
 
 export const createTargetSchema = configBaseSchema.extend({
@@ -141,11 +143,16 @@ export interface ValidatedTargetConfig {
   mappings: SyncMapping[]
   scheduleCron: string | null
   syncOnChange: boolean
+  allowAppNamespaceSync: boolean
 }
 
-function normalizeApiBaseUrl(raw: string | null | undefined): string {
+export function normalizeApiBaseUrl(raw: string | null | undefined): string {
   const url = (raw ?? DEFAULT_GITHUB_API_BASE_URL).replace(/\/+$/, '')
   return url
+}
+
+export function isDefaultGithubApiBaseUrl(raw: string | null | undefined): boolean {
+  return normalizeApiBaseUrl(raw).toLowerCase() === DEFAULT_GITHUB_API_BASE_URL
 }
 
 /** Validates cross-field target configuration rules and normalises stored values. */
@@ -192,6 +199,28 @@ export function validateTargetConfig(
     input.scheduleCron && input.scheduleCron.length > 0 ? input.scheduleCron : null
   if (scheduleCron && !parseCron(scheduleCron)) {
     add('scheduleCron', 'Enter a valid five-field UTC cron expression.')
+  }
+
+  const allowAppNamespaceSync = input.allowAppNamespaceSync === true
+  const apiBaseUrl = normalizeApiBaseUrl(input.apiBaseUrl)
+  if (allowAppNamespaceSync) {
+    if (input.scope !== 'repository') {
+      add('allowAppNamespaceSync', 'App namespace sync is only supported for repository scope.')
+    } else if (input.repo) {
+      const canonicalSlug = `${input.owner.toLowerCase()}/${input.repo.toLowerCase()}`
+      if (!canonicalRepositorySchema.safeParse(canonicalSlug).success) {
+        add(
+          'allowAppNamespaceSync',
+          'Owner and repository must form a valid lowercase canonical <owner>/<repo> slug.',
+        )
+      }
+    }
+    if (apiBaseUrl.toLowerCase() !== DEFAULT_GITHUB_API_BASE_URL) {
+      add(
+        'allowAppNamespaceSync',
+        `App namespace sync is only allowed with the default GitHub API host (${DEFAULT_GITHUB_API_BASE_URL}).`,
+      )
+    }
   }
 
   const seen = new Set<string>()
@@ -254,12 +283,13 @@ export function validateTargetConfig(
     scope: input.scope,
     owner: input.owner,
     repo: input.scope === 'repository' ? (input.repo ?? null) : null,
-    apiBaseUrl: normalizeApiBaseUrl(input.apiBaseUrl),
+    apiBaseUrl,
     defaultVisibility,
     defaultSelectedRepositoryIds,
     mappings,
     scheduleCron,
     syncOnChange: input.syncOnChange === true,
+    allowAppNamespaceSync,
   }
 }
 

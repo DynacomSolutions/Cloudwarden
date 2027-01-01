@@ -32,6 +32,22 @@ All endpoints require an authenticated organisation owner or admin with `accessS
 - `scheduleCron`: optional 5-field UTC cron schedule (for example `0 */6 * * *`).
 - `syncOnChange`: when `true`, the minute cron sweep runs the target automatically whenever the organisation `secretsRevisionDate` advances or sync-relevant target settings change.
 - `apiBaseUrl`: optional HTTPS base URL for GitHub Enterprise Server (defaults to `https://api.github.com`).
+- `allowAppNamespaceSync`: optional boolean (default `false`), allowed only for `repository` scope when `owner` and `repo` form a canonical lowercase `<owner>/<repo>` slug. Enabling it requires an organisation owner or admin with `accessSecretsManager`.
+
+## Project-scoped app namespaces
+
+By default (`allowAppNamespaceSync: false`), GitHub Actions sync does not mint namespace leases, so secrets inside projects bound to `app:<org>/<repo>` or `org:<org>/<name>` namespaces fail closed.
+
+When a `repository`-scoped target sets `allowAppNamespaceSync: true`:
+
+1. Cloudwarden checks for an active `app:<owner>/<repo>` namespace (case-insensitive canonical lowercase match) in the same organisation with `kind: 'app'`, `status: 'active'`, and `custodyMode !== 'proxy_only'`. If missing, revoked, or `proxy_only`, no lease is minted and bound reads fail closed.
+2. During the sync run, Cloudwarden atomically mints a short-lived (60 second), read-only internal `sm_namespace_leases` row (`operation: 'read'`, `accessMode: 'read'`, `sharedRef: null`, `principal: 'sa:<serviceAccountUuid>'`, `threadId: 'thread-github-actions-sync'`) and writes a `lease_issued` row in `sm_namespace_audit_logs` (`reason: 'github_actions_sync'`).
+3. Standard Secrets Manager access checks still apply:
+   - The target's machine account must hold an explicit `sm_access_policies` read grant on the project or secret.
+   - Secrets in any other `app:<other>/<other>` namespace are denied (`lease_namespace_mismatch`).
+   - Secrets in any `org:*` shared namespace are denied (`lease_required`).
+   - Any `proxy_only` secret (`proxyOnly: true`, `*_ASC_API_KEY_P8_BASE64`, or `custodyMode: 'proxy_only'`) is denied because the lease operation is `read`, not `proxy_operation`.
+4. A `finally` block revokes the internal lease immediately when the sync finishes or fails, so it never outlives the run.
 
 ## Scheduling, leases, and retention
 

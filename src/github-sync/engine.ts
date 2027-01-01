@@ -2,7 +2,7 @@
 // Uses atomic `db.batch()` writes, token-owned concurrency leases with optimistic config
 // revisions, per-run deadlines, exponential backoff, Secrets Manager access-policy enforcement,
 // pre-push `started` run and `Secret_Retrieved` (2100) audit records, and run-history pruning.
-import { and, asc, desc, eq, gt, lt, lte, notInArray, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, isNull, lt, lte, notInArray, sql } from 'drizzle-orm'
 import { createDb, type Db, runBatch, schema } from '../db'
 import type { Bindings } from '../env'
 import { ApiError } from '../errors'
@@ -16,6 +16,7 @@ import {
 import { errorKind, log } from '../log'
 import { seal, unseal } from '../orgs/sealed'
 import { nextRun } from '../pam/cron'
+import { canonicalRepositorySchema, namespaceAuditStatement } from '../sm/project-namespace'
 import {
   type ActionsPublicKey,
   fetchActionsPublicKey,
@@ -60,6 +61,10 @@ const MAX_TARGETS_PER_RUN = 25
 /** Bounded to 2 so the three concurrent minute-cron outbound sweeps stay within Workers' 6-connection cap (2 + 2 + 2). */
 const CONCURRENCY = 2
 const RUN_BUDGET_MS = 25_000
+/** Short TTL for internal read-only namespace leases minted during a single sync run (mo-1a30be). */
+const INTERNAL_NAMESPACE_LEASE_TTL_MS = 60_000
+const INTERNAL_NAMESPACE_THREAD_ID = 'thread-github-actions-sync'
+const INTERNAL_NAMESPACE_REASON = 'github_actions_sync'
 /** Minimum remaining cron budget required to start a new outbound GitHub Actions sync. */
 export const MIN_SYNC_BUDGET_MS = 2_000
 const EVENT_SM_SECRET_RETRIEVED = 2100
@@ -220,6 +225,94 @@ export async function pruneExpiredGithubActionsSyncRuns(
   return res.meta.changes ?? 0
 }
 
+/**
+ * Mints a short-lived, read-only internal namespace lease when a repository-scoped target opts in
+ * via `allowAppNamespaceSync` and an active non-proxy-only `app:<owner>/<repo>` namespace exists.
+ * Returns `null` (fail closed) for any mismatch, missing/revoked namespace, or `proxy_only` custody.
+ */
+async function maybeMintInternalAppNamespaceLease(
+  db: Db,
+  target: SyncTargetRow,
+  serviceAccountUuid: string,
+  now: number,
+): Promise<string | null> {
+  if (!target.allowAppNamespaceSync || target.scope !== 'repository' || !target.repo) {
+    return null
+  }
+  const slug = `${target.owner.toLowerCase()}/${target.repo.toLowerCase()}`
+  if (!canonicalRepositorySchema.safeParse(slug).success) {
+    return null
+  }
+  const namespace = `app:${slug}`
+  const [ns] = await db
+    .select()
+    .from(schema.smProjectNamespaces)
+    .where(
+      and(
+        eq(schema.smProjectNamespaces.organizationUuid, target.organizationUuid),
+        eq(schema.smProjectNamespaces.namespace, namespace),
+        eq(schema.smProjectNamespaces.kind, 'app'),
+        eq(schema.smProjectNamespaces.status, 'active'),
+      ),
+    )
+    .limit(1)
+  if (!ns || ns.custodyMode === 'proxy_only') {
+    return null
+  }
+
+  const leaseUuid = crypto.randomUUID()
+  const expiresAt = now + INTERNAL_NAMESPACE_LEASE_TTL_MS
+  const principal = `sa:${serviceAccountUuid}`
+
+  await runBatch(db, [
+    db.insert(schema.smNamespaceLeases).values({
+      uuid: leaseUuid,
+      organizationUuid: target.organizationUuid,
+      namespaceUuid: ns.uuid,
+      sharedRefNamespaceUuid: null,
+      sharedRef: null,
+      targetAppId: null,
+      operation: 'read',
+      accessMode: 'read',
+      actorUserUuid: null,
+      actorServiceAccountUuid: serviceAccountUuid,
+      principal,
+      threadId: INTERNAL_NAMESPACE_THREAD_ID,
+      parentThreadId: null,
+      delegationDepth: 0,
+      grantGeneration: ns.grantGeneration,
+      orgGrantGeneration: null,
+      issuedAt: now,
+      expiresAt,
+      revokedAt: null,
+    }),
+    namespaceAuditStatement(db, {
+      organizationUuid: target.organizationUuid,
+      namespaceUuid: ns.uuid,
+      namespace: ns.namespace,
+      repository: ns.repository,
+      action: 'lease_issued',
+      operation: 'read',
+      actorId: principal,
+      principal,
+      threadId: INTERNAL_NAMESPACE_THREAD_ID,
+      parentThreadId: null,
+      delegationDepth: 0,
+      grantGeneration: ns.grantGeneration,
+      bootstrapApprovalId: ns.bootstrapApprovalId,
+      sharedRef: null,
+      targetAppId: null,
+      outcome: 'allowed',
+      reason: INTERNAL_NAMESPACE_REASON,
+      leaseId: leaseUuid,
+      leaseExpiresAt: expiresAt,
+      timestamp: now,
+    }),
+  ] as never)
+
+  return leaseUuid
+}
+
 export interface SyncExecutionOptions {
   fetcher?: Fetcher
   resolve?: Resolver
@@ -345,6 +438,7 @@ export async function executeTargetSync(
     maxResponseBytes: options.maxResponseBytes,
   }
 
+  let internalLeaseUuid: string | null = null
   try {
     const creds = await openTargetCredentials(env, claimedTarget)
     const smSession = await verifySmAccessToken(
@@ -353,11 +447,18 @@ export async function executeTargetSync(
       creds.smAccessToken,
       startedAt,
     )
+    internalLeaseUuid = await maybeMintInternalAppNamespaceLease(
+      db,
+      claimedTarget,
+      smSession.serviceAccountUuid,
+      clock(),
+    )
     const resolved = await resolveMappedSmSecrets(
       db,
       claimedTarget.organizationUuid,
       smSession,
       mappings,
+      { namespaceLeaseId: internalLeaseUuid ?? undefined },
     )
 
     // Record SM Secret_Retrieved (2100) audit events BEFORE any outbound call to GitHub.
@@ -503,6 +604,27 @@ export async function executeTargetSync(
   } catch (err) {
     topError = safeErrorMessage(err)
     failedCount = mappings.length
+  } finally {
+    if (internalLeaseUuid) {
+      try {
+        await db
+          .update(schema.smNamespaceLeases)
+          .set({ revokedAt: clock() })
+          .where(
+            and(
+              eq(schema.smNamespaceLeases.uuid, internalLeaseUuid),
+              isNull(schema.smNamespaceLeases.revokedAt),
+            ),
+          )
+      } catch (err) {
+        log(
+          'error',
+          'gh_actions_sync.lease_revoke_failed',
+          { target: claimedTarget.uuid, errorKind: errorKind(err) },
+          env,
+        )
+      }
+    }
   }
 
   const finishedAt = clock()

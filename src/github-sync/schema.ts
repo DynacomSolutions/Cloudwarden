@@ -37,6 +37,14 @@ export const ghActionsSyncTargets = sqliteTable(
     scheduleCron: text('schedule_cron'),
     /** When true, scheduled sweeps sync whenever the organisation's Secrets Manager revision advances. */
     syncOnChange: integer('sync_on_change', { mode: 'boolean' }).notNull().default(false),
+    /**
+     * Explicit opt-in allowing a repository-scoped target to mint a short-lived, read-only
+     * internal namespace lease for the exact matching active `app:<owner>/<repo>` namespace
+     * (mo-1a30be). Disabled by default so bound projects fail closed.
+     */
+    allowAppNamespaceSync: integer('allow_app_namespace_sync', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     /** Epoch ms of the next scheduled sync or retry backoff. */
     nextRunAt: integer('next_run_at'),
     /** Concurrency lease expiry (epoch ms); stops overlapping manual or cron runs. */

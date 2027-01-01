@@ -9,9 +9,10 @@ import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { safeEqualStrings, sha256B64u, timingSafeEqual, utf8 } from '../auth/crypto'
 import type { Db } from '../db'
 import { schema } from '../db'
-import { loadContext, secretAccess } from '../sm/access'
+import { loadContext, namespacesForProjects, secretAccess } from '../sm/access'
 import { isUuid } from '../sm/auth'
 import { inChunks, projectsOfSecrets } from '../sm/data'
+import { evaluateProxyOnlyAccess } from '../sm/project-namespace'
 import type { SyncMapping } from './validation'
 
 const DUMMY_HASH = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
@@ -249,6 +250,7 @@ export async function resolveMappedSmSecrets(
   organizationUuid: string,
   session: VerifiedSmSession,
   mappings: SyncMapping[],
+  options: { namespaceLeaseId?: string } = {},
 ): Promise<ResolvedMappingSecret[]> {
   if (mappings.length === 0) return []
 
@@ -261,6 +263,7 @@ export async function resolveMappedSmSecrets(
       accessTokenUuid: session.accessTokenUuid,
     },
     organizationUuid,
+    options.namespaceLeaseId,
   )
 
   const hasSourceKeyMappings = mappings.some((m) => Boolean(m.sourceKey))
@@ -346,6 +349,14 @@ export async function resolveMappedSmSecrets(
         out.push({ mapping, error: 'Secrets Manager secret not found or not readable.' })
         continue
       }
+      const key = await decryptKey(entry)
+      if (key !== null) {
+        const nsRows = namespacesForProjects(smCtx, entry.projectUuids)
+        if (!evaluateProxyOnlyAccess(smCtx, key, nsRows, entry.row.proxyOnly).allowed) {
+          out.push({ mapping, error: 'Secrets Manager secret not found or not readable.' })
+          continue
+        }
+      }
       const value = await decryptValue(entry)
       if (value === null) {
         out.push({ mapping, error: 'Secrets Manager secret could not be decrypted.' })
@@ -385,6 +396,13 @@ export async function resolveMappedSmSecrets(
     }
 
     const match = matches[0] as ReadableSecretEntry
+    const matchNsRows = namespacesForProjects(smCtx, match.projectUuids)
+    if (
+      !evaluateProxyOnlyAccess(smCtx, mapping.sourceKey, matchNsRows, match.row.proxyOnly).allowed
+    ) {
+      out.push({ mapping, error: 'Secrets Manager key not found or not readable.' })
+      continue
+    }
     const value = await decryptValue(match)
     if (value === null) {
       out.push({ mapping, error: 'Secrets Manager secret could not be decrypted.' })

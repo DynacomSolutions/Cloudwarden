@@ -1,7 +1,9 @@
 // Cloudwarden: Secrets Manager machine accounts list (web/NOTICE.md).
 import { DatePipe } from "@angular/common";
-import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { DialogService, ToastService } from "@bitwarden/components";
@@ -120,63 +122,109 @@ import { SmSelection } from "./sm-selection";
     </bit-container>
   `,
 })
-export class SmMachineAccountsComponent implements OnInit {
+export class SmMachineAccountsComponent {
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
-  private readonly orgId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  private orgId = "";
+  private loadSeq = 0;
 
   protected readonly accounts = signal<SmMachineAccount[]>([]);
   protected readonly loading = signal(true);
   protected readonly selection = new SmSelection();
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    const parent = this.route.parent;
+    if (parent?.paramMap) {
+      parent.paramMap
+        .pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+          takeUntilDestroyed(),
+        )
+        .subscribe((orgId) => {
+          this.orgId = orgId;
+          this.accounts.set([]);
+          this.selection.clear();
+          void this.load();
+        });
+    } else {
+      this.orgId = parent?.snapshot.paramMap.get("organizationId") ?? "";
+      void this.load();
+    }
   }
 
   protected async load() {
+    const seq = ++this.loadSeq;
+    const orgId = this.orgId;
+    this.loading.set(true);
     try {
-      this.accounts.set(await this.api.listMachineAccounts(this.orgId));
-      this.selection.retain(this.accounts().map((a) => a.id));
+      const accounts = await this.api.listMachineAccounts(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.accounts.set(accounts);
+      this.selection.retain(accounts.map((a) => a.id));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
   protected async create() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("newMachineAccount"),
       label: this.i18n.t("name"),
     });
-    if (!name) {
+    if (!name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.createMachineAccount(this.orgId, name);
+      await this.api.createMachineAccount(orgId, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
   }
 
   protected async rename(a: SmMachineAccount) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("name"),
       value: a.name,
     });
-    if (!name || name === a.name) {
+    if (!name || name === a.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.renameMachineAccount(this.orgId, a.id, name);
+      await this.api.renameMachineAccount(orgId, a.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmMachineAccountSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
@@ -187,14 +235,25 @@ export class SmMachineAccountsComponent implements OnInit {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
     const what = this.i18n.t("machineAccounts");
     if (!(await confirmDelete(this.dialogs, this.i18n, what, ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteMachineAccounts(ids));
+      const results = await this.api.deleteMachineAccounts(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();

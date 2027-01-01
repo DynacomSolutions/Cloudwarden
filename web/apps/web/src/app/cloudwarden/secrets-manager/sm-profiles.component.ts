@@ -1,6 +1,8 @@
 // Cloudwarden: Entity & Owner Profiles page backed by zero-knowledge Secrets Manager projects.
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
@@ -344,14 +346,15 @@ import {
     </bit-container>
   `,
 })
-export class SmProfilesComponent implements OnInit {
+export class SmProfilesComponent {
   private readonly profileService = inject(SmProfileService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
   private readonly platform = inject(PlatformUtilsService);
-  private readonly orgId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  private orgId = "";
+  private loadSeq = 0;
 
   protected readonly tier1Project = TIER1_PROJECT_NAME;
   protected readonly tier2Project = TIER2_PROJECT_NAME;
@@ -391,26 +394,67 @@ export class SmProfilesComponent implements OnInit {
     return templateFieldsForEntity(slug).filter((t) => !existingKeys.has(t.fieldKey));
   });
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    const parent = this.route.parent;
+    if (parent?.paramMap) {
+      parent.paramMap
+        .pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+          takeUntilDestroyed(),
+        )
+        .subscribe((orgId) => {
+          this.orgId = orgId;
+          this.resetForOrgSwitch();
+          void this.load();
+        });
+    } else {
+      this.orgId = parent?.snapshot.paramMap.get("organizationId") ?? "";
+      void this.load();
+    }
+  }
+
+  private resetForOrgSwitch() {
+    this.projects.set([]);
+    this.records.set([]);
+    this.customEntities.set([]);
+    this.selectedEntity.set("company");
+    this.tierFilter.set("all");
+    this.revealedValues.set({});
+    this.revealedIds.set(new Set());
+    this.busyIds.set(new Set());
   }
 
   protected async load() {
+    const seq = ++this.loadSeq;
+    const orgId = this.orgId;
     this.loading.set(true);
     try {
-      const snapshot = await this.profileService.loadProfiles(this.orgId);
+      const snapshot = await this.profileService.loadProfiles(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.projects.set(snapshot.projects);
       this.records.set(snapshot.records);
-      await this.loadTier1Previews(snapshot.records);
+      await this.loadTier1Previews(snapshot.records, seq, orgId);
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
   /** Tier 1 values are public and unmasked by default, so decrypt them on load. */
-  private async loadTier1Previews(records: readonly ProfileFieldRecord[]) {
+  private async loadTier1Previews(
+    records: readonly ProfileFieldRecord[],
+    seq: number,
+    orgId: string,
+  ) {
     const tier1Records = records.filter((r) => !shouldMaskTierByDefault(r.tier));
     if (tier1Records.length === 0) {
       return;
@@ -418,13 +462,16 @@ export class SmProfilesComponent implements OnInit {
     const entries = await Promise.all(
       tier1Records.map(async (rec) => {
         try {
-          const full = await this.profileService.getFieldSecret(this.orgId, rec.secretId);
+          const full = await this.profileService.getFieldSecret(orgId, rec.secretId);
           return [rec.secretId, full.value] as const;
         } catch {
           return null;
         }
       }),
     );
+    if (seq !== this.loadSeq) {
+      return;
+    }
     const values = { ...this.revealedValues() };
     const nextRevealed = new Set(this.revealedIds());
     for (const entry of entries) {
@@ -473,43 +520,65 @@ export class SmProfilesComponent implements OnInit {
       this.clearRevealed(rec.secretId);
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     await this.withBusy(rec.secretId, async () => {
       try {
         let val = this.revealedValues()[rec.secretId];
         if (val === undefined) {
-          const full = await this.profileService.getFieldSecret(this.orgId, rec.secretId);
+          const full = await this.profileService.getFieldSecret(orgId, rec.secretId);
+          if (seq !== this.loadSeq) {
+            return;
+          }
           val = full.value;
           this.revealedValues.set({ ...this.revealedValues(), [rec.secretId]: val });
+        }
+        if (seq !== this.loadSeq) {
+          return;
         }
         const next = new Set(this.revealedIds());
         next.add(rec.secretId);
         this.revealedIds.set(next);
       } catch (e) {
+        if (seq !== this.loadSeq) {
+          return;
+        }
         toastError(this.toast, e);
       }
     });
   }
 
   protected async copyValue(rec: ProfileFieldRecord) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     await this.withBusy(rec.secretId, async () => {
       try {
         const cached = this.revealedValues()[rec.secretId];
         const value =
           cached !== undefined
             ? cached
-            : (await this.profileService.getFieldSecret(this.orgId, rec.secretId)).value;
+            : (await this.profileService.getFieldSecret(orgId, rec.secretId)).value;
+        if (seq !== this.loadSeq) {
+          return;
+        }
         this.platform.copyToClipboard(value);
         toastSuccess(this.toast, this.i18n.t("valueCopied", this.fieldLabel(rec)));
       } catch (e) {
+        if (seq !== this.loadSeq) {
+          return;
+        }
         toastError(this.toast, e);
       }
     });
   }
 
   protected async addFromTemplate(tpl: ProfileTemplateField) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
+    const projects = this.projects();
     const saved = await SmProfileFieldDialogComponent.open(this.dialogs, {
-      organizationId: this.orgId,
-      projects: this.projects(),
+      organizationId: orgId,
+      projects,
       entitySlug: tpl.entitySlug,
       fieldKey: tpl.fieldKey,
       fieldLabel: this.i18n.t(tpl.labelKey),
@@ -518,31 +587,42 @@ export class SmProfilesComponent implements OnInit {
       multiline: tpl.multiline,
       lockEntityAndField: true,
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load();
   }
 
   protected async addCustomField() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
+    const projects = this.projects();
     const saved = await SmProfileFieldDialogComponent.open(this.dialogs, {
-      organizationId: this.orgId,
-      projects: this.projects(),
+      organizationId: orgId,
+      projects,
       entitySlug: this.selectedEntity(),
       tier: this.tierFilter() === "all" ? "tier2" : (this.tierFilter() as ProfileTier),
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load();
   }
 
   protected async editField(rec: ProfileFieldRecord) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
+    const projects = this.projects();
     await this.withBusy(rec.secretId, async () => {
       try {
-        const full = await this.profileService.getFieldSecret(this.orgId, rec.secretId);
+        const full = await this.profileService.getFieldSecret(orgId, rec.secretId);
+        if (seq !== this.loadSeq) {
+          return;
+        }
         const tpl = findTemplateField(rec.entitySlug, rec.fieldKey);
         const saved = await SmProfileFieldDialogComponent.open(this.dialogs, {
-          organizationId: this.orgId,
-          projects: this.projects(),
+          organizationId: orgId,
+          projects,
           entitySlug: rec.entitySlug,
           fieldKey: rec.fieldKey,
           fieldLabel: tpl ? this.i18n.t(tpl.labelKey) : humanizeSlug(rec.fieldKey),
@@ -555,11 +635,15 @@ export class SmProfilesComponent implements OnInit {
           multiline: tpl?.multiline,
           lockEntityAndField: true,
         });
-        if (saved) {
-          this.clearRevealed(rec.secretId);
-          await this.load();
+        if (!saved || seq !== this.loadSeq) {
+          return;
         }
+        this.clearRevealed(rec.secretId);
+        await this.load();
       } catch (e) {
+        if (seq !== this.loadSeq) {
+          return;
+        }
         toastError(this.toast, e);
       }
     });
@@ -573,6 +657,9 @@ export class SmProfilesComponent implements OnInit {
     if (targetTier === rec.tier) {
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
+    const projects = this.projects();
     if (isDowngradeTierMove(rec.tier, targetTier)) {
       const confirmed = await confirmTierDowngrade(
         this.dialogs,
@@ -580,6 +667,9 @@ export class SmProfilesComponent implements OnInit {
         rec.tier,
         targetTier,
       );
+      if (seq !== this.loadSeq) {
+        return;
+      }
       if (!confirmed) {
         if (selectEl) {
           selectEl.value = rec.tier;
@@ -592,16 +682,25 @@ export class SmProfilesComponent implements OnInit {
         let result;
         try {
           result = await this.profileService.moveFieldTier(
-            this.orgId,
+            orgId,
             rec.secretId,
             targetTier,
-            this.projects(),
+            projects,
           );
+          if (seq !== this.loadSeq) {
+            return;
+          }
         } catch (e) {
+          if (seq !== this.loadSeq) {
+            return;
+          }
           if (!(e instanceof ProfileProjectAccessConfirmError)) {
             throw e;
           }
           const confirmed = await confirmProjectAccessGrants(this.dialogs, this.i18n, e.summary);
+          if (seq !== this.loadSeq) {
+            return;
+          }
           if (!confirmed) {
             if (selectEl) {
               selectEl.value = rec.tier;
@@ -609,13 +708,16 @@ export class SmProfilesComponent implements OnInit {
             return;
           }
           result = await this.profileService.moveFieldTier(
-            this.orgId,
+            orgId,
             rec.secretId,
             targetTier,
-            this.projects(),
+            projects,
             undefined,
             new Set([e.summary.projectId]),
           );
+          if (seq !== this.loadSeq) {
+            return;
+          }
         }
         if (result.moved) {
           this.clearRevealed(rec.secretId);
@@ -628,6 +730,9 @@ export class SmProfilesComponent implements OnInit {
           selectEl.value = rec.tier;
         }
       } catch (e) {
+        if (seq !== this.loadSeq) {
+          return;
+        }
         if (selectEl) {
           selectEl.value = rec.tier;
         }
@@ -640,28 +745,36 @@ export class SmProfilesComponent implements OnInit {
   }
 
   protected async deleteField(rec: ProfileFieldRecord) {
+    const seq = this.loadSeq;
     const confirmed = await confirmDelete(this.dialogs, this.i18n, this.fieldLabel(rec), 1);
-    if (!confirmed) {
+    if (!confirmed || seq !== this.loadSeq) {
       return;
     }
     await this.withBusy(rec.secretId, async () => {
       try {
         await this.profileService.deleteField(rec.secretId);
+        if (seq !== this.loadSeq) {
+          return;
+        }
         this.clearRevealed(rec.secretId);
         toastSuccess(this.toast, this.i18n.t("cwProfileDeleted"));
         await this.load();
       } catch (e) {
+        if (seq !== this.loadSeq) {
+          return;
+        }
         toastError(this.toast, e);
       }
     });
   }
 
   protected async promptNewEntity() {
+    const seq = this.loadSeq;
     const raw = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwProfileAddEntity"),
       label: this.i18n.t("cwProfileEntitySlug"),
     });
-    if (!raw) {
+    if (!raw || seq !== this.loadSeq) {
       return;
     }
     this.addEntitySlug(raw);

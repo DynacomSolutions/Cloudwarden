@@ -1,8 +1,9 @@
 import { NO_ERRORS_SCHEMA, Type } from "@angular/core";
 import { ComponentFixture, TestBed } from "@angular/core/testing";
 import { provideNoopAnimations } from "@angular/platform-browser/animations";
-import { ActivatedRoute, provideRouter } from "@angular/router";
+import { ActivatedRoute, convertToParamMap, provideRouter } from "@angular/router";
 import { mock } from "jest-mock-extended";
+import { BehaviorSubject } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
@@ -11,11 +12,13 @@ import { DialogService, ToastService } from "@bitwarden/components";
 import { HeaderModule } from "../../layouts/header/header.module";
 
 import { SmApiService, SmMachineAccount, SmProject, SmSecretListItem } from "./sm-api.service";
+import { SmNameDialogComponent } from "./sm-dialogs";
 import { SmMachineAccountsComponent } from "./sm-machine-accounts.component";
 import { SmProjectsComponent } from "./sm-projects.component";
 import { SmSecretsListComponent } from "./sm-secrets.component";
 
 const ORG = "00000000-0000-4000-8000-000000000000";
+const ORG_B = "org-b";
 
 const project = (id: string, name: string, write = true): SmProject => ({
   id,
@@ -30,6 +33,7 @@ describe("Secrets Manager lists", () => {
   let api: ReturnType<typeof mock<SmApiService>>;
   let dialogs: ReturnType<typeof mock<DialogService>>;
   let toast: ReturnType<typeof mock<ToastService>>;
+  let parentParamMap$: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
 
   async function render<T>(component: Type<T>): Promise<ComponentFixture<T>> {
     TestBed.overrideComponent(component, {
@@ -58,7 +62,8 @@ describe("Secrets Manager lists", () => {
           provide: ActivatedRoute,
           useValue: {
             parent: {
-              snapshot: { paramMap: new Map([["organizationId", ORG]]) },
+              paramMap: parentParamMap$.asObservable(),
+              snapshot: { paramMap: parentParamMap$.value },
             },
           },
         },
@@ -83,6 +88,7 @@ describe("Secrets Manager lists", () => {
     api = mock<SmApiService>();
     dialogs = mock<DialogService>();
     toast = mock<ToastService>();
+    parentParamMap$ = new BehaviorSubject(convertToParamMap({ organizationId: ORG }));
   });
 
   describe("projects", () => {
@@ -138,6 +144,64 @@ describe("Secrets Manager lists", () => {
         variant: "error",
         message: "boom",
       });
+    });
+
+    it("reloads projects and discards stale responses when organizationId changes", async () => {
+      let resolveFirst!: (value: SmProject[]) => void;
+      api.listProjects.mockImplementation((orgId) => {
+        if (orgId === ORG) {
+          return new Promise((r) => {
+            resolveFirst = r;
+          });
+        }
+        return Promise.resolve([project("p2", "org-b-project")]);
+      });
+
+      const fixture = await render(SmProjectsComponent);
+      await settle(fixture);
+      const c = fixture.componentInstance as any;
+      c.selection.toggle("p1");
+
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG_B }));
+      await settle(fixture);
+      expect(api.listProjects).toHaveBeenCalledWith(ORG_B);
+      expect(c.selection.count()).toBe(0);
+      expect(text(fixture)).toContain("org-b-project");
+
+      resolveFirst([project("p1", "stale-org-a-project")]);
+      await settle(fixture);
+      expect(text(fixture)).not.toContain("stale-org-a-project");
+      expect(text(fixture)).toContain("org-b-project");
+    });
+
+    it("aborts rename and delete when organizationId changes while dialog is open", async () => {
+      api.listProjects.mockResolvedValue([project("p1", "deploy")]);
+      let resolveName!: (value: string | undefined) => void;
+      jest
+        .spyOn(SmNameDialogComponent, "open")
+        .mockImplementationOnce(() => new Promise((r) => (resolveName = r)));
+
+      const fixture = await render(SmProjectsComponent);
+      await settle(fixture);
+      const c = fixture.componentInstance as any;
+
+      const renamePromise = c.rename(project("p1", "deploy"));
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG_B }));
+      await settle(fixture);
+      resolveName("renamed");
+      await renamePromise;
+      expect(api.renameProject).not.toHaveBeenCalled();
+
+      let resolveConfirm!: (value: boolean) => void;
+      dialogs.openSimpleDialog.mockImplementationOnce(
+        () => new Promise((r) => (resolveConfirm = r)),
+      );
+      const deletePromise = c.remove(["p1"]);
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG }));
+      await settle(fixture);
+      resolveConfirm(true);
+      await deletePromise;
+      expect(api.deleteProjects).not.toHaveBeenCalled();
     });
   });
 
@@ -214,6 +278,74 @@ describe("Secrets Manager lists", () => {
       expect(dialogs.open).not.toHaveBeenCalled();
       expect(toast.showToast).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
     });
+
+    it("reloads secrets and discards stale responses when organizationId input changes", async () => {
+      let resolveFirst!: (value: SmSecretListItem[]) => void;
+      api.listSecrets.mockImplementation((orgId) => {
+        if (orgId === ORG) {
+          return new Promise((r) => {
+            resolveFirst = r;
+          });
+        }
+        return Promise.resolve([secret("s2", "ORG_B_SECRET", null)]);
+      });
+      api.listProjects.mockResolvedValue([]);
+      api.isOrgAdmin.mockResolvedValue(true);
+
+      const fixture = await render(SmSecretsListComponent);
+      fixture.componentRef.setInput("organizationId", ORG);
+      await settle(fixture);
+      const c = fixture.componentInstance as any;
+      c.selection.toggle("s1");
+
+      fixture.componentRef.setInput("organizationId", ORG_B);
+      await settle(fixture);
+      expect(api.listSecrets).toHaveBeenCalledWith(ORG_B, undefined);
+      expect(c.selection.count()).toBe(0);
+      expect(text(fixture)).toContain("ORG_B_SECRET");
+
+      resolveFirst([secret("s1", "STALE_ORG_A_SECRET", null)]);
+      await settle(fixture);
+      expect(text(fixture)).not.toContain("STALE_ORG_A_SECRET");
+      expect(text(fixture)).toContain("ORG_B_SECRET");
+    });
+
+    it("discards in-flight copyValue plaintext when organizationId changes", async () => {
+      api.listSecrets.mockResolvedValue([secret("s1", "API_KEY", null)]);
+      api.listProjects.mockResolvedValue([]);
+      api.isOrgAdmin.mockResolvedValue(true);
+      let resolveSecret!: (value: any) => void;
+      api.getSecret.mockImplementationOnce(() => new Promise((r) => (resolveSecret = r)));
+
+      const fixture = await render(SmSecretsListComponent);
+      const platform = TestBed.inject(PlatformUtilsService) as ReturnType<
+        typeof mock<PlatformUtilsService>
+      >;
+      fixture.componentRef.setInput("organizationId", ORG);
+      await settle(fixture);
+
+      const copyPromise = (fixture.componentInstance as any).copyValue(
+        secret("s1", "API_KEY", null),
+      );
+      fixture.componentRef.setInput("organizationId", ORG_B);
+      await settle(fixture);
+
+      resolveSecret({
+        id: "s1",
+        key: "API_KEY",
+        value: "org-a-plaintext",
+        note: "",
+        projectId: null,
+        projectName: null,
+        revisionDate: "2026-01-02",
+        read: true,
+        write: true,
+      });
+      await copyPromise;
+
+      expect(platform.copyToClipboard).not.toHaveBeenCalled();
+      expect(toast.showToast).not.toHaveBeenCalled();
+    });
   });
 
   describe("machine accounts", () => {
@@ -241,6 +373,25 @@ describe("Secrets Manager lists", () => {
       expect(text(fixture)).toContain("ci machine");
       await (fixture.componentInstance as any).remove(["m1"]);
       expect(api.deleteMachineAccounts).toHaveBeenCalledWith(["m1"]);
+    });
+
+    it("aborts create when organizationId changes while dialog is open", async () => {
+      api.listMachineAccounts.mockResolvedValue([]);
+      let resolveName!: (value: string | undefined) => void;
+      jest
+        .spyOn(SmNameDialogComponent, "open")
+        .mockImplementationOnce(() => new Promise((r) => (resolveName = r)));
+
+      const fixture = await render(SmMachineAccountsComponent);
+      await settle(fixture);
+
+      const createPromise = (fixture.componentInstance as any).create();
+      parentParamMap$.next(convertToParamMap({ organizationId: ORG_B }));
+      await settle(fixture);
+      resolveName("new-bot");
+      await createPromise;
+
+      expect(api.createMachineAccount).not.toHaveBeenCalled();
     });
   });
 });

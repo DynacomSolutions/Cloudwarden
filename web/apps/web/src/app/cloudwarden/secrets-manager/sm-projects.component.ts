@@ -1,7 +1,9 @@
 // Cloudwarden: Secrets Manager projects list (web/NOTICE.md).
 import { DatePipe } from "@angular/common";
-import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from "@angular/core";
+import { ChangeDetectionStrategy, Component, inject, signal } from "@angular/core";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { DialogService, ToastService } from "@bitwarden/components";
@@ -120,63 +122,109 @@ import { SmSelection } from "./sm-selection";
     </bit-container>
   `,
 })
-export class SmProjectsComponent implements OnInit {
+export class SmProjectsComponent {
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
-  private readonly orgId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  private orgId = "";
+  private loadSeq = 0;
 
   protected readonly projects = signal<SmProject[]>([]);
   protected readonly loading = signal(true);
   protected readonly selection = new SmSelection();
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    const parent = this.route.parent;
+    if (parent?.paramMap) {
+      parent.paramMap
+        .pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+          takeUntilDestroyed(),
+        )
+        .subscribe((orgId) => {
+          this.orgId = orgId;
+          this.projects.set([]);
+          this.selection.clear();
+          void this.load();
+        });
+    } else {
+      this.orgId = parent?.snapshot.paramMap.get("organizationId") ?? "";
+      void this.load();
+    }
   }
 
   protected async load() {
+    const seq = ++this.loadSeq;
+    const orgId = this.orgId;
+    this.loading.set(true);
     try {
-      this.projects.set(await this.api.listProjects(this.orgId));
-      this.selection.retain(this.projects().map((p) => p.id));
+      const projects = await this.api.listProjects(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.projects.set(projects);
+      this.selection.retain(projects.map((p) => p.id));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
   protected async create() {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("newProject"),
       label: this.i18n.t("projectName"),
     });
-    if (!name) {
+    if (!name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.createProject(this.orgId, name);
+      await this.api.createProject(orgId, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
   }
 
   protected async rename(p: SmProject) {
+    const seq = this.loadSeq;
+    const orgId = this.orgId;
     const name = await SmNameDialogComponent.open(this.dialogs, {
       title: this.i18n.t("cwSmRename"),
       label: this.i18n.t("projectName"),
       value: p.name,
     });
-    if (!name || name === p.name) {
+    if (!name || name === p.name || seq !== this.loadSeq) {
       return;
     }
     try {
-      await this.api.renameProject(this.orgId, p.id, name);
+      await this.api.renameProject(orgId, p.id, name);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastSuccess(this.toast, this.i18n.t("cwSmProjectSaved"));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();
@@ -187,13 +235,24 @@ export class SmProjectsComponent implements OnInit {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
     if (!(await confirmDelete(this.dialogs, this.i18n, this.i18n.t("projects"), ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteProjects(ids));
+      const results = await this.api.deleteProjects(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
     await this.load();

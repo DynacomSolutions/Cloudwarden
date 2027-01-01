@@ -4,8 +4,9 @@ import * as path from "path";
 import { NO_ERRORS_SCHEMA } from "@angular/core";
 import { TestBed } from "@angular/core/testing";
 import { provideNoopAnimations } from "@angular/platform-browser/animations";
-import { ActivatedRoute, provideRouter } from "@angular/router";
+import { ActivatedRoute, convertToParamMap, provideRouter } from "@angular/router";
 import { mock } from "jest-mock-extended";
+import { BehaviorSubject } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
@@ -894,6 +895,8 @@ describe("SmProfilesComponent", () => {
     const profileService = mock<SmProfileService>();
     const dialogs = mock<DialogService>();
     const toast = mock<ToastService>();
+    const platform = mock<PlatformUtilsService>();
+    const parentParamMap$ = new BehaviorSubject(convertToParamMap({ organizationId: ORG }));
 
     TestBed.overrideComponent(SmProfilesComponent, {
       remove: { imports: [HeaderModule] },
@@ -909,7 +912,7 @@ describe("SmProfilesComponent", () => {
         { provide: SmProfileService, useValue: profileService },
         { provide: DialogService, useValue: dialogs },
         { provide: ToastService, useValue: toast },
-        { provide: PlatformUtilsService, useValue: mock<PlatformUtilsService>() },
+        { provide: PlatformUtilsService, useValue: platform },
         {
           provide: I18nService,
           useValue: { t: (k: string, ...a: string[]) => [k, ...a].join(" ") },
@@ -918,7 +921,8 @@ describe("SmProfilesComponent", () => {
           provide: ActivatedRoute,
           useValue: {
             parent: {
-              snapshot: { paramMap: { get: (k: string) => (k === "organizationId" ? ORG : null) } },
+              paramMap: parentParamMap$.asObservable(),
+              snapshot: { paramMap: parentParamMap$.value },
             },
           },
         },
@@ -926,7 +930,14 @@ describe("SmProfilesComponent", () => {
     }).compileComponents();
 
     const fixture = TestBed.createComponent(SmProfilesComponent);
-    return { component: fixture.componentInstance, profileService, dialogs, toast };
+    return {
+      component: fixture.componentInstance,
+      profileService,
+      dialogs,
+      toast,
+      platform,
+      parentParamMap$,
+    };
   }
 
   const tier2Record: ProfileFieldRecord = {
@@ -1048,5 +1059,49 @@ describe("SmProfilesComponent", () => {
       expect(content).not.toMatch(/\$\d+/);
       expect(content).not.toMatch(/\$[A-Z_]+\$/);
     }
+  });
+
+  it("discards in-flight reveal, copy, and edit plaintext after org switch", async () => {
+    const { component, profileService, dialogs, toast, platform, parentParamMap$ } =
+      await createComponent();
+    profileService.loadProfiles.mockResolvedValue({ projects: [], records: [], isAdmin: true });
+    await new Promise((r) => setTimeout(r));
+    toast.showToast.mockClear();
+
+    let resolveReveal!: (value: any) => void;
+    let resolveCopy!: (value: any) => void;
+    let resolveEdit!: (value: any) => void;
+    profileService.getFieldSecret
+      .mockImplementationOnce(() => new Promise((r) => (resolveReveal = r)))
+      .mockImplementationOnce(() => new Promise((r) => (resolveCopy = r)))
+      .mockImplementationOnce(() => new Promise((r) => (resolveEdit = r)));
+
+    const revealPromise = (component as any).toggleReveal(tier2Record);
+    const copyPromise = (component as any).copyValue(tier2Record);
+    const editPromise = (component as any).editField(tier2Record);
+
+    parentParamMap$.next(convertToParamMap({ organizationId: "org-b" }));
+
+    const staleSecret = {
+      id: "sec-2",
+      key: tier2Record.key,
+      value: "org-a-plaintext",
+      note: "",
+      projectId: "p-gated",
+      projectName: TIER2_PROJECT_NAME,
+      revisionDate: "2026-01-01T00:00:00Z",
+      read: true,
+      write: true,
+    };
+    resolveReveal(staleSecret);
+    resolveCopy(staleSecret);
+    resolveEdit(staleSecret);
+    await Promise.all([revealPromise, copyPromise, editPromise]);
+
+    expect((component as any).revealedValues()["sec-2"]).toBeUndefined();
+    expect((component as any).revealedIds().has("sec-2")).toBe(false);
+    expect(platform.copyToClipboard).not.toHaveBeenCalled();
+    expect(dialogs.open).not.toHaveBeenCalled();
+    expect(toast.showToast).not.toHaveBeenCalled();
   });
 });

@@ -3,13 +3,16 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
-  OnInit,
+  effect,
   inject,
   input,
   signal,
+  untracked,
   viewChild,
 } from "@angular/core";
+import { toSignal } from "@angular/core/rxjs-interop";
 import { ActivatedRoute, RouterModule } from "@angular/router";
+import { distinctUntilChanged, map } from "rxjs";
 
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
 import { FileDownloadService } from "@bitwarden/common/platform/abstractions/file-download/file-download.service";
@@ -137,7 +140,7 @@ import { SmSelection } from "./sm-selection";
     }
   `,
 })
-export class SmSecretsListComponent implements OnInit {
+export class SmSecretsListComponent {
   readonly organizationId = input.required<string>();
   readonly projectId = input<string | null>(null);
 
@@ -152,27 +155,47 @@ export class SmSecretsListComponent implements OnInit {
   protected readonly selection = new SmSelection();
   private projects: SmProject[] = [];
   private admin = false;
+  private loadSeq = 0;
 
-  async ngOnInit() {
-    await this.load();
+  constructor() {
+    effect(() => {
+      const orgId = this.organizationId();
+      const projectId = this.projectId();
+      untracked(() => {
+        this.secrets.set([]);
+        this.projects = [];
+        this.admin = false;
+        this.selection.clear();
+        void this.load(orgId, projectId);
+      });
+    });
   }
 
-  async load() {
+  async load(orgId = this.organizationId(), projectId = this.projectId()) {
+    const seq = ++this.loadSeq;
+    this.loading.set(true);
     try {
-      const orgId = this.organizationId();
       const [secrets, projects, admin] = await Promise.all([
-        this.api.listSecrets(orgId, this.projectId() ?? undefined),
+        this.api.listSecrets(orgId, projectId ?? undefined),
         this.api.listProjects(orgId),
         this.api.isOrgAdmin(orgId),
       ]);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.secrets.set(secrets);
       this.projects = projects;
       this.admin = admin;
       this.selection.retain(secrets.map((s) => s.id));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     } finally {
-      this.loading.set(false);
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
     }
   }
 
@@ -181,35 +204,51 @@ export class SmSecretsListComponent implements OnInit {
       toastError(this.toast, new Error(this.i18n.t("cwSmNeedProject")));
       return;
     }
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     const saved = await SmSecretDialogComponent.open(this.dialogs, {
-      organizationId: this.organizationId(),
-      projectId: this.projectId(),
+      organizationId: orgId,
+      projectId,
       projects: this.projects,
       allowNoProject: this.admin,
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load(orgId, projectId);
   }
 
   protected async open(s: SmSecretListItem) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     const saved = await SmSecretDialogComponent.open(this.dialogs, {
-      organizationId: this.organizationId(),
+      organizationId: orgId,
       secretId: s.id,
       projects: this.projects,
       allowNoProject: this.admin,
     });
-    if (saved) {
-      await this.load();
+    if (!saved || seq !== this.loadSeq) {
+      return;
     }
+    await this.load(orgId, projectId);
   }
 
   protected async copyValue(s: SmSecretListItem) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
     try {
-      const full = await this.api.getSecret(this.organizationId(), s.id);
+      const full = await this.api.getSecret(orgId, s.id);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       this.platform.copyToClipboard(full.value);
       toastSuccess(this.toast, this.i18n.t("valueCopied", this.i18n.t("value")));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }
@@ -219,16 +258,29 @@ export class SmSecretsListComponent implements OnInit {
   }
 
   protected async remove(ids: string[]) {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const projectId = this.projectId();
     if (!(await confirmDelete(this.dialogs, this.i18n, this.i18n.t("secrets"), ids.length))) {
       return;
     }
+    if (seq !== this.loadSeq) {
+      return;
+    }
     try {
-      reportBulk(this.toast, this.i18n, await this.api.deleteSecrets(ids));
+      const results = await this.api.deleteSecrets(ids);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      reportBulk(this.toast, this.i18n, results);
       this.selection.clear();
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
-    await this.load();
+    await this.load(orgId, projectId);
   }
 }
 
@@ -258,31 +310,64 @@ export class SmSecretsListComponent implements OnInit {
       </button>
     </app-header>
     <bit-container>
-      <cw-sm-secrets-list #secretsList [organizationId]="organizationId"></cw-sm-secrets-list>
+      <cw-sm-secrets-list #secretsList [organizationId]="organizationId()"></cw-sm-secrets-list>
     </bit-container>
   `,
 })
 export class SmSecretsPageComponent {
-  protected readonly organizationId =
-    inject(ActivatedRoute).parent?.snapshot.paramMap.get("organizationId") ?? "";
+  private readonly route = inject(ActivatedRoute);
+  protected readonly organizationId = this.route.parent?.paramMap
+    ? toSignal(
+        this.route.parent.paramMap.pipe(
+          map((p) => p.get("organizationId") ?? ""),
+          distinctUntilChanged(),
+        ),
+        {
+          initialValue: this.route.parent.snapshot?.paramMap?.get("organizationId") ?? "",
+        },
+      )
+    : signal(this.route.parent?.snapshot?.paramMap?.get("organizationId") ?? "").asReadonly();
   private readonly api = inject(SmApiService);
   private readonly dialogs = inject(DialogService);
   private readonly toast = inject(ToastService);
   private readonly i18n = inject(I18nService);
   private readonly download = inject(FileDownloadService);
   private readonly list = viewChild(SmSecretsListComponent);
+  private loadSeq = 0;
+
+  constructor() {
+    effect(() => {
+      this.organizationId();
+      this.loadSeq++;
+    });
+  }
 
   protected async importFile() {
-    const admin = await this.api.isOrgAdmin(this.organizationId);
-    if (await SmImportDialogComponent.open(this.dialogs, { organizationId: this.organizationId, admin })) {
-      await this.list()?.load();
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
+    const admin = await this.api.isOrgAdmin(orgId);
+    if (seq !== this.loadSeq) {
+      return;
     }
+    const imported = await SmImportDialogComponent.open(this.dialogs, {
+      organizationId: orgId,
+      admin,
+    });
+    if (!imported || seq !== this.loadSeq) {
+      return;
+    }
+    await this.list()?.load(orgId);
   }
 
   /** Writes the decrypted projects and secrets the caller can read as a JSON file. */
   protected async exportFile() {
+    const seq = this.loadSeq;
+    const orgId = this.organizationId();
     try {
-      const file = await this.api.exportAll(this.organizationId);
+      const file = await this.api.exportAll(orgId);
+      if (seq !== this.loadSeq) {
+        return;
+      }
       const stamp = new Date().toISOString().slice(0, 10);
       this.download.download({
         fileName: `secrets-manager-export-${stamp}.json`,
@@ -291,6 +376,9 @@ export class SmSecretsPageComponent {
       });
       toastSuccess(this.toast, this.i18n.t("cwSmExportDone", String(file.secrets.length)));
     } catch (e) {
+      if (seq !== this.loadSeq) {
+        return;
+      }
       toastError(this.toast, e);
     }
   }

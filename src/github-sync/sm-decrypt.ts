@@ -12,7 +12,11 @@ import { schema } from '../db'
 import { loadContext, namespacesForProjects, secretAccess } from '../sm/access'
 import { isUuid } from '../sm/auth'
 import { inChunks, projectsOfSecrets } from '../sm/data'
-import { evaluateProxyOnlyAccess } from '../sm/project-namespace'
+import {
+  evaluateBoundProjectListAccess,
+  evaluateProxyOnlyAccess,
+  type NamespaceRow,
+} from '../sm/project-namespace'
 import type { SyncMapping } from './validation'
 
 const DUMMY_HASH = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
@@ -227,6 +231,13 @@ export interface ResolvedMappingSecret {
   mapping: SyncMapping
   secret?: DecryptedSmSecret
   error?: string
+  /** Namespaces bound to the resolved secret (used for `secret_sync` audit rows). */
+  namespaces?: NamespaceRow[]
+  /** Namespaces and reason code when access to a bound secret was denied. */
+  denied?: {
+    namespaces: NamespaceRow[]
+    reasonCode: string
+  }
 }
 
 interface ReadableSecretEntry {
@@ -304,10 +315,14 @@ export async function resolveMappedSmSecrets(
 
   const readableEntries: ReadableSecretEntry[] = []
   const readableById = new Map<string, ReadableSecretEntry>()
+  const unreadableById = new Map<string, ReadableSecretEntry>()
   for (const row of rows) {
     const projectUuids = (projectMap.get(row.uuid) ?? []).map((p) => p.id)
-    if (!secretAccess(smCtx, row.uuid, projectUuids, row.key, row.proxyOnly).read) continue
     const entry = { row, projectUuids }
+    if (!secretAccess(smCtx, row.uuid, projectUuids, row.key, row.proxyOnly).read) {
+      unreadableById.set(row.uuid, entry)
+      continue
+    }
     readableEntries.push(entry)
     readableById.set(row.uuid, entry)
   }
@@ -346,16 +361,56 @@ export async function resolveMappedSmSecrets(
     if (mapping.secretId) {
       const entry = readableById.get(mapping.secretId)
       if (!entry) {
+        const deniedEntry = unreadableById.get(mapping.secretId)
+        if (deniedEntry) {
+          const nsRows = namespacesForProjects(smCtx, deniedEntry.projectUuids)
+          if (nsRows.length > 0) {
+            const nsDecision = evaluateBoundProjectListAccess(
+              smCtx,
+              nsRows,
+              smCtx.namespaceLease,
+              'read',
+            )
+            const reasonCode = !nsDecision.allowed
+              ? nsDecision.reasonCode
+              : !evaluateProxyOnlyAccess(smCtx, undefined, nsRows, deniedEntry.row.proxyOnly)
+                    .allowed
+                ? 'proxy_only_operation_required'
+                : 'access_denied'
+            out.push({
+              mapping,
+              error: 'Secrets Manager secret not found or not readable.',
+              denied: { namespaces: nsRows, reasonCode },
+            })
+            continue
+          }
+        }
         out.push({ mapping, error: 'Secrets Manager secret not found or not readable.' })
         continue
       }
+      const nsRows = namespacesForProjects(smCtx, entry.projectUuids)
       const key = await decryptKey(entry)
-      if (key !== null) {
-        const nsRows = namespacesForProjects(smCtx, entry.projectUuids)
-        if (!evaluateProxyOnlyAccess(smCtx, key, nsRows, entry.row.proxyOnly).allowed) {
-          out.push({ mapping, error: 'Secrets Manager secret not found or not readable.' })
-          continue
-        }
+      if (key === null) {
+        // Fail closed: an undecryptable key cannot be verified against the proxy_only suffix rule.
+        out.push({
+          mapping,
+          error: 'Secrets Manager secret key could not be decrypted.',
+          ...(nsRows.length > 0
+            ? { denied: { namespaces: nsRows, reasonCode: 'key_decrypt_failed' } }
+            : {}),
+        })
+        continue
+      }
+      const proxyDecision = evaluateProxyOnlyAccess(smCtx, key, nsRows, entry.row.proxyOnly)
+      if (!proxyDecision.allowed) {
+        out.push({
+          mapping,
+          error: 'Secrets Manager secret not found or not readable.',
+          ...(nsRows.length > 0
+            ? { denied: { namespaces: nsRows, reasonCode: proxyDecision.reasonCode } }
+            : {}),
+        })
+        continue
       }
       const value = await decryptValue(entry)
       if (value === null) {
@@ -370,6 +425,7 @@ export async function resolveMappedSmSecrets(
           value,
           projectUuids: entry.projectUuids,
         },
+        ...(nsRows.length > 0 ? { namespaces: nsRows } : {}),
       })
       continue
     }
@@ -397,10 +453,20 @@ export async function resolveMappedSmSecrets(
 
     const match = matches[0] as ReadableSecretEntry
     const matchNsRows = namespacesForProjects(smCtx, match.projectUuids)
-    if (
-      !evaluateProxyOnlyAccess(smCtx, mapping.sourceKey, matchNsRows, match.row.proxyOnly).allowed
-    ) {
-      out.push({ mapping, error: 'Secrets Manager key not found or not readable.' })
+    const matchProxyDecision = evaluateProxyOnlyAccess(
+      smCtx,
+      mapping.sourceKey,
+      matchNsRows,
+      match.row.proxyOnly,
+    )
+    if (!matchProxyDecision.allowed) {
+      out.push({
+        mapping,
+        error: 'Secrets Manager key not found or not readable.',
+        ...(matchNsRows.length > 0
+          ? { denied: { namespaces: matchNsRows, reasonCode: matchProxyDecision.reasonCode } }
+          : {}),
+      })
       continue
     }
     const value = await decryptValue(match)
@@ -416,6 +482,7 @@ export async function resolveMappedSmSecrets(
         value,
         projectUuids: match.projectUuids,
       },
+      ...(matchNsRows.length > 0 ? { namespaces: matchNsRows } : {}),
     })
   }
 

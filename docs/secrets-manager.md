@@ -289,6 +289,16 @@ When a project is linked to an `app:` or `org:` namespace, non-admin callers on 
 - mutating operations on `org:` namespaces fail closed with `403` for non-admin callers,
 - read/sign leases on `app:` namespaces carry `accessMode: "read"`, write leases carry `"read_write"`, and shared org ref leases carry `"read_only"`.
 
+### Internal lease issuer (`github-actions-sync`)
+
+When a repository-scoped GitHub Actions sync target explicitly opts in with `allowAppNamespaceSync: true` on the default `https://api.github.com` host (admin with `accessSecretsManager` required), the server-side sync engine may mint a short-lived (60 second), read-only internal `sm_namespace_leases` row without an external broker provenance JWT. Boundaries:
+
+- Only exact canonical lowercase `app:<owner>/<repo>` namespaces with `kind: 'app'`, `status: 'active'`, `accessPolicy: 'bootstrap_once_standing_project_access'`, and `custodyMode !== 'proxy_only'` qualify. `per_request_approval`, revoked, `proxy_only`, cross-app, and `org:*` namespaces are refused and audited as `access_denied`.
+- Standard `sm_access_policies` grants and `proxy_only` checks (including fail-closed key decryption for `*_ASC_API_KEY_P8_BASE64`) remain enforced.
+- Namespace state and lease validity are re-checked before each push; mid-run revocation aborts remaining pushes.
+- `lease_issued`, `secret_sync`, and `access_denied` rows are written to `sm_namespace_audit_logs` with `thread_id: 'thread-github-actions-sync'` and `target_app_id: <targetUuid>`.
+- A `finally` block performs best-effort lease revocation at the end of the run, bounded by the 60-second expiry.
+
 ### Required environment configuration
 
 - `NAMESPACE_BROKER_SIGNING_SECRET`: HS256 secret (at least 32 characters) used to verify signed broker provenance tokens. Without it, lease issuance fails closed with `403`.

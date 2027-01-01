@@ -146,9 +146,13 @@ export interface ValidatedTargetConfig {
   allowAppNamespaceSync: boolean
 }
 
-function normalizeApiBaseUrl(raw: string | null | undefined): string {
+export function normalizeApiBaseUrl(raw: string | null | undefined): string {
   const url = (raw ?? DEFAULT_GITHUB_API_BASE_URL).replace(/\/+$/, '')
   return url
+}
+
+export function isDefaultGithubApiBaseUrl(raw: string | null | undefined): boolean {
+  return normalizeApiBaseUrl(raw).toLowerCase() === DEFAULT_GITHUB_API_BASE_URL
 }
 
 /** Validates cross-field target configuration rules and normalises stored values. */
@@ -198,6 +202,7 @@ export function validateTargetConfig(
   }
 
   const allowAppNamespaceSync = input.allowAppNamespaceSync === true
+  const apiBaseUrl = normalizeApiBaseUrl(input.apiBaseUrl)
   if (allowAppNamespaceSync) {
     if (input.scope !== 'repository') {
       add('allowAppNamespaceSync', 'App namespace sync is only supported for repository scope.')
@@ -209,6 +214,12 @@ export function validateTargetConfig(
           'Owner and repository must form a valid lowercase canonical <owner>/<repo> slug.',
         )
       }
+    }
+    if (apiBaseUrl.toLowerCase() !== DEFAULT_GITHUB_API_BASE_URL) {
+      add(
+        'allowAppNamespaceSync',
+        `App namespace sync is only allowed with the default GitHub API host (${DEFAULT_GITHUB_API_BASE_URL}).`,
+      )
     }
   }
 
@@ -272,7 +283,7 @@ export function validateTargetConfig(
     scope: input.scope,
     owner: input.owner,
     repo: input.scope === 'repository' ? (input.repo ?? null) : null,
-    apiBaseUrl: normalizeApiBaseUrl(input.apiBaseUrl),
+    apiBaseUrl,
     defaultVisibility,
     defaultSelectedRepositoryIds,
     mappings,

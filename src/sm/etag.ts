@@ -9,9 +9,12 @@ const grants = (map: SmContext['projects']) =>
   [...map].sort(([a], [b]) => a.localeCompare(b)).map(([id, rw]) => [id, rw.read, rw.write])
 
 /**
- * Machine policies are direct grants. Their writes commit with the organisation revision.
- * Membership and group grants can change independently, so member validators also bind the
- * effective access maps. Only call after the live token and resource checks have passed.
+ * Machine policies are direct grants. Their writes commit with the organisation revision, as do
+ * project-namespace mutations. Membership and group grants can change independently, so member
+ * validators also bind the base member and group access maps; namespace-lease effective access is
+ * not covered by those maps alone and is bound separately through `leaseKey` and the organisation
+ * revision. Machine list requests load grants and namespace context before checking the validator.
+ * Only call after the live token and resource checks have passed.
  */
 export async function privateEtag(
   c: Context<Env>,

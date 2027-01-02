@@ -7637,7 +7637,7 @@ paths:
       - secrets-manager
       operationId: smSyncSecrets
       summary: Secrets changed since the last sync
-      description: "`hasChanges` is false (and `secrets` null) when no Secrets Manager data of the organisation changed after `lastSyncedDate`; otherwise every readable secret is returned with its value. Accepts a member access token or a machine account access token (scope `api.secrets`)."
+      description: "`hasChanges` is false (and `secrets` null) when no Secrets Manager data of the organisation changed after `lastSyncedDate`; otherwise every readable secret is returned with its value. When `X-Cloudwarden-Namespace-Lease` is sent in an organisation with bound namespaces, `lastSyncedDate` does not short-circuit: the response always returns a full sync (`hasChanges: true`), and each such poll by a machine account records one 2100 (`Secret_Retrieved`) event per returned secret. Accepts a member access token or a machine account access token (scope `api.secrets`)."
       parameters:
       - *a1
       - name: lastSyncedDate

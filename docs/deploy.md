@@ -140,8 +140,10 @@ masked separately in logs, because tools may print a truncated value that a mask
 
 Set the **environment variable** `WORKERS_FREE=true` on the intended deployment before CI
 builds the Worker configuration. This selects both the runtime behaviour and the cron expressions.
-Changing a binding after deployment alone leaves the old triggers in place. Leave the variable
-unset on paid deployments. This switch does not change the Cloudflare subscription.
+Changing a binding after deployment alone leaves the old triggers in place. On `production`,
+leaving `WORKERS_FREE` unset defaults to `false`. On `personal`, leaving `WORKERS_FREE` unset
+defaults to `true`, so a paid `personal` deployment must explicitly set `WORKERS_FREE` to `false`.
+This switch does not change the Cloudflare subscription.
 
 Free mode uses private SQLite-backed Durable Objects for server-side password derivation
 and scheduled backups. The password hash format, iteration count and client settings stay the

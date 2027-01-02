@@ -727,6 +727,7 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       method = 'GET',
       leaseId?: string | null,
       body?: unknown,
+      extraHeaders?: Record<string, string>,
     ) => {
       const { default: app } = await import('../src/index')
       const { env } = await import('cloudflare:workers')
@@ -738,6 +739,7 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
             Authorization: `Bearer ${who.token}`,
             ...(leaseId ? { [NAMESPACE_LEASE_HEADER]: leaseId } : {}),
             ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            ...extraHeaders,
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         }),
@@ -1560,7 +1562,8 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     expect(afterCase5.length - n5).toBeGreaterThanOrEqual(5)
     expect(afterCase5.slice(0, 5).every((r: any) => r.action === 'access_denied')).toBe(true)
 
-    // Case 4b: sync early-return with revoked lease + future lastSyncedDate still audits access_denied
+    // Case 4b: sync with revoked lease + future lastSyncedDate skips early return (F3 mo-vnxekk),
+    // returns no bound secrets, and still audits access_denied
     await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'revoked' })
     const n4b = (await auditRows(w, ns.id)).length
     const futureIso = encodeURIComponent(new Date(Date.now() + 86_400_000).toISOString())
@@ -1571,7 +1574,12 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       readLease.body.leaseId,
     )
     expect(syncRes.status).toBe(200)
-    expect(((await syncRes.json()) as any).hasChanges).toBe(false)
+    const syncBody = (await syncRes.json()) as {
+      hasChanges: boolean
+      secrets: { data: Array<{ id: string }> }
+    }
+    expect(syncBody.hasChanges).toBe(true)
+    expect(syncBody.secrets.data).toEqual([])
     expect((await auditRows(w, ns.id)).length - n4b).toBeGreaterThanOrEqual(1)
   })
 
@@ -1928,5 +1936,416 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
     // 6. Org admin without a lease can still read the unbound flagged secret.
     const adminRes = await w.owner.call(`/api/secrets/${flaggedSecret.id}`, 'GET')
     expect(adminRes.status).toBe(200)
+  })
+
+  // ===== Post-merge audit findings F1, F2, F3 (mo-vnxekk) =====
+
+  it('F1: namespace mutations invalidate ETags and incremental sync (mo-vnxekk)', async () => {
+    const w = await mkWorld('f1etag')
+    const p = await w.project('etag-proj')
+    const s = await w.secret(p, 'etag-val')
+
+    // Prime ETags and lastSyncedDate for non-admin member before binding any namespace.
+    const projRes1 = await w.callAs(w.member, `/api/organizations/${w.orgId}/projects`)
+    expect(projRes1.status).toBe(200)
+    const projEtag = projRes1.headers.get('etag')
+    expect(projEtag).toBeTruthy()
+
+    const secRes1 = await w.callAs(w.member, `/api/organizations/${w.orgId}/secrets`)
+    expect(secRes1.status).toBe(200)
+    const secEtag = secRes1.headers.get('etag')
+    expect(secEtag).toBeTruthy()
+
+    const countsRes1 = await w.callAs(w.member, `/api/organizations/${w.orgId}/sm-counts`)
+    expect(countsRes1.status).toBe(200)
+    const countsEtag = countsRes1.headers.get('etag')
+    expect(countsEtag).toBeTruthy()
+
+    // Confirm 304 before namespace mutation.
+    expect(
+      (
+        await w.callAs(w.member, `/api/organizations/${w.orgId}/projects`, 'GET', null, undefined, {
+          'If-None-Match': projEtag as string,
+        })
+      ).status,
+    ).toBe(304)
+    expect(
+      (
+        await w.callAs(w.member, `/api/organizations/${w.orgId}/secrets`, 'GET', null, undefined, {
+          'If-None-Match': secEtag as string,
+        })
+      ).status,
+    ).toBe(304)
+    expect(
+      (
+        await w.callAs(
+          w.member,
+          `/api/organizations/${w.orgId}/sm-counts`,
+          'GET',
+          null,
+          undefined,
+          { 'If-None-Match': countsEtag as string },
+        )
+      ).status,
+    ).toBe(304)
+
+    const syncCursor = new Date(Date.now() + 1).toISOString()
+    await new Promise((r) => setTimeout(r, 5))
+    const syncBefore = (await (
+      await w.callAs(
+        w.member,
+        `/api/organizations/${w.orgId}/secrets/sync?lastSyncedDate=${syncCursor}`,
+      )
+    ).json()) as { hasChanges: boolean }
+    expect(syncBefore.hasChanges).toBe(false)
+
+    // Bind project to an app namespace: must bump secretsRevisionDate.
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f1etag', { projectId: p }))
+
+    // All three ETags must now return 200 (not stale 304) and reflect the newly hidden project/secret.
+    const projRes2 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/projects`,
+      'GET',
+      null,
+      undefined,
+      { 'If-None-Match': projEtag as string },
+    )
+    expect(projRes2.status).toBe(200)
+    const projBody2 = (await projRes2.json()) as { data: Array<{ id: string }> }
+    expect(projBody2.data.some((row) => row.id === p)).toBe(false)
+    const projEtag2 = projRes2.headers.get('etag') as string
+
+    const secRes2 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      null,
+      undefined,
+      { 'If-None-Match': secEtag as string },
+    )
+    expect(secRes2.status).toBe(200)
+    const secBody2 = (await secRes2.json()) as { secrets: Array<{ id: string }> }
+    expect(secBody2.secrets.some((row) => row.id === s)).toBe(false)
+
+    const countsRes2 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/sm-counts`,
+      'GET',
+      null,
+      undefined,
+      { 'If-None-Match': countsEtag as string },
+    )
+    expect(countsRes2.status).toBe(200)
+
+    const syncAfter = (await (
+      await w.callAs(
+        w.member,
+        `/api/organizations/${w.orgId}/secrets/sync?lastSyncedDate=${syncCursor}`,
+      )
+    ).json()) as { hasChanges: boolean; secrets: { data: Array<{ id: string }> } }
+    expect(syncAfter.hasChanges).toBe(true)
+    expect(syncAfter.secrets.data.some((row) => row.id === s)).toBe(false)
+
+    // Bump-generation and revoke also invalidate the refreshed ETag.
+    await w.owner.json(`${w.base}/${ns.id}/bump-generation`, 'POST', {})
+    const projRes3 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/projects`,
+      'GET',
+      null,
+      undefined,
+      { 'If-None-Match': projEtag2 },
+    )
+    expect(projRes3.status).toBe(200)
+    const projEtag3 = projRes3.headers.get('etag') as string
+
+    await w.owner.json(`${w.base}/${ns.id}/revoke`, 'POST', { reason: 'audit_test' })
+    const projRes4 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/projects`,
+      'GET',
+      null,
+      undefined,
+      { 'If-None-Match': projEtag3 },
+    )
+    expect(projRes4.status).toBe(200)
+  })
+
+  it('F2: 304 Not Modified still records namespace secret_read and proxy_only denial audits (mo-vnxekk)', async () => {
+    const w = await mkWorld('f2notmod')
+    const p = await w.project('audit-304-proj')
+    await w.secret(p, 'normal-val')
+    await w.secret(p, 'proxy-val', { key: enc('PROXY_ONLY_KEY'), proxyOnly: true })
+    const ns = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f2notmod', { projectId: p }),
+    )
+    const l = await w.lease(ns.id, 'example-org/f2notmod', 'read')
+    const leaseId = l.body.leaseId as string
+
+    // Org secret list: 200 -> 304 must record both secret_read and proxy_only access_denied.
+    const orgList1 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      leaseId,
+    )
+    expect(orgList1.status).toBe(200)
+    const orgEtag = orgList1.headers.get('etag') as string
+    expect(orgEtag).toBeTruthy()
+
+    const n0 = (await auditRows(w, ns.id)).length
+    const orgList304 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      leaseId,
+      undefined,
+      { 'If-None-Match': orgEtag },
+    )
+    expect(orgList304.status).toBe(304)
+    const afterOrg = await auditRows(w, ns.id)
+    const addedOrg = afterOrg.slice(0, afterOrg.length - n0)
+    expect(
+      addedOrg.some(
+        (r) =>
+          r.action === 'secret_read' && r.outcome === 'allowed' && r.reason === 'secrets_listed',
+      ),
+    ).toBe(true)
+    expect(
+      addedOrg.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'proxy_only_operation_required',
+      ),
+    ).toBe(true)
+
+    // Project secret list: 200 -> 304 must record both secret_read and proxy_only access_denied.
+    const projList1 = await w.callAs(w.member, `/api/projects/${p}/secrets`, 'GET', leaseId)
+    expect(projList1.status).toBe(200)
+    const projEtag = projList1.headers.get('etag') as string
+    expect(projEtag).toBeTruthy()
+
+    const n1 = (await auditRows(w, ns.id)).length
+    const projList304 = await w.callAs(
+      w.member,
+      `/api/projects/${p}/secrets`,
+      'GET',
+      leaseId,
+      undefined,
+      { 'If-None-Match': projEtag },
+    )
+    expect(projList304.status).toBe(304)
+    const afterProj = await auditRows(w, ns.id)
+    const addedProj = afterProj.slice(0, afterProj.length - n1)
+    expect(
+      addedProj.some(
+        (r) =>
+          r.action === 'secret_read' &&
+          r.outcome === 'allowed' &&
+          r.reason === 'project_secrets_listed',
+      ),
+    ).toBe(true)
+    expect(
+      addedProj.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'proxy_only_operation_required',
+      ),
+    ).toBe(true)
+  })
+
+  it('F3: incremental secrets/sync?lastSyncedDate= returns leased secrets when a lease header is present (mo-vnxekk)', async () => {
+    const w = await mkWorld('f3sync')
+    const p = await w.project('sync-lease-proj')
+    const s = await w.secret(p, 'leased-val')
+    const ns = await w.owner.json(w.base, 'POST', w.appBody('example-org/f3sync', { projectId: p }))
+
+    // Future cursor strictly after current secretsRevisionDate.
+    const futureCursor = new Date(Date.now() + 60_000).toISOString()
+
+    // Without a lease header, incremental sync still takes the early return and audits access_denied.
+    const n0 = (await auditRows(w, ns.id)).length
+    const unleased = (await (
+      await w.callAs(
+        w.member,
+        `/api/organizations/${w.orgId}/secrets/sync?lastSyncedDate=${futureCursor}`,
+      )
+    ).json()) as { hasChanges: boolean; secrets: unknown }
+    expect(unleased).toEqual({ object: 'secretsSync', hasChanges: false, secrets: null })
+    expect((await auditRows(w, ns.id)).length - n0).toBeGreaterThanOrEqual(1)
+
+    // Acquire a read lease (does not bump secretsRevisionDate) and sync with the same cursor.
+    const l = await w.lease(ns.id, 'example-org/f3sync', 'read')
+    const leasedRes = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets/sync?lastSyncedDate=${futureCursor}`,
+      'GET',
+      l.body.leaseId as string,
+    )
+    expect(leasedRes.status).toBe(200)
+    const leasedBody = (await leasedRes.json()) as {
+      hasChanges: boolean
+      secrets: { data: Array<{ id: string; value: string }> }
+    }
+    expect(leasedBody.hasChanges).toBe(true)
+    expect(
+      leasedBody.secrets.data.some((row) => row.id === s && row.value === enc('leased-val')),
+    ).toBe(true)
+  })
+
+  it('F2 review regression: org secret list 304 audits proxy_only in unreadable bound projects and scales past 100 bound projects (mo-vnxekk)', async () => {
+    const w = await mkWorld('f2scale')
+    const pA = await w.project('scale-proj-a')
+    const pB = await w.project('scale-proj-b')
+    await w.secret(pA, 'a-val')
+    await w.secret(pB, 'b-proxy-val', { key: enc('UNREADABLE_PROXY_KEY'), proxyOnly: true })
+    const nsA = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f2scale-a', { projectId: pA }),
+    )
+    const nsB = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f2scale-b', { projectId: pB }),
+    )
+
+    // Member holds a read lease on nsA only; nsB is unreadable and contains a proxy_only secret.
+    const lA = await w.lease(nsA.id, 'example-org/f2scale-a', 'read')
+    const leaseA = lA.body.leaseId as string
+    const list1 = await w.callAs(w.member, `/api/organizations/${w.orgId}/secrets`, 'GET', leaseA)
+    expect(list1.status).toBe(200)
+    const memberEtag = list1.headers.get('etag') as string
+    expect(memberEtag).toBeTruthy()
+
+    const nB0 = (await auditRows(w, nsB.id)).length
+    const list304 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      leaseA,
+      undefined,
+      { 'If-None-Match': memberEtag },
+    )
+    expect(list304.status).toBe(304)
+    const afterB = await auditRows(w, nsB.id)
+    const addedB = afterB.slice(0, afterB.length - nB0)
+    expect(
+      addedB.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'lease_namespace_mismatch',
+      ),
+    ).toBe(true)
+    expect(
+      addedB.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'proxy_only_operation_required',
+      ),
+    ).toBe(true)
+
+    // Seed 103 more bound projects directly in D1 (105 total > D1's 100-parameter limit).
+    const { env } = await import('cloudflare:workers')
+    const { createDb } = await import('../src/db')
+    const schema = await import('../src/db/schema')
+    const db = createDb(env.DB)
+    const now = Date.now()
+    const extraProjects: Array<typeof schema.smProjects.$inferInsert> = []
+    const extraNamespaces: Array<typeof schema.smProjectNamespaces.$inferInsert> = []
+    for (let i = 0; i < 103; i++) {
+      const pUuid = crypto.randomUUID()
+      extraProjects.push({
+        uuid: pUuid,
+        organizationUuid: w.orgId,
+        name: enc(`extra-bound-${i}`),
+        createdAt: now,
+        updatedAt: now,
+      })
+      extraNamespaces.push({
+        uuid: crypto.randomUUID(),
+        organizationUuid: w.orgId,
+        projectUuid: pUuid,
+        namespace: `app:example-org/f2scale-extra-${i}`,
+        kind: 'app',
+        repository: `example-org/f2scale-extra-${i}`,
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: `example-org/f2scale-extra-${i}`,
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: `moq-scale-${i}`,
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      })
+    }
+    for (let i = 0; i < extraProjects.length; i += 5) {
+      await db.insert(schema.smProjects).values(extraProjects.slice(i, i + 5))
+    }
+    for (let i = 0; i < extraNamespaces.length; i += 5) {
+      await db.insert(schema.smProjectNamespaces).values(extraNamespaces.slice(i, i + 5))
+    }
+
+    // Owner mints a valid read lease for nsA and has read access to all 105 bound projects; 304 must not 500.
+    const ownerIat = nowSec()
+    const ownerProv = await signBrokerProvenanceToken(
+      {
+        iss: DEFAULT_BROKER_ISSUER,
+        aud: DEFAULT_BROKER_AUDIENCE,
+        sub: w.owner.uuid,
+        organizationId: w.orgId,
+        principal: 'orchestrator:example-org/f2scale-a',
+        orchestratorProject: 'example-org/f2scale-a',
+        threadChain: ['thread-orch-scale'],
+        grantGeneration: 1,
+        iat: ownerIat,
+        exp: ownerIat + 300,
+      },
+      BROKER_SECRET,
+    )
+    const ownerLeaseRes = await w.owner.call(`${w.base}/${nsA.id}/leases`, 'POST', {
+      operation: 'read',
+      provenanceToken: ownerProv,
+    })
+    expect(ownerLeaseRes.status).toBe(201)
+    const ownerLeaseId = ((await ownerLeaseRes.json()) as { leaseId: string }).leaseId
+
+    const ownerRes1 = await w.callAs(
+      w.owner,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      ownerLeaseId,
+    )
+    expect(ownerRes1.status).toBe(200)
+    const ownerEtag = ownerRes1.headers.get('etag') as string
+    expect(ownerEtag).toBeTruthy()
+
+    const nA0 = (await auditRows(w, nsA.id)).length
+    const ownerRes304 = await w.callAs(
+      w.owner,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      ownerLeaseId,
+      undefined,
+      { 'If-None-Match': ownerEtag },
+    )
+    expect(ownerRes304.status).toBe(304)
+    const afterA = await auditRows(w, nsA.id)
+    const addedA = afterA.slice(0, afterA.length - nA0)
+    expect(
+      addedA.some(
+        (r) =>
+          r.action === 'secret_read' && r.outcome === 'allowed' && r.reason === 'secrets_listed',
+      ),
+    ).toBe(true)
   })
 })

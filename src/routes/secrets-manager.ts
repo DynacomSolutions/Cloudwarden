@@ -114,6 +114,27 @@ async function listContext(
   const ctx = await loadContext(db, actor, orgUuid, leaseId)
   const notModified = await privateEtag(c, ctx, resource)
   if (notModified) {
+    if (
+      resource === 'organization-secrets' &&
+      ctx.namespaces.size > 0 &&
+      (!ctx.admin || ctx.namespaceLease)
+    ) {
+      await recordProxyOnlyAuditFor304(db, ctx)
+      const readableBoundProjects = [...ctx.namespaces.keys()].filter(
+        (p) => projectAccess(ctx, p).read,
+      )
+      if (readableBoundProjects.length > 0) {
+        await recordNamespaceSecretAudit(
+          db,
+          ctx,
+          readableBoundProjects,
+          'secret_read',
+          'read',
+          'allowed',
+          'secrets_listed',
+        )
+      }
+    }
     await recordDeniedBoundProjects(db, ctx)
     return notModified
   }
@@ -663,6 +684,58 @@ async function recordProxyOnlyFilteredAudit<
   }
 }
 
+/** Records `proxy_only` denial audits for bound projects on `304 Not Modified` responses.
+ * Queries by organisation (or a single project subquery) so it never hits D1's 100-parameter
+ * bind limit and matches the `200` path's coverage of unreadable bound projects. */
+async function recordProxyOnlyAuditFor304(db: Db, ctx: SmContext, projectUuid?: string) {
+  if (ctx.namespaces.size === 0 || (ctx.admin && !ctx.namespaceLease)) return
+  const s = schema.smSecrets
+  const links = schema.smSecretsProjects
+  const selected = and(
+    liveSecrets(ctx.orgUuid),
+    projectUuid
+      ? inArray(
+          s.uuid,
+          db.select({ id: links.secretUuid }).from(links).where(eq(links.projectUuid, projectUuid)),
+        )
+      : undefined,
+  )
+  const rows = await db
+    .select({
+      uuid: s.uuid,
+      organizationUuid: s.organizationUuid,
+      key: s.key,
+      deletedAt: s.deletedAt,
+      proxyOnly: s.proxyOnly,
+      projectUuid: links.projectUuid,
+    })
+    .from(links)
+    .innerJoin(s, eq(s.uuid, links.secretUuid))
+    .where(selected)
+  if (rows.length === 0) return
+  const uniqueSecrets = new Map<
+    string,
+    Pick<Secret, 'uuid' | 'organizationUuid' | 'deletedAt' | 'key' | 'proxyOnly'>
+  >()
+  const refs = new Map<string, ProjectRef[]>()
+  for (const r of rows) {
+    if (!uniqueSecrets.has(r.uuid)) {
+      uniqueSecrets.set(r.uuid, {
+        uuid: r.uuid,
+        organizationUuid: r.organizationUuid,
+        deletedAt: r.deletedAt,
+        key: r.key,
+        proxyOnly: r.proxyOnly,
+      })
+    }
+    const existing = refs.get(r.uuid)
+    const ref = { id: r.projectUuid, name: '' }
+    if (existing) existing.push(ref)
+    else refs.set(r.uuid, [ref])
+  }
+  await recordProxyOnlyFilteredAudit(db, ctx, [...uniqueSecrets.values()], refs)
+}
+
 /** The full value is needed by sync and export only. */
 async function readableSecrets(db: Db, ctx: SmContext) {
   const rows = await db.select().from(schema.smSecrets).where(liveSecrets(ctx.orgUuid))
@@ -694,7 +767,8 @@ secretsManager.get('/api/organizations/:orgId/secrets/sync', async (c) => {
   const db = db_(c)
   const ctx = await ctxFor(c, db, param(c, 'orgId'))
   const last = Date.parse(c.req.query('lastSyncedDate') ?? '')
-  if (Number.isFinite(last) && ctx.revision !== undefined && ctx.revision <= last) {
+  const leaseScoped = Boolean(ctx.presentedLeaseId) && ctx.namespaces.size > 0
+  if (!leaseScoped && Number.isFinite(last) && ctx.revision !== undefined && ctx.revision <= last) {
     await recordDeniedBoundProjects(db, ctx)
     return c.json({ object: 'secretsSync', hasChanges: false, secrets: null })
   }
@@ -817,7 +891,23 @@ secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   }
   check(rw, 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project-secrets:${p.uuid}`)
-  if (notModified) return notModified
+  if (notModified) {
+    if (ctx.namespaces.size > 0 && (!ctx.admin || ctx.namespaceLease)) {
+      await recordProxyOnlyAuditFor304(db, ctx, p.uuid)
+      if (hasBoundNamespace(ctx, [p.uuid])) {
+        await recordNamespaceSecretAudit(
+          db,
+          ctx,
+          [p.uuid],
+          'secret_read',
+          'read',
+          'allowed',
+          'project_secrets_listed',
+        )
+      }
+    }
+    return notModified
+  }
   const payload = await secretsWithProjects(db, ctx, p.uuid)
   await recordNamespaceSecretAudit(
     db,

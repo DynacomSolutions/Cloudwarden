@@ -127,9 +127,13 @@ not exist or cannot be deleted. `get-by-ids` is all or nothing (404).
 
 `GET /api/organizations/{id}/secrets/sync?lastSyncedDate=` compares against a per-organisation
 `secrets_revision_date`, bumped by every Secrets Manager write in the organisation (secrets,
-projects, relations, policies) and by membership, group and access-flag changes. When nothing changed after `lastSyncedDate` the answer is
-`hasChanges: false` with `secrets: null`; otherwise every secret the caller can read, with values.
-This over-reports (a change a machine cannot see still sets `hasChanges`), never under-reports.
+projects, relations, policies, namespaces) and by membership, group and access-flag changes. When
+nothing changed after `lastSyncedDate` the answer is `hasChanges: false` with `secrets: null`;
+otherwise every secret the caller can read, with values. When `X-Cloudwarden-Namespace-Lease` is
+sent in an organisation with bound namespaces, the early return is skipped so lease changes are
+never missed: the endpoint always returns a full sync (`hasChanges: true`), and each such poll by
+a machine account writes one 2100 (`Secret_Retrieved`) event per returned secret. This
+over-reports (a change a machine cannot see still sets `hasChanges`), never under-reports.
 
 ## Events
 

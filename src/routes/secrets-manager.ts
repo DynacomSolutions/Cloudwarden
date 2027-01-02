@@ -119,11 +119,11 @@ async function listContext(
       ctx.namespaces.size > 0 &&
       (!ctx.admin || ctx.namespaceLease)
     ) {
+      await recordProxyOnlyAuditFor304(db, ctx)
       const readableBoundProjects = [...ctx.namespaces.keys()].filter(
         (p) => projectAccess(ctx, p).read,
       )
       if (readableBoundProjects.length > 0) {
-        await recordProxyOnlyAuditForProjects(db, ctx, readableBoundProjects)
         await recordNamespaceSecretAudit(
           db,
           ctx,
@@ -684,15 +684,22 @@ async function recordProxyOnlyFilteredAudit<
   }
 }
 
-/** Records `proxy_only` denial audits for bound projects on `304 Not Modified` responses. */
-async function recordProxyOnlyAuditForProjects(
-  db: Db,
-  ctx: SmContext,
-  projectUuids: readonly string[],
-) {
-  if (projectUuids.length === 0 || (ctx.admin && !ctx.namespaceLease)) return
+/** Records `proxy_only` denial audits for bound projects on `304 Not Modified` responses.
+ * Queries by organisation (or a single project subquery) so it never hits D1's 100-parameter
+ * bind limit and matches the `200` path's coverage of unreadable bound projects. */
+async function recordProxyOnlyAuditFor304(db: Db, ctx: SmContext, projectUuid?: string) {
+  if (ctx.namespaces.size === 0 || (ctx.admin && !ctx.namespaceLease)) return
   const s = schema.smSecrets
   const links = schema.smSecretsProjects
+  const selected = and(
+    liveSecrets(ctx.orgUuid),
+    projectUuid
+      ? inArray(
+          s.uuid,
+          db.select({ id: links.secretUuid }).from(links).where(eq(links.projectUuid, projectUuid)),
+        )
+      : undefined,
+  )
   const rows = await db
     .select({
       uuid: s.uuid,
@@ -704,7 +711,7 @@ async function recordProxyOnlyAuditForProjects(
     })
     .from(links)
     .innerJoin(s, eq(s.uuid, links.secretUuid))
-    .where(and(liveSecrets(ctx.orgUuid), inArray(links.projectUuid, [...projectUuids])))
+    .where(selected)
   if (rows.length === 0) return
   const uniqueSecrets = new Map<
     string,
@@ -885,17 +892,19 @@ secretsManager.get('/api/projects/:projectId/secrets', async (c) => {
   check(rw, 'read', 'Project')
   const notModified = await privateEtag(c, ctx, `project-secrets:${p.uuid}`)
   if (notModified) {
-    if (hasBoundNamespace(ctx, [p.uuid]) && (!ctx.admin || ctx.namespaceLease)) {
-      await recordProxyOnlyAuditForProjects(db, ctx, [p.uuid])
-      await recordNamespaceSecretAudit(
-        db,
-        ctx,
-        [p.uuid],
-        'secret_read',
-        'read',
-        'allowed',
-        'project_secrets_listed',
-      )
+    if (ctx.namespaces.size > 0 && (!ctx.admin || ctx.namespaceLease)) {
+      await recordProxyOnlyAuditFor304(db, ctx, p.uuid)
+      if (hasBoundNamespace(ctx, [p.uuid])) {
+        await recordNamespaceSecretAudit(
+          db,
+          ctx,
+          [p.uuid],
+          'secret_read',
+          'read',
+          'allowed',
+          'project_secrets_listed',
+        )
+      }
     }
     return notModified
   }

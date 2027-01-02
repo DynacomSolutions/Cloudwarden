@@ -13,10 +13,12 @@ lists, service account and token metadata lists, and organisation, project and s
 account counts. Tags include the resource, response options, caller, organisation revision
 and any active or presented namespace lease. Member tags also bind base member and group
 grants, while namespace-lease effective access is tracked through the lease key and
-organisation revision. Machine list requests load grants, bound namespaces and any presented
-lease before checking the tag, and a match skips the list queries. Direct grants and
-namespace changes advance the revision in the same D1 batch as the write. Separate writes
-in the same millisecond still receive different revisions.
+organisation revision. Machine list requests load grants, bound namespaces and any presented lease before checking
+the tag. A match avoids building the full list payload, though secret lists in organisations
+with bound namespaces still query secret/project links and write namespace audit rows on
+`304` to match `200` audit coverage. Direct grants and namespace changes advance the revision
+in the same D1 batch as the write. Separate writes in the same millisecond still receive
+different revisions.
 
 Machine reads of an individual project still write audit event 2200 on a match. Secret value
 retrieval, sync, credentials and mutations do not use these validators. Secret lists omit

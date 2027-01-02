@@ -2197,4 +2197,155 @@ describe('R1, R2, R3 security regression tests (mo-955iys)', () => {
       leasedBody.secrets.data.some((row) => row.id === s && row.value === enc('leased-val')),
     ).toBe(true)
   })
+
+  it('F2 review regression: org secret list 304 audits proxy_only in unreadable bound projects and scales past 100 bound projects (mo-vnxekk)', async () => {
+    const w = await mkWorld('f2scale')
+    const pA = await w.project('scale-proj-a')
+    const pB = await w.project('scale-proj-b')
+    await w.secret(pA, 'a-val')
+    await w.secret(pB, 'b-proxy-val', { key: enc('UNREADABLE_PROXY_KEY'), proxyOnly: true })
+    const nsA = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f2scale-a', { projectId: pA }),
+    )
+    const nsB = await w.owner.json(
+      w.base,
+      'POST',
+      w.appBody('example-org/f2scale-b', { projectId: pB }),
+    )
+
+    // Member holds a read lease on nsA only; nsB is unreadable and contains a proxy_only secret.
+    const lA = await w.lease(nsA.id, 'example-org/f2scale-a', 'read')
+    const leaseA = lA.body.leaseId as string
+    const list1 = await w.callAs(w.member, `/api/organizations/${w.orgId}/secrets`, 'GET', leaseA)
+    expect(list1.status).toBe(200)
+    const memberEtag = list1.headers.get('etag') as string
+    expect(memberEtag).toBeTruthy()
+
+    const nB0 = (await auditRows(w, nsB.id)).length
+    const list304 = await w.callAs(
+      w.member,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      leaseA,
+      undefined,
+      { 'If-None-Match': memberEtag },
+    )
+    expect(list304.status).toBe(304)
+    const afterB = await auditRows(w, nsB.id)
+    const addedB = afterB.slice(0, afterB.length - nB0)
+    expect(
+      addedB.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'lease_namespace_mismatch',
+      ),
+    ).toBe(true)
+    expect(
+      addedB.some(
+        (r) =>
+          r.action === 'access_denied' &&
+          r.outcome === 'denied' &&
+          r.reason === 'proxy_only_operation_required',
+      ),
+    ).toBe(true)
+
+    // Seed 103 more bound projects directly in D1 (105 total > D1's 100-parameter limit).
+    const { env } = await import('cloudflare:workers')
+    const { createDb } = await import('../src/db')
+    const schema = await import('../src/db/schema')
+    const db = createDb(env.DB)
+    const now = Date.now()
+    const extraProjects: Array<typeof schema.smProjects.$inferInsert> = []
+    const extraNamespaces: Array<typeof schema.smProjectNamespaces.$inferInsert> = []
+    for (let i = 0; i < 103; i++) {
+      const pUuid = crypto.randomUUID()
+      extraProjects.push({
+        uuid: pUuid,
+        organizationUuid: w.orgId,
+        name: enc(`extra-bound-${i}`),
+        createdAt: now,
+        updatedAt: now,
+      })
+      extraNamespaces.push({
+        uuid: crypto.randomUUID(),
+        organizationUuid: w.orgId,
+        projectUuid: pUuid,
+        namespace: `app:example-org/f2scale-extra-${i}`,
+        kind: 'app',
+        repository: `example-org/f2scale-extra-${i}`,
+        accessPolicy: 'bootstrap_once_standing_project_access',
+        orchestratorProject: `example-org/f2scale-extra-${i}`,
+        inheritToDelegatedWorkers: true,
+        maxDelegationDepth: 2,
+        grantGeneration: 1,
+        bootstrapApprovalId: `moq-scale-${i}`,
+        status: 'active',
+        custodyMode: 'short_lived_lease',
+        createdAt: now,
+        updatedAt: now,
+      })
+    }
+    for (let i = 0; i < extraProjects.length; i += 5) {
+      await db.insert(schema.smProjects).values(extraProjects.slice(i, i + 5))
+    }
+    for (let i = 0; i < extraNamespaces.length; i += 5) {
+      await db.insert(schema.smProjectNamespaces).values(extraNamespaces.slice(i, i + 5))
+    }
+
+    // Owner mints a valid read lease for nsA and has read access to all 105 bound projects; 304 must not 500.
+    const ownerIat = nowSec()
+    const ownerProv = await signBrokerProvenanceToken(
+      {
+        iss: DEFAULT_BROKER_ISSUER,
+        aud: DEFAULT_BROKER_AUDIENCE,
+        sub: w.owner.uuid,
+        organizationId: w.orgId,
+        principal: 'orchestrator:example-org/f2scale-a',
+        orchestratorProject: 'example-org/f2scale-a',
+        threadChain: ['thread-orch-scale'],
+        grantGeneration: 1,
+        iat: ownerIat,
+        exp: ownerIat + 300,
+      },
+      BROKER_SECRET,
+    )
+    const ownerLeaseRes = await w.owner.call(`${w.base}/${nsA.id}/leases`, 'POST', {
+      operation: 'read',
+      provenanceToken: ownerProv,
+    })
+    expect(ownerLeaseRes.status).toBe(201)
+    const ownerLeaseId = ((await ownerLeaseRes.json()) as { leaseId: string }).leaseId
+
+    const ownerRes1 = await w.callAs(
+      w.owner,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      ownerLeaseId,
+    )
+    expect(ownerRes1.status).toBe(200)
+    const ownerEtag = ownerRes1.headers.get('etag') as string
+    expect(ownerEtag).toBeTruthy()
+
+    const nA0 = (await auditRows(w, nsA.id)).length
+    const ownerRes304 = await w.callAs(
+      w.owner,
+      `/api/organizations/${w.orgId}/secrets`,
+      'GET',
+      ownerLeaseId,
+      undefined,
+      { 'If-None-Match': ownerEtag },
+    )
+    expect(ownerRes304.status).toBe(304)
+    const afterA = await auditRows(w, nsA.id)
+    const addedA = afterA.slice(0, afterA.length - nA0)
+    expect(
+      addedA.some(
+        (r) =>
+          r.action === 'secret_read' && r.outcome === 'allowed' && r.reason === 'secrets_listed',
+      ),
+    ).toBe(true)
+  })
 })

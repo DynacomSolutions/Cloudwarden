@@ -11,7 +11,14 @@ import { createDb, type Db, schema } from '../db'
 import type { Env } from '../env'
 import { ApiError } from '../errors'
 import { batch } from '../orgs/util'
-import { actorOf, forbidden, loadContext, notFound, requireUser } from '../sm/access'
+import {
+  actorOf,
+  bumpSecretsRevision,
+  forbidden,
+  loadContext,
+  notFound,
+  requireUser,
+} from '../sm/access'
 import { isUuid, requireSmAuth } from '../sm/auth'
 import { list } from '../sm/data'
 import {
@@ -227,6 +234,7 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
             updatedAt: now,
           })
           .where(eq(schema.smProjectNamespaces.uuid, existing.uuid)),
+        bumpSecretsRevision(db, ctx.orgUuid, now),
         namespaceAuditStatement(db, {
           organizationUuid: ctx.orgUuid,
           namespaceUuid: existing.uuid,
@@ -284,6 +292,7 @@ projectNamespaces.post(`${BASE}/org`, async (c) => {
   try {
     await batch(db, [
       db.insert(schema.smProjectNamespaces).values(row),
+      bumpSecretsRevision(db, ctx.orgUuid, now),
       namespaceAuditStatement(db, {
         organizationUuid: ctx.orgUuid,
         namespaceUuid: uuid,
@@ -399,6 +408,7 @@ projectNamespaces.post(BASE, async (c) => {
             createdAt: now,
           }),
         ),
+        bumpSecretsRevision(db, ctx.orgUuid, now),
         namespaceAuditStatement(db, {
           organizationUuid: ctx.orgUuid,
           namespaceUuid: existing.uuid,
@@ -464,6 +474,7 @@ projectNamespaces.post(BASE, async (c) => {
           createdAt: now,
         }),
       ),
+      bumpSecretsRevision(db, ctx.orgUuid, now),
       namespaceAuditStatement(db, {
         organizationUuid: ctx.orgUuid,
         namespaceUuid: uuid,
@@ -542,6 +553,7 @@ projectNamespaces.post(`${BASE}/:nsId/shared-refs`, async (c) => {
         .update(schema.smProjectNamespaces)
         .set({ updatedAt: now })
         .where(eq(schema.smProjectNamespaces.uuid, row.uuid)),
+      bumpSecretsRevision(db, ctx.orgUuid, now),
       namespaceAuditStatement(db, {
         organizationUuid: ctx.orgUuid,
         namespaceUuid: row.uuid,
@@ -602,6 +614,7 @@ projectNamespaces.post(`${BASE}/:nsId/bump-generation`, async (c) => {
       })
       .where(eq(schema.smProjectNamespaces.uuid, row.uuid)),
     revokeLeaseStmt,
+    bumpSecretsRevision(db, ctx.orgUuid, now),
     namespaceAuditStatement(db, {
       organizationUuid: ctx.orgUuid,
       namespaceUuid: row.uuid,
@@ -672,6 +685,7 @@ projectNamespaces.post(`${BASE}/:nsId/revoke`, async (c) => {
       })
       .where(eq(schema.smProjectNamespaces.uuid, row.uuid)),
     revokeLeaseStmt,
+    bumpSecretsRevision(db, ctx.orgUuid, now),
     namespaceAuditStatement(db, {
       organizationUuid: ctx.orgUuid,
       namespaceUuid: row.uuid,
